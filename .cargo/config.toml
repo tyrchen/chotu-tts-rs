@@ -1,0 +1,7 @@
+# Each worktree builds into its own `target/` (relative to the worktree root), so cargo's build
+# lock is never shared across parallel worktrees. When `rbuild` is configured as `rustc-wrapper`
+# in `~/.cargo/config.toml`, it automatically seeds a new worktree's `target/` from the main
+# checkout's third-party units on cargo's first run and shares compiled library units across
+# worktrees through its content-addressed store.
+[build]
+target-dir = "target"
