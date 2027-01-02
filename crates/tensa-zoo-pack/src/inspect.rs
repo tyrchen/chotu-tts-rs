@@ -1280,12 +1280,34 @@ fn inspect_gzip(bytes: &[u8], sha256: String) -> Result<CheckpointInfo, PackErro
     })
 }
 
-/// Verifies every file listed in a `mlpupil/tensa-zoo-models` `manifest.json` against local files
-/// inside `models_dir`, checking both exact byte length and FIPS 180-4 SHA-256 digest.
-pub fn verify_manifest(
-    manifest_bytes: &[u8],
-    models_dir: &Path,
-) -> Result<ManifestReport, PackError> {
+/// Single file descriptor parsed from a `mlpupil/tensa-zoo-models` `manifest.json`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ManifestEntry {
+    /// Relative checkpoint filename in `manifest.json`.
+    pub filename: String,
+    /// Optional model ID from `manifest.json` (`modelId`).
+    pub model_id: Option<String>,
+    /// Optional format tag from `manifest.json` (`format`).
+    pub format: Option<String>,
+    /// Expected byte count declared in `manifest.json`.
+    pub expected_bytes: u64,
+    /// Expected lowercase SHA-256 digest declared in `manifest.json`.
+    pub expected_sha256: String,
+}
+
+/// Parsed `mlpupil/tensa-zoo-models` `manifest.json` document.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ParsedManifest {
+    /// Manifest schema version.
+    pub version: u64,
+    /// HuggingFace / release repository name if present.
+    pub repo: Option<String>,
+    /// Manifest file entries ordered by filename.
+    pub entries: Vec<ManifestEntry>,
+}
+
+/// Parses a `mlpupil/tensa-zoo-models` `manifest.json` buffer into structured entries.
+pub fn parse_manifest(manifest_bytes: &[u8]) -> Result<ParsedManifest, PackError> {
     let text = core::str::from_utf8(manifest_bytes)
         .map_err(|_| PackError::Manifest("manifest.json is not valid UTF-8".into()))?;
     let root = parse_json(text)?;
@@ -1305,10 +1327,6 @@ pub fn verify_manifest(
         .ok_or_else(|| PackError::Manifest("manifest.json missing 'files' object".into()))?;
 
     let mut entries = Vec::with_capacity(files_obj.len());
-    let mut ok_count = 0usize;
-    let mut missing_count = 0usize;
-    let mut mismatch_count = 0usize;
-
     for (filename, entry_val) in files_obj {
         let entry = entry_val.as_object().ok_or_else(|| {
             PackError::Manifest(format!("manifest entry '{filename}' must be a JSON object"))
@@ -1339,23 +1357,52 @@ pub fn verify_manifest(
             .and_then(JsonValue::as_str)
             .map(str::to_owned);
 
-        let path = models_dir.join(filename);
+        entries.push(ManifestEntry {
+            filename: filename.clone(),
+            model_id,
+            format,
+            expected_bytes,
+            expected_sha256,
+        });
+    }
+
+    Ok(ParsedManifest {
+        version,
+        repo,
+        entries,
+    })
+}
+
+/// Verifies every file listed in a `mlpupil/tensa-zoo-models` `manifest.json` against local files
+/// inside `models_dir`, checking both exact byte length and FIPS 180-4 SHA-256 digest.
+pub fn verify_manifest(
+    manifest_bytes: &[u8],
+    models_dir: &Path,
+) -> Result<ManifestReport, PackError> {
+    let parsed = parse_manifest(manifest_bytes)?;
+    let mut entries = Vec::with_capacity(parsed.entries.len());
+    let mut ok_count = 0usize;
+    let mut missing_count = 0usize;
+    let mut mismatch_count = 0usize;
+
+    for item in parsed.entries {
+        let path = models_dir.join(&item.filename);
         let status = if !path.exists() {
             missing_count += 1;
             ManifestFileStatus::Missing
         } else {
             let mut f = File::open(&path)?;
             let (actual_bytes, actual_sha256) = sha256_reader_hex(&mut f)?;
-            if actual_bytes != expected_bytes {
+            if actual_bytes != item.expected_bytes {
                 mismatch_count += 1;
                 ManifestFileStatus::SizeMismatch {
-                    expected: expected_bytes,
+                    expected: item.expected_bytes,
                     actual: actual_bytes,
                 }
-            } else if actual_sha256 != expected_sha256 {
+            } else if actual_sha256 != item.expected_sha256 {
                 mismatch_count += 1;
                 ManifestFileStatus::HashMismatch {
-                    expected: expected_sha256.clone(),
+                    expected: item.expected_sha256.clone(),
                     actual: actual_sha256,
                 }
             } else {
@@ -1365,18 +1412,18 @@ pub fn verify_manifest(
         };
 
         entries.push(ManifestFileReport {
-            filename: filename.clone(),
-            model_id,
-            format,
-            expected_bytes,
-            expected_sha256,
+            filename: item.filename,
+            model_id: item.model_id,
+            format: item.format,
+            expected_bytes: item.expected_bytes,
+            expected_sha256: item.expected_sha256,
             status,
         });
     }
 
     Ok(ManifestReport {
-        version,
-        repo,
+        version: parsed.version,
+        repo: parsed.repo,
         entries,
         ok_count,
         missing_count,

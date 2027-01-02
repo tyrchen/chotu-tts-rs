@@ -1,16 +1,13 @@
-//! Pure-Rust Safetensors-to-Tensa-Zoo binary checkpoint packers matching exact engine layouts:
-//! - `realesrgan`: `ESRG` v1 (`SRVGGNetCompact`, FP16 / INT8 per-channel / INT8 group-36)
-//! - `bge-zh`: `BGE1` v1 (4-layer BERT embedding model, Q4Group64 / INT8 + WordPiece vocab)
-//! - `minilm-reranker`: `RRK1` v1 (6-layer BERT cross-encoder reranker, Q4Group64 + WordPiece vocab)
+//! Existing v0.4 packers (`realesrgan`, `bge-zh`, `minilm-reranker`) preserved with 100%
+//! backwards-compatible APIs and binary layouts.
 
 use crate::error::PackError;
-use crate::quant::{
-    f32_to_f16_bits, quantize_group_i8, quantize_group_q4, quantize_per_channel_i8,
-    quantize_per_channel_i8_f16_scales,
+use crate::pack::{
+    detect_prefix, get_ln_pair, push_f16_slice, push_f32_slice, push_i8_slice,
+    push_per_channel_i8_f16, push_q4_group64, push_u16, push_u16_slice, push_u32,
 };
+use crate::quant::{quantize_group_i8, quantize_per_channel_i8};
 use crate::safetensors::SafetensorsFile;
-
-const Q4_GROUP_SIZE: usize = 64;
 
 /// Precision mode for [`pack_realesrgan_esr`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -40,48 +37,6 @@ pub enum BgePackPrecision {
     /// Group-64 signed 4-bit nibbles with FP16 scales (`prec = 3`).
     #[default]
     Q4Group64,
-}
-
-fn push_u16(out: &mut Vec<u8>, v: usize, label: &str) -> Result<(), PackError> {
-    let raw = u16::try_from(v)
-        .map_err(|_| PackError::Format(format!("{label} value {v} exceeds u16::MAX")))?;
-    out.extend_from_slice(&raw.to_le_bytes());
-    Ok(())
-}
-
-fn push_u32(out: &mut Vec<u8>, v: usize, label: &str) -> Result<(), PackError> {
-    let raw = u32::try_from(v)
-        .map_err(|_| PackError::Format(format!("{label} value {v} exceeds u32::MAX")))?;
-    out.extend_from_slice(&raw.to_le_bytes());
-    Ok(())
-}
-
-fn push_f32_slice(out: &mut Vec<u8>, vals: &[f32]) {
-    out.reserve(vals.len() * 4);
-    for &v in vals {
-        out.extend_from_slice(&v.to_le_bytes());
-    }
-}
-
-fn push_f16_slice(out: &mut Vec<u8>, vals: &[f32]) {
-    out.reserve(vals.len() * 2);
-    for &v in vals {
-        out.extend_from_slice(&f32_to_f16_bits(v).to_le_bytes());
-    }
-}
-
-fn push_u16_slice(out: &mut Vec<u8>, vals: &[u16]) {
-    out.reserve(vals.len() * 2);
-    for &v in vals {
-        out.extend_from_slice(&v.to_le_bytes());
-    }
-}
-
-fn push_i8_slice(out: &mut Vec<u8>, vals: &[i8]) {
-    out.reserve(vals.len());
-    for &v in vals {
-        out.push(v as u8);
-    }
 }
 
 fn push_esrg_matrix(
@@ -130,68 +85,10 @@ fn push_bge_matrix(
     cols: usize,
     precision: BgePackPrecision,
 ) -> Result<(), PackError> {
-    let expected = rows
-        .checked_mul(cols)
-        .ok_or_else(|| PackError::Quant("bert: matrix element overflow".into()))?;
-    if weights.len() != expected {
-        return Err(PackError::Quant(format!(
-            "bert: expected {expected} weights ({rows}x{cols}), got {}",
-            weights.len()
-        )));
-    }
     match precision {
-        BgePackPrecision::Int8 => {
-            let (scales, q) = quantize_per_channel_i8_f16_scales(weights, rows, cols);
-            push_u16_slice(out, &scales);
-            push_i8_slice(out, &q);
-        }
-        BgePackPrecision::Q4Group64 => {
-            if !cols.is_multiple_of(2) {
-                return Err(PackError::Quant(format!(
-                    "bert: Q4 matrix cols ({cols}) must be even"
-                )));
-            }
-            let (scales, packed) = quantize_group_q4(weights, rows, cols, Q4_GROUP_SIZE);
-            push_u16_slice(out, &scales);
-            out.extend_from_slice(&packed);
-        }
+        BgePackPrecision::Int8 => push_per_channel_i8_f16(out, weights, rows, cols, "bert"),
+        BgePackPrecision::Q4Group64 => push_q4_group64(out, weights, rows, cols, "bert"),
     }
-    Ok(())
-}
-
-fn detect_prefix<'a>(st: &SafetensorsFile<'_>, candidates: &[&'a str], probe: &str) -> &'a str {
-    for &prefix in candidates {
-        let key = format!("{prefix}{probe}");
-        if st.contains(&key) {
-            return prefix;
-        }
-    }
-    ""
-}
-
-fn get_ln_pair(
-    st: &SafetensorsFile<'_>,
-    base: &str,
-    expected_len: usize,
-) -> Result<(Vec<f32>, Vec<f32>), PackError> {
-    let w_key = format!("{base}.weight");
-    let b_key = format!("{base}.bias");
-    let (w, b) = if st.contains(&w_key) && st.contains(&b_key) {
-        (st.tensor_f32(&w_key)?, st.tensor_f32(&b_key)?)
-    } else {
-        (
-            st.tensor_f32(&format!("{base}.gamma"))?,
-            st.tensor_f32(&format!("{base}.beta"))?,
-        )
-    };
-    if w.len() != expected_len || b.len() != expected_len {
-        return Err(PackError::Quant(format!(
-            "LayerNorm '{base}' length mismatch: expected {expected_len}, got ({}, {})",
-            w.len(),
-            b.len()
-        )));
-    }
-    Ok((w, b))
 }
 
 fn infer_bert_num_heads(hidden: usize, override_heads: Option<usize>) -> Result<usize, PackError> {
@@ -677,18 +574,11 @@ pub fn pack_minilm_reranker(
 mod tests {
     use super::*;
     use crate::inspect::inspect_bytes;
+    use crate::pack::det_vec;
     use crate::safetensors::write_safetensors_f32;
     use bge_zh_core::{BgePrecision, BgeZhEngine};
     use minilm_reranker_core::{MiniLmPrecision, MiniLmRerankerEngine};
     use realesrgan_core::{RealEsrganEngine, RealEsrganPrecision};
-
-    fn det_vec(len: usize, seed: usize, scale: f32) -> Vec<f32> {
-        (0..len)
-            .map(|i| {
-                (((i.wrapping_mul(37) + seed.wrapping_mul(13)) % 251) as f32 / 125.0 - 1.0) * scale
-            })
-            .collect()
-    }
 
     #[test]
     fn end_to_end_realesrgan_safetensors_to_engine_upscale()
@@ -763,7 +653,6 @@ mod tests {
         ];
         let upscaled = engine.upscale_rgba(&rgba, 2, 2)?;
         assert_eq!(upscaled.len(), 8 * 8 * 4);
-        // Nearest-neighbor residual + 0.1 constant bias -> ~126, ~176, ~226
         assert!((i32::from(upscaled[0]) - 126).abs() <= 1);
         assert!((i32::from(upscaled[1]) - 176).abs() <= 1);
         assert!((i32::from(upscaled[2]) - 226).abs() <= 1);
