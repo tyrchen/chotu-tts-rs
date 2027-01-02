@@ -9,6 +9,7 @@ import { gtcrnPlugin } from "./gtcrn";
 import { minilmRerankerPlugin } from "./minilm-reranker";
 import { mobilesamPlugin } from "./mobilesam";
 import { modnetPlugin } from "./modnet";
+import { openWakeWordPlugin } from "./openwakeword";
 import { ppOcrv5Plugin } from "./pp-ocrv5";
 import { realesrganPlugin } from "./realesrgan";
 import { rtmposePlugin } from "./rtmpose";
@@ -19,6 +20,7 @@ import { tinyAsrPlugin } from "./tinyasr";
 import { tinyclipPlugin } from "./tinyclip";
 import { tinystoriesPlugin } from "./tinystories";
 import type { ZooModelPlugin } from "./types";
+import { voiceAgentPlugin } from "./voice-agent";
 import { yoloxNanoPlugin } from "./yolox-nano";
 import { yunetPlugin } from "./yunet";
 
@@ -27,8 +29,10 @@ import { yunetPlugin } from "./yunet";
  * Adding a new edge model is a one-line import + append here.
  */
 export const ZOO_PLUGINS: readonly ZooModelPlugin[] = [
+  voiceAgentPlugin,
   chotuTtsPlugin,
   tinyAsrPlugin,
+  openWakeWordPlugin,
   sileroVadPlugin,
   gtcrnPlugin,
   smartTurnPlugin,

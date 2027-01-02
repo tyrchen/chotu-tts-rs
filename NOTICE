@@ -140,3 +140,10 @@ Third-Party & Upstream Acknowledgments:
     - License: Apache License 2.0 (http://www.apache.org/licenses/LICENSE-2.0)
     - models/ettin provides a clean-room pure-Rust ModernBERT (dual-theta RoPE + GeGLU +
       alternating local/global attention) fill-mask & embedding engine and `.ettin` converter.
+
+23. OpenWakeWord v0.1 Pretrained Weights (Mel, Google Speech Embedding & Wake-Word Heads)
+    - Project: dscripka/openWakeWord (https://github.com/dscripka/openWakeWord)
+    - License: Apache License 2.0 (http://www.apache.org/licenses/LICENSE-2.0)
+    - models/openwakeword provides a clean-room pure-Rust streaming 32-band Mel frontend,
+      20-layer Conv2d Google Speech Embedding backbone, multi-wake-word MLP classifier engine
+      (`hey_jarvis`, `alexa`, `hey_mycroft`), and compact `.oww` (INT8/FP16/FP32) converter.

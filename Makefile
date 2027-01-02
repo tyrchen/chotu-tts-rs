@@ -4,6 +4,7 @@
 	build-tinyclip-wasm build-chronos-wasm build-mobilesam-wasm build-ppocr-wasm \
 	build-tinystories-wasm build-realesrgan-wasm build-campplus-wasm build-yunet-wasm \
 	build-rtmpose-wasm build-ced-wasm build-snac-wasm build-minilm-wasm build-ettin-wasm \
+	build-openwakeword-wasm \
 	build-all-wasm build-rt-web build-all-web build-studio studio studio-dev demo demo-tinyasr \
 	pack-lexicon fetch-weights publish-crate
 
@@ -15,14 +16,15 @@ TARGET_DIR := $(shell cargo metadata --format-version 1 --no-deps | bun -e 'cons
 ALL_MODEL_DIRS := \
 	chotu-tts tinyasr silero-vad bge-zh modnet gtcrn smart-turn yolox-nano depth-anything \
 	tinyclip chronos-bolt mobilesam pp-ocrv5 tinystories realesrgan campplus yunet \
-	rtmpose ced-tiny snac minilm-reranker ettin
+	rtmpose ced-tiny snac minilm-reranker ettin openwakeword
 
 ALL_WASM_CRATES := \
 	tensa-zoo-rt chotu-tts-core tinyasr-core silero-vad-core bge-zh-core modnet-core \
 	gtcrn-core smart-turn-core yolox-nano-core depth-anything-core \
 	tinyclip-core chronos-bolt-core mobilesam-core pp-ocrv5-core \
 	tinystories-core realesrgan-core campplus-core yunet-core \
-	rtmpose-core ced-tiny-core snac-core minilm-reranker-core ettin-core
+	rtmpose-core ced-tiny-core snac-core minilm-reranker-core ettin-core \
+	openwakeword-core
 
 define build_wasm_single
 	RUSTFLAGS="-C target-feature=+simd128 -C panic=abort -C opt-level=$(4)" \
@@ -144,12 +146,16 @@ build-minilm-wasm:
 build-ettin-wasm:
 	$(call build_wasm_dual,ettin-core,ettin,ettin_core)
 
+build-openwakeword-wasm:
+	$(call build_wasm_dual,openwakeword-core,openwakeword,openwakeword_core)
+
 build-all-wasm: \
 	build-wasm build-asr-wasm build-vad-wasm build-bge-wasm build-modnet-wasm \
 	build-gtcrn-wasm build-smart-turn-wasm build-yolox-wasm build-depth-wasm \
 	build-tinyclip-wasm build-chronos-wasm build-mobilesam-wasm build-ppocr-wasm \
 	build-tinystories-wasm build-realesrgan-wasm build-campplus-wasm build-yunet-wasm \
-	build-rtmpose-wasm build-ced-wasm build-snac-wasm build-minilm-wasm build-ettin-wasm
+	build-rtmpose-wasm build-ced-wasm build-snac-wasm build-minilm-wasm build-ettin-wasm \
+	build-openwakeword-wasm
 
 build-rt-web:
 	cd crates/tensa-zoo-rt/web && bun install

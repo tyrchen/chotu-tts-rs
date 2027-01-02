@@ -103,6 +103,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "openwakeword-core"
+version = "0.1.2"
+dependencies = [
+ "tensa-zoo-rt",
+ "wasm-bindgen",
+]
+
+[[package]]
 name = "pp-ocrv5-core"
 version = "0.1.2"
 dependencies = [
