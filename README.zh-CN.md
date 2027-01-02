@@ -14,6 +14,7 @@
 | :--- | :--- | :---: | :---: | :---: | :--- |
 | **`chotu-tts`** | 中英双语流式语音合成（TTS） | **`909 KB`**（`.ctts` INT8） | `65 KB` / `~27 KB` | **`40–45× RT`**（`<10 ms` 首包） | [`models/chotu-tts/`](./models/chotu-tts/) |
 | **`tinyasr`** | 中英双语流式语音识别（ASR） | **`18.5–25.0 MiB`**（`.tzf.gz`） | `323 KB` / `~128 KB` | **`3.3–5.0× RT`**（实时麦克风） | [`models/tinyasr/`](./models/tinyasr/) |
+| **`moonshine-tiny`** | 英文端到端原始波形语音识别（27.1M Partial-RoPE 6+6） | **`17.24 MiB`**（`.mshn` Q4） | `119 KB` / `~45 KB` | **`20–28× RT`**（`RTF 0.036`） | [`models/moonshine-tiny/`](./models/moonshine-tiny/) |
 | **`silero-vad`** | 实时语音活动检测（16 kHz） | **`541 KB`**（`.svad` INT8） | `54 KB` / `~23 KB` | **`< 0.3 ms / 32 ms`** 帧 | [`models/silero-vad/`](./models/silero-vad/) |
 | **`openwakeword`** | 多唤醒词流式检测（`hey_jarvis` / `alexa` / `hey_mycroft`） | **`1.06 MiB`**（`.oww` INT8） | `82 KB` / `~35 KB` | **`2.8 ms / 80 ms`**（**`29× RT`**） | [`models/openwakeword/`](./models/openwakeword/) |
 | **`gtcrn`** | 实时语音降噪增强（16 kHz） | **`98 KB`**（`.gtcrn` FP16） | `61 KB` / `~26 KB` | **`> 30× RT`** 流式处理 | [`models/gtcrn/`](./models/gtcrn/) |

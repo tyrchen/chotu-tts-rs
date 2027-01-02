@@ -14,6 +14,7 @@ All 27 models run 100% locally in pure Rust + WebAssembly (`+simd128` & `+relaxe
 | :--- | :--- | :---: | :---: | :---: | :--- |
 | **`chotu-tts`** | Bilingual (`zh + en`) streaming TTS | **`909 KB`** (`.ctts` INT8) | `65 KB` / `~27 KB` | **`40–45× RT`** (`<10 ms` TTFA) | [`models/chotu-tts/`](./models/chotu-tts/) |
 | **`tinyasr`** | Bilingual (`zh + en`) streaming ASR | **`18.5–25.0 MiB`** (`.tzf.gz`) | `323 KB` / `~128 KB` | **`3.3–5.0× RT`** (Live Mic) | [`models/tinyasr/`](./models/tinyasr/) |
+| **`moonshine-tiny`** | English Raw-Waveform ASR (27.1M Partial-RoPE 6+6) | **`17.24 MiB`** (`.mshn` Q4) | `119 KB` / `~45 KB` | **`20–28× RT`** (`RTF 0.036`) | [`models/moonshine-tiny/`](./models/moonshine-tiny/) |
 | **`silero-vad`** | Voice Activity Detection (16 kHz) | **`541 KB`** (`.svad` INT8) | `54 KB` / `~23 KB` | **`< 0.3 ms / 32 ms`** frame | [`models/silero-vad/`](./models/silero-vad/) |
 | **`openwakeword`** | Multi-Wake-Word Streaming KWS (`hey_jarvis`, `alexa`, `hey_mycroft`) | **`1.06 MiB`** (`.oww` INT8) | `82 KB` / `~35 KB` | **`2.8 ms / 80 ms`** (**`29× RT`**) | [`models/openwakeword/`](./models/openwakeword/) |
 | **`gtcrn`** | Speech Denoising / Enhancement (16 kHz) | **`98 KB`** (`.gtcrn` FP16) | `61 KB` / `~26 KB` | **`> 30× RT`** streaming | [`models/gtcrn/`](./models/gtcrn/) |
