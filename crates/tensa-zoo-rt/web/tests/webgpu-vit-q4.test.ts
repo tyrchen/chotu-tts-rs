@@ -2,8 +2,10 @@ import { describe, expect, test } from "bun:test";
 import { existsSync, readFileSync } from "node:fs";
 import { resolve } from "node:path";
 import {
+  ALL_WGSL_SHADERS,
   BinaryWriter,
   GPU_MAP_READ,
+  REALESRGAN_WGSL_SHADERS,
   WEBGPU_Q4_WGSL_SHADERS,
   WEBGPU_VIT_WGSL_SHADERS,
   WGSL_GELU_F32,
@@ -341,6 +343,55 @@ describe("WebGPU Q4 Group-64 & Transformer WGSL shaders", () => {
     expect(WGSL_MHA_SDPA_F32).toContain("p.causal");
     expect(WGSL_GELU_F32).toContain("fn erf_f32(");
     expect(WGSL_SWIGLU_F32).toContain("silu * up[i]");
+  });
+
+  test("no WGSL shader declares a WGSL reserved keyword as a variable, parameter, or struct field", () => {
+    // Regression guard for Dawn/Tint parser errors (e.g. `let patch = gid.y;` in
+    // `WGSL_TOKENS_TO_CHW_F32` was rejected because `patch` is a WGSL reserved word per §15.3).
+    const wgslReservedWords = new Set([
+      "NULL", "Self", "abstract", "active", "alignas", "alignof", "as", "asm",
+      "asm_fragment", "async", "attribute", "auto", "await", "become", "cast",
+      "catch", "class", "co_await", "co_return", "co_yield", "coherent",
+      "column_major", "common", "compile", "compile_fragment", "concept",
+      "const_cast", "consteval", "constexpr", "constinit", "crate", "debugger",
+      "decltype", "delete", "demote", "demote_to_helper", "do", "dynamic_cast",
+      "enum", "explicit", "export", "extends", "extern", "external", "fallthrough",
+      "filter", "final", "finally", "friend", "from", "fxgroup", "get", "goto",
+      "groupshared", "highp", "impl", "implements", "import", "inline", "instanceof",
+      "interface", "layout", "lowp", "macro", "macro_rules", "match", "mediump",
+      "meta", "mod", "module", "move", "mut", "mutable", "namespace", "new", "nil",
+      "noexcept", "noinline", "nointerpolation", "non_coherent", "noncoherent",
+      "noperspective", "null", "nullptr", "of", "operator", "package", "packoffset",
+      "partition", "pass", "patch", "pixelfragment", "precise", "precision",
+      "premerge", "priv", "protected", "pub", "public", "readonly", "ref",
+      "regardless", "register", "reinterpret_cast", "require", "resource",
+      "restrict", "self", "set", "shared", "sizeof", "smooth", "snorm", "static",
+      "static_assert", "static_cast", "std", "subroutine", "super", "target",
+      "template", "this", "thread_local", "throw", "trait", "try", "type",
+      "typedef", "typeid", "typename", "typeof", "union", "unless", "unorm",
+      "unsafe", "unsized", "use", "using", "varying", "virtual", "volatile",
+      "wgsl", "where", "with", "writeonly", "yield",
+    ]);
+
+    const all23Shaders: Array<[string, string]> = [
+      ...Object.entries(ALL_WGSL_SHADERS).map(([k, v]): [string, string] => [`ALL.${k}`, v]),
+      ...Object.entries(REALESRGAN_WGSL_SHADERS).map(([k, v]): [string, string] => [`ESRG.${k}`, v]),
+      ...Object.entries(WEBGPU_Q4_WGSL_SHADERS).map(([k, v]): [string, string] => [`Q4.${k}`, v]),
+      ...Object.entries(WEBGPU_VIT_WGSL_SHADERS).map(([k, v]): [string, string] => [`VIT.${k}`, v]),
+    ];
+    expect(all23Shaders.length).toBe(23);
+
+    const declRe = /\b(?:let|var(?:\s*<[^>]+>)?|const)\s+([A-Za-z_][A-Za-z0-9_]*)\b/g;
+    for (const [label, src] of all23Shaders) {
+      let m: RegExpExecArray | null;
+      while ((m = declRe.exec(src)) !== null) {
+        const ident = m[1]!;
+        expect(
+          wgslReservedWords.has(ident),
+          `${label} uses WGSL reserved keyword '${ident}' as an identifier`,
+        ).toBe(false);
+      }
+    }
   });
 
   test("Q4 Group-64 u32 packing & reference evaluator match quantizeGroupQ4 bit-for-bit (aligned and tail-padded cols)", () => {
