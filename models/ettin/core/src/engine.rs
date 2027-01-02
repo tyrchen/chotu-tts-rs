@@ -7,11 +7,10 @@
 
 use tensa_zoo_rt::BinaryReader;
 use tensa_zoo_rt::attn::{MhaSdpaParams, RopeMode, rope_inplace_f32, sdpa_mha_windowed_f32};
-use tensa_zoo_rt::nn::{Q4Linear, push_json_escaped};
+use tensa_zoo_rt::nn::{Q4Linear, prepare_q4_batch_activations_i8, push_json_escaped};
 use tensa_zoo_rt::norm::layer_norm_inplace;
 use tensa_zoo_rt::quant::{
     QuantizedActivationsI8, dequant_row_q8, linear_q8_per_channel_batch_with_scratch,
-    prepare_q4_activations_i8,
 };
 use tensa_zoo_rt::simd::{
     add_slice_f32, dot_f32, geglu_f32, gelu_exact_inplace, l2_normalize_inplace, softmax_inplace,
@@ -428,7 +427,7 @@ impl EttinEngine {
             };
 
             if layer.q_w.is_q4() {
-                prepare_q4_activations_i8(attn_in, d, seq_len, d, Q4_GROUP_SIZE, &mut xq_buf);
+                prepare_q4_batch_activations_i8(attn_in, d, seq_len, d, Q4_GROUP_SIZE, &mut xq_buf);
                 layer
                     .q_w
                     .linear_batch_prequant(attn_in, &xq_buf, seq_len, &mut q, &mut q_scratch);
@@ -497,7 +496,7 @@ impl EttinEngine {
             }
 
             if layer.mlp_gate_w.is_q4() {
-                prepare_q4_activations_i8(&x_norm, d, seq_len, d, Q4_GROUP_SIZE, &mut xq_buf);
+                prepare_q4_batch_activations_i8(&x_norm, d, seq_len, d, Q4_GROUP_SIZE, &mut xq_buf);
                 layer.mlp_gate_w.linear_batch_prequant(
                     &x_norm,
                     &xq_buf,

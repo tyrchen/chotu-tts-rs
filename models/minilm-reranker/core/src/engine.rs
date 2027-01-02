@@ -7,8 +7,8 @@
 use tensa_zoo_rt::BinaryReader;
 use tensa_zoo_rt::attn::{MhaSdpaParams, sdpa_mha_strided_f32};
 use tensa_zoo_rt::math::{sigmoid, tanh_fast};
-use tensa_zoo_rt::nn::Q4Linear;
-use tensa_zoo_rt::quant::{QuantizedActivationsI8, prepare_q4_activations_i8};
+use tensa_zoo_rt::nn::{Q4Linear, prepare_q4_batch_activations_i8};
+use tensa_zoo_rt::quant::QuantizedActivationsI8;
 use tensa_zoo_rt::simd::{add_slice_f32, gelu_exact_inplace, layer_norm_inplace, linear_vec};
 use tensa_zoo_rt::tokenizer::WordPieceTokenizer;
 
@@ -371,7 +371,14 @@ impl MiniLmRerankerEngine {
 
         // 2. 6-layer BERT Transformer Encoder
         for layer in &self.layers {
-            prepare_q4_activations_i8(&ws.h[..sd], d, seq_len, d, Q4_GROUP_SIZE, &mut ws.xq_buf);
+            prepare_q4_batch_activations_i8(
+                &ws.h[..sd],
+                d,
+                seq_len,
+                d,
+                Q4_GROUP_SIZE,
+                &mut ws.xq_buf,
+            );
             layer.q_w.linear_batch_prequant(
                 &ws.h[..sd],
                 &ws.xq_buf,
@@ -413,7 +420,14 @@ impl MiniLmRerankerEngine {
                 &mut ws.scores,
             );
 
-            prepare_q4_activations_i8(&ws.ctx[..sd], d, seq_len, d, Q4_GROUP_SIZE, &mut ws.xq_buf);
+            prepare_q4_batch_activations_i8(
+                &ws.ctx[..sd],
+                d,
+                seq_len,
+                d,
+                Q4_GROUP_SIZE,
+                &mut ws.xq_buf,
+            );
             layer.o_w.linear_batch_prequant(
                 &ws.ctx[..sd],
                 &ws.xq_buf,
@@ -431,7 +445,14 @@ impl MiniLmRerankerEngine {
                 );
             }
 
-            prepare_q4_activations_i8(&ws.h[..sd], d, seq_len, d, Q4_GROUP_SIZE, &mut ws.xq_buf);
+            prepare_q4_batch_activations_i8(
+                &ws.h[..sd],
+                d,
+                seq_len,
+                d,
+                Q4_GROUP_SIZE,
+                &mut ws.xq_buf,
+            );
             layer.ffn_up_w.linear_batch_prequant(
                 &ws.h[..sd],
                 &ws.xq_buf,
@@ -441,7 +462,7 @@ impl MiniLmRerankerEngine {
             );
             gelu_exact_inplace(&mut ws.mid[..si]);
 
-            prepare_q4_activations_i8(
+            prepare_q4_batch_activations_i8(
                 &ws.mid[..si],
                 inter,
                 seq_len,

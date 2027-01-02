@@ -7,12 +7,9 @@ use tensa_zoo_rt::BinaryReader;
 use tensa_zoo_rt::attn::{MhaSdpaParams, sdpa_mha_strided_f32};
 use tensa_zoo_rt::conv::{ConvTranspose2dParams, conv_transpose_2d_f32};
 use tensa_zoo_rt::math::sin_cos_fast;
-use tensa_zoo_rt::nn::Conv2dLayer;
+use tensa_zoo_rt::nn::{Conv2dLayer, Q4Linear, prepare_q4_batch_activations_i8};
 use tensa_zoo_rt::norm::{layer_norm_2d_chw_inplace, layer_norm_inplace};
-use tensa_zoo_rt::quant::{
-    QuantizedActivationsI8, linear_q4_group_batch, linear_q4_group_batch_prequant,
-    linear_q8_per_channel_batch_with_scratch, prepare_q4_activations_i8,
-};
+use tensa_zoo_rt::quant::{QuantizedActivationsI8, linear_q8_per_channel_batch_with_scratch};
 use tensa_zoo_rt::simd::{
     EpilogueAct, add_slice_f32, gelu_exact_inplace, relu_inplace, sigmoid_inplace,
 };
@@ -53,13 +50,7 @@ enum QuantMatrix {
         scales: Vec<f32>,
         data: Vec<i8>,
     },
-    Q4 {
-        rows: usize,
-        cols: usize,
-        group_size: usize,
-        scales: Vec<f32>,
-        packed: Vec<u8>,
-    },
+    Q4(Q4Linear),
 }
 
 impl QuantMatrix {
@@ -82,27 +73,9 @@ impl QuantMatrix {
                     data,
                 })
             }
-            LinearPrecision::Q4Group => {
-                if !cols.is_multiple_of(2) || group_size == 0 || !group_size.is_multiple_of(2) {
-                    return Err("msam: invalid q4 matrix dimensions");
-                }
-                let groups_per_row = cols.div_ceil(group_size);
-                let scales = r.vec_f16_as_f32(
-                    rows.checked_mul(groups_per_row)
-                        .ok_or("msam: q4 scale overflow")?,
-                )?;
-                let bytes_per_row = cols / 2;
-                let packed = r
-                    .take(rows.checked_mul(bytes_per_row).ok_or("msam: q4 overflow")?)?
-                    .to_vec();
-                Ok(Self::Q4 {
-                    rows,
-                    cols,
-                    group_size,
-                    scales,
-                    packed,
-                })
-            }
+            LinearPrecision::Q4Group => Ok(Self::Q4(Q4Linear::from_reader(
+                r, rows, cols, group_size, false,
+            )?)),
         }
     }
 
@@ -135,28 +108,7 @@ impl QuantMatrix {
                     scratch,
                 );
             }
-            Self::Q4 {
-                rows,
-                cols,
-                group_size,
-                scales,
-                packed,
-            } => {
-                linear_q4_group_batch(
-                    x,
-                    *cols,
-                    seq_len,
-                    *cols,
-                    packed,
-                    scales,
-                    *group_size,
-                    *rows,
-                    Some(bias),
-                    out,
-                    false,
-                    scratch,
-                );
-            }
+            Self::Q4(q4) => q4.linear_batch(x, seq_len, Some(bias), out, scratch),
         }
     }
 
@@ -190,26 +142,7 @@ impl QuantMatrix {
                     scratch,
                 );
             }
-            Self::Q4 {
-                rows,
-                cols,
-                scales,
-                packed,
-                ..
-            } => {
-                linear_q4_group_batch_prequant(
-                    x,
-                    *cols,
-                    xq,
-                    packed,
-                    scales,
-                    *rows,
-                    Some(bias),
-                    out,
-                    false,
-                    scratch,
-                );
-            }
+            Self::Q4(q4) => q4.linear_batch_prequant(x, xq, Some(bias), out, scratch),
         }
     }
 }
@@ -588,7 +521,7 @@ impl TinyViTBlock {
         let total_tok = num_win * win_area;
 
         self.attn_norm.apply_tokens(win_buf, total_tok, dim, LN_EPS);
-        prepare_q4_activations_i8(win_buf, dim, total_tok, dim, q4_group, xq);
+        prepare_q4_batch_activations_i8(win_buf, dim, total_tok, dim, q4_group, xq);
 
         let mut q_buf = vec![0.0f32; total_tok * dim];
         let mut k_buf = vec![0.0f32; total_tok * dim];
@@ -1490,7 +1423,7 @@ impl MobileSamEngine {
         let mut layer0_t2i_k = vec![0.0f32; n_img * internal_dim];
         let mut layer0_t2i_v = vec![0.0f32; n_img * internal_dim];
         let mut layer0_i2t_q = vec![0.0f32; n_img * internal_dim];
-        prepare_q4_activations_i8(
+        prepare_q4_batch_activations_i8(
             &k0_in,
             self.prompt_dim,
             n_img,

@@ -5,10 +5,9 @@
 
 use tensa_zoo_rt::BinaryReader;
 use tensa_zoo_rt::attn::{MhaSdpaParams, sdpa_mha_strided_f32};
-use tensa_zoo_rt::nn::Q4Linear;
+use tensa_zoo_rt::nn::{Q4Linear, prepare_q4_batch_activations_i8};
 use tensa_zoo_rt::quant::{
     QuantizedActivationsI8, dequant_row_q8, linear_q8_per_channel_batch_with_scratch,
-    prepare_q4_activations_i8,
 };
 use tensa_zoo_rt::simd::{
     add_slice_f32, dot_f32, gelu_exact_inplace, l2_normalize_inplace, layer_norm_inplace,
@@ -341,7 +340,7 @@ impl BgeZhEngine {
 
         // 2. Transformer encoder blocks
         for layer in &self.layers {
-            prepare_q4_activations_i8(&h, d, seq_len, d, Q4_GROUP_SIZE, &mut xq_buf);
+            prepare_q4_batch_activations_i8(&h, d, seq_len, d, Q4_GROUP_SIZE, &mut xq_buf);
             layer.q_w.linear_batch_prequant(
                 &h,
                 &xq_buf,

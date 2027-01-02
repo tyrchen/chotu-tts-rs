@@ -7,10 +7,8 @@
 use tensa_zoo_rt::BinaryReader;
 use tensa_zoo_rt::attn::{MhaSdpaParams, sdpa_mha_strided_f32};
 use tensa_zoo_rt::conv::{Conv2dParams, conv2d_f32};
-use tensa_zoo_rt::nn::Q4Linear;
-use tensa_zoo_rt::quant::{
-    QuantizedActivationsI8, linear_q8_per_channel_batch_with_scratch, prepare_q4_activations_i8,
-};
+use tensa_zoo_rt::nn::{Q4Linear, prepare_q4_batch_activations_i8};
+use tensa_zoo_rt::quant::{QuantizedActivationsI8, linear_q8_per_channel_batch_with_scratch};
 use tensa_zoo_rt::simd::{
     add_slice_f32, dot_f32, gelu_exact_inplace, l2_normalize_inplace, layer_norm_inplace,
     quick_gelu_inplace, softmax_inplace,
@@ -726,7 +724,7 @@ fn run_transformer_layers(
             );
         }
 
-        prepare_q4_activations_i8(
+        prepare_q4_batch_activations_i8(
             &norm_buf,
             hidden,
             seq_len,
@@ -763,9 +761,14 @@ fn run_transformer_layers(
             &mut scores,
         );
 
-        layer
-            .o_w
-            .linear_batch(&ctx, seq_len, Some(&layer.o_b), &mut proj, scratch);
+        layer.o_w.linear_batch_with_xq(
+            &ctx,
+            seq_len,
+            Some(&layer.o_b),
+            &mut proj,
+            &mut xq_buf,
+            scratch,
+        );
         add_slice_f32(tokens, &proj);
 
         // Pre-LN Feed-Forward block

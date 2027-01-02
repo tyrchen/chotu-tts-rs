@@ -9,7 +9,7 @@ use std::collections::HashMap;
 
 use tensa_zoo_rt::BinaryReader;
 use tensa_zoo_rt::attn::{MhaSdpaParams, sdpa_mha_kv_cache_f32, sdpa_mha_strided_f32};
-use tensa_zoo_rt::nn::{Q4Linear, push_json_escaped};
+use tensa_zoo_rt::nn::{Q4Linear, prepare_q4_batch_activations_i8, push_json_escaped};
 use tensa_zoo_rt::quant::{QuantizedActivationsI8, prepare_q4_activations_i8};
 use tensa_zoo_rt::simd::{
     add_slice_f32, gelu_exact_inplace, layer_norm_inplace, log_sum_exp, scale_slice_f32,
@@ -526,7 +526,7 @@ impl OpusMtEngine {
         let mut xq = QuantizedActivationsI8::default();
 
         for layer in &self.enc_layers {
-            prepare_q4_activations_i8(&h, d, seq_len, d, Q4_GROUP_SIZE, &mut xq);
+            prepare_q4_batch_activations_i8(&h, d, seq_len, d, Q4_GROUP_SIZE, &mut xq);
             layer
                 .q
                 .w
@@ -559,10 +559,14 @@ impl OpusMtEngine {
                 &mut scores,
             );
 
-            layer
-                .o
-                .w
-                .linear_batch(&ctx, seq_len, Some(&layer.o.b), &mut proj, &mut q_scratch);
+            layer.o.w.linear_batch_with_xq(
+                &ctx,
+                seq_len,
+                Some(&layer.o.b),
+                &mut proj,
+                &mut xq,
+                &mut q_scratch,
+            );
             add_slice_f32(&mut h, &proj);
             for t in 0..seq_len {
                 layer_norm_inplace(
@@ -573,19 +577,27 @@ impl OpusMtEngine {
                 );
             }
 
-            layer
-                .fc1
-                .w
-                .linear_batch(&h, seq_len, Some(&layer.fc1.b), &mut mid, &mut q_scratch);
+            layer.fc1.w.linear_batch_with_xq(
+                &h,
+                seq_len,
+                Some(&layer.fc1.b),
+                &mut mid,
+                &mut xq,
+                &mut q_scratch,
+            );
             if self.use_swish {
                 silu_inplace(&mut mid);
             } else {
                 gelu_exact_inplace(&mut mid);
             }
-            layer
-                .fc2
-                .w
-                .linear_batch(&mid, seq_len, Some(&layer.fc2.b), &mut proj, &mut q_scratch);
+            layer.fc2.w.linear_batch_with_xq(
+                &mid,
+                seq_len,
+                Some(&layer.fc2.b),
+                &mut proj,
+                &mut xq,
+                &mut q_scratch,
+            );
             add_slice_f32(&mut h, &proj);
             for t in 0..seq_len {
                 layer_norm_inplace(
@@ -612,7 +624,7 @@ impl OpusMtEngine {
         let mut cross_v = Vec::with_capacity(self.dec_layers.len());
         let mut xq = QuantizedActivationsI8::default();
         let mut scratch = Vec::new();
-        prepare_q4_activations_i8(enc_hidden, d, src_len, d, Q4_GROUP_SIZE, &mut xq);
+        prepare_q4_batch_activations_i8(enc_hidden, d, src_len, d, Q4_GROUP_SIZE, &mut xq);
 
         for layer in &self.dec_layers {
             let mut ck = vec![0.0f32; src_len * d];

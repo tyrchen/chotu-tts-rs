@@ -10,7 +10,9 @@ use tensa_zoo_rt::attn::{
     MhaSdpaParams, rope_apply_cos_sin_half_split_f32, sdpa_mha_kv_cache_f32, sdpa_mha_strided_f32,
 };
 use tensa_zoo_rt::math::{powf_fast, sin_cos_fast};
-use tensa_zoo_rt::nn::{Q4Linear, SampleParams, SplitMix64, sample_logits};
+use tensa_zoo_rt::nn::{
+    Q4Linear, SampleParams, SplitMix64, prepare_q4_batch_activations_i8, sample_logits,
+};
 use tensa_zoo_rt::norm::{rms_norm_inplace, rms_norm_into};
 use tensa_zoo_rt::quant::{QuantizedActivationsI8, prepare_q4_activations_i8};
 use tensa_zoo_rt::simd::{add_slice_f32, sample_top_k_top_p, swiglu_f32};
@@ -510,7 +512,7 @@ impl SmolLm2Engine {
                 );
             }
 
-            prepare_q4_activations_i8(&x_norm, d, seq_len, d, Q4_GROUP_SIZE, &mut xq_buf);
+            prepare_q4_batch_activations_i8(&x_norm, d, seq_len, d, Q4_GROUP_SIZE, &mut xq_buf);
             layer
                 .q_w
                 .linear_batch_prequant(&x_norm, &xq_buf, None, &mut q, &mut q_scratch);
@@ -562,9 +564,14 @@ impl SmolLm2Engine {
                 &mut scores,
             );
 
-            layer
-                .o_w
-                .linear_batch(&ctx, seq_len, None, &mut proj, &mut q_scratch);
+            layer.o_w.linear_batch_with_xq(
+                &ctx,
+                seq_len,
+                None,
+                &mut proj,
+                &mut xq_buf,
+                &mut q_scratch,
+            );
             add_slice_f32(&mut h, &proj);
 
             // Pre-RMSNorm 2 + SwiGLU MLP
@@ -576,7 +583,7 @@ impl SmolLm2Engine {
                     self.rms_norm_eps,
                 );
             }
-            prepare_q4_activations_i8(&x_norm, d, seq_len, d, Q4_GROUP_SIZE, &mut xq_buf);
+            prepare_q4_batch_activations_i8(&x_norm, d, seq_len, d, Q4_GROUP_SIZE, &mut xq_buf);
             layer
                 .gate_w
                 .linear_batch_prequant(&x_norm, &xq_buf, None, &mut gate, &mut q_scratch);
@@ -584,9 +591,14 @@ impl SmolLm2Engine {
                 .up_w
                 .linear_batch_prequant(&x_norm, &xq_buf, None, &mut up, &mut q_scratch);
             swiglu_f32(&gate, &up, &mut mid);
-            layer
-                .down_w
-                .linear_batch(&mid, seq_len, None, &mut proj, &mut q_scratch);
+            layer.down_w.linear_batch_with_xq(
+                &mid,
+                seq_len,
+                None,
+                &mut proj,
+                &mut xq_buf,
+                &mut q_scratch,
+            );
             add_slice_f32(&mut h, &proj);
         }
 
@@ -866,7 +878,9 @@ mod tests {
         assert_eq!(engine.bos_token_id(), 1);
         assert_eq!(engine.eos_token_id(), 2);
 
-        // 1. Verify batched prefill matches pure token-by-token KV-cache decode
+        // 1. Verify batched W4A8 prefill agrees closely with token-by-token KV-cache decode
+        //    (same top-1 token and high logit cosine similarity; prefill uses packed W4A8 while
+        //    native single-token decode uses W4A32).
         let short_ids = engine.prefill("<|im_start|>user\nHi<|im_end|>\n");
         assert!(short_ids.len() >= 5);
         let short_last = short_ids[short_ids.len() - 1];
@@ -876,14 +890,30 @@ mod tests {
         for &tok in &short_ids {
             short_seq = engine.forward_token_logits(tok).to_vec();
         }
-        let max_diff = short_prefill
+        let (mut dot, mut na, mut nb) = (0.0f64, 0.0f64, 0.0f64);
+        for (&a, &b) in short_prefill.iter().zip(short_seq.iter()) {
+            dot += f64::from(a) * f64::from(b);
+            na += f64::from(a) * f64::from(a);
+            nb += f64::from(b) * f64::from(b);
+        }
+        let cos = dot / (na.sqrt() * nb.sqrt()).max(1e-12);
+        let top1_prefill = short_prefill
             .iter()
-            .zip(short_seq.iter())
-            .map(|(a, b)| (a - b).abs())
-            .fold(0.0f32, f32::max);
+            .enumerate()
+            .max_by(|a, b| a.1.total_cmp(b.1))
+            .map(|(i, _)| i);
+        let top1_seq = short_seq
+            .iter()
+            .enumerate()
+            .max_by(|a, b| a.1.total_cmp(b.1))
+            .map(|(i, _)| i);
+        assert_eq!(
+            top1_prefill, top1_seq,
+            "prefill vs token-by-token top1 mismatch (cos={cos:.6})"
+        );
         assert!(
-            max_diff < 2e-3,
-            "prefill vs token-by-token max_diff too large: {max_diff}"
+            cos > 0.995,
+            "prefill vs token-by-token cosine too low: {cos:.6}"
         );
 
         // 2. Real instruction Q&A: capital of France

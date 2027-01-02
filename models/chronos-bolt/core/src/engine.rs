@@ -6,9 +6,9 @@
 
 use tensa_zoo_rt::BinaryReader;
 use tensa_zoo_rt::attn::{MhaSdpaParams, fill_t5_rel_pos_bias_f32, sdpa_mha_strided_f32};
-use tensa_zoo_rt::nn::Q4Linear;
+use tensa_zoo_rt::nn::{Q4Linear, prepare_q4_batch_activations_i8};
 use tensa_zoo_rt::norm::{rms_norm_inplace, rms_norm_into};
-use tensa_zoo_rt::quant::{QuantizedActivationsI8, prepare_q4_activations_i8};
+use tensa_zoo_rt::quant::QuantizedActivationsI8;
 use tensa_zoo_rt::simd::{add_slice_f32, linear_batch, linear_vec, relu_inplace};
 
 const MAGIC: &[u8; 4] = b"CBLT";
@@ -472,7 +472,7 @@ impl ChronosBoltEngine {
                     self.ln_eps,
                 );
             }
-            prepare_q4_activations_i8(&normed, d, enc_len, d, Q4_GROUP_SIZE, &mut xq_buf);
+            prepare_q4_batch_activations_i8(&normed, d, enc_len, d, Q4_GROUP_SIZE, &mut xq_buf);
             block
                 .q
                 .linear_batch_prequant(&normed, &xq_buf, None, &mut q, &mut q_scratch);
@@ -502,9 +502,14 @@ impl ChronosBoltEngine {
                 &mut attn_scratch,
             );
 
-            block
-                .o
-                .linear_batch(&attn_out, enc_len, None, &mut proj, &mut q_scratch);
+            block.o.linear_batch_with_xq(
+                &attn_out,
+                enc_len,
+                None,
+                &mut proj,
+                &mut xq_buf,
+                &mut q_scratch,
+            );
             add_slice_f32(&mut h, &proj);
 
             for t in 0..enc_len {
@@ -515,13 +520,23 @@ impl ChronosBoltEngine {
                     self.ln_eps,
                 );
             }
-            block
-                .wi
-                .linear_batch(&normed, enc_len, None, &mut ff_mid, &mut q_scratch);
+            block.wi.linear_batch_with_xq(
+                &normed,
+                enc_len,
+                None,
+                &mut ff_mid,
+                &mut xq_buf,
+                &mut q_scratch,
+            );
             relu_inplace(&mut ff_mid);
-            block
-                .wo
-                .linear_batch(&ff_mid, enc_len, None, &mut proj, &mut q_scratch);
+            block.wo.linear_batch_with_xq(
+                &ff_mid,
+                enc_len,
+                None,
+                &mut proj,
+                &mut xq_buf,
+                &mut q_scratch,
+            );
             add_slice_f32(&mut h, &proj);
         }
 
@@ -567,7 +582,7 @@ impl ChronosBoltEngine {
         };
 
         // Pre-quantize encoder hidden states once and reuse across all decoder cross-attn K/V layers.
-        prepare_q4_activations_i8(&h, d, enc_len, d, Q4_GROUP_SIZE, &mut xq_buf);
+        prepare_q4_batch_activations_i8(&h, d, enc_len, d, Q4_GROUP_SIZE, &mut xq_buf);
 
         for block in &self.dec_blocks {
             // Self-Attention (q_len = 1, kv_len = 1)

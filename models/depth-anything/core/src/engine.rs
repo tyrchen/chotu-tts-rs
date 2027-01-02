@@ -5,11 +5,8 @@
 use tensa_zoo_rt::BinaryReader;
 use tensa_zoo_rt::attn::{MhaSdpaParams, sdpa_mha_strided_f32};
 use tensa_zoo_rt::conv::{ConvTranspose2dParams, conv_transpose_2d_f32};
-use tensa_zoo_rt::nn::Conv2dLayer;
-use tensa_zoo_rt::quant::{
-    QuantizedActivationsI8, linear_q4_group_batch, linear_q4_group_batch_prequant,
-    linear_q8_per_channel_batch_with_scratch, prepare_q4_activations_i8,
-};
+use tensa_zoo_rt::nn::{Conv2dLayer, Q4Linear, prepare_q4_batch_activations_i8};
+use tensa_zoo_rt::quant::{QuantizedActivationsI8, linear_q8_per_channel_batch_with_scratch};
 use tensa_zoo_rt::simd::{
     EpilogueAct, add_slice_f32, gelu_exact_inplace, layer_norm_inplace,
     layer_scale_add_residual_f32, relu_inplace,
@@ -52,12 +49,7 @@ enum QuantMatrix {
         scales: Vec<f32>,
         data: Vec<i8>,
     },
-    Q4 {
-        rows: usize,
-        cols: usize,
-        scales: Vec<f32>,
-        packed: Vec<u8>,
-    },
+    Q4(Q4Linear),
 }
 
 impl QuantMatrix {
@@ -79,26 +71,13 @@ impl QuantMatrix {
                     data,
                 })
             }
-            DepthPrecision::Q4Group64 => {
-                if !cols.is_multiple_of(2) {
-                    return Err("dpt: q4 matrix cols must be even");
-                }
-                let groups_per_row = cols.div_ceil(Q4_GROUP_SIZE);
-                let scales = r.vec_f16_as_f32(
-                    rows.checked_mul(groups_per_row)
-                        .ok_or("dpt: q4 scale overflow")?,
-                )?;
-                let bytes_per_row = cols / 2;
-                let packed = r
-                    .take(rows.checked_mul(bytes_per_row).ok_or("dpt: q4 overflow")?)?
-                    .to_vec();
-                Ok(Self::Q4 {
-                    rows,
-                    cols,
-                    scales,
-                    packed,
-                })
-            }
+            DepthPrecision::Q4Group64 => Ok(Self::Q4(Q4Linear::from_reader(
+                r,
+                rows,
+                cols,
+                Q4_GROUP_SIZE,
+                false,
+            )?)),
         }
     }
 
@@ -108,6 +87,7 @@ impl QuantMatrix {
         seq_len: usize,
         bias: &[f32],
         out: &mut [f32],
+        xq_scratch: &mut QuantizedActivationsI8,
         scratch: &mut Vec<f32>,
     ) {
         match self {
@@ -131,26 +111,8 @@ impl QuantMatrix {
                     scratch,
                 );
             }
-            Self::Q4 {
-                rows,
-                cols,
-                scales,
-                packed,
-            } => {
-                linear_q4_group_batch(
-                    x,
-                    *cols,
-                    seq_len,
-                    *cols,
-                    packed,
-                    scales,
-                    Q4_GROUP_SIZE,
-                    *rows,
-                    Some(bias),
-                    out,
-                    false,
-                    scratch,
-                );
+            Self::Q4(q4) => {
+                q4.linear_batch_with_xq(x, seq_len, Some(bias), out, xq_scratch, scratch)
             }
         }
     }
@@ -185,25 +147,7 @@ impl QuantMatrix {
                     scratch,
                 );
             }
-            Self::Q4 {
-                rows,
-                cols,
-                scales,
-                packed,
-            } => {
-                linear_q4_group_batch_prequant(
-                    x,
-                    *cols,
-                    xq,
-                    packed,
-                    scales,
-                    *rows,
-                    Some(bias),
-                    out,
-                    false,
-                    scratch,
-                );
-            }
+            Self::Q4(q4) => q4.linear_batch_prequant(x, xq, Some(bias), out, scratch),
         }
     }
 }
@@ -922,7 +866,7 @@ impl DepthAnythingEngine {
                     LN_EPS,
                 );
             }
-            prepare_q4_activations_i8(&norm_buf, d, seq_len, d, Q4_GROUP_SIZE, &mut xq_buf);
+            prepare_q4_batch_activations_i8(&norm_buf, d, seq_len, d, Q4_GROUP_SIZE, &mut xq_buf);
             blk.q_w.linear_batch_prequant(
                 &norm_buf,
                 &xq_buf,
@@ -967,8 +911,14 @@ impl DepthAnythingEngine {
                 &mut scores,
             );
 
-            blk.o_w
-                .linear_batch(&ctx, seq_len, &blk.o_b, &mut proj, &mut scratch);
+            blk.o_w.linear_batch(
+                &ctx,
+                seq_len,
+                &blk.o_b,
+                &mut proj,
+                &mut xq_buf,
+                &mut scratch,
+            );
             layer_scale_add_residual_f32(&mut tokens, &proj, &blk.ls1, seq_len);
 
             // MLP sub-block: Pre-LN -> fc1 -> GELU(exact) -> fc2 -> LayerScale -> Residual
@@ -981,11 +931,23 @@ impl DepthAnythingEngine {
                     LN_EPS,
                 );
             }
-            blk.fc1_w
-                .linear_batch(&norm_buf, seq_len, &blk.fc1_b, &mut mid, &mut scratch);
+            blk.fc1_w.linear_batch(
+                &norm_buf,
+                seq_len,
+                &blk.fc1_b,
+                &mut mid,
+                &mut xq_buf,
+                &mut scratch,
+            );
             gelu_exact_inplace(&mut mid);
-            blk.fc2_w
-                .linear_batch(&mid, seq_len, &blk.fc2_b, &mut proj, &mut scratch);
+            blk.fc2_w.linear_batch(
+                &mid,
+                seq_len,
+                &blk.fc2_b,
+                &mut proj,
+                &mut xq_buf,
+                &mut scratch,
+            );
             layer_scale_add_residual_f32(&mut tokens, &proj, &blk.ls2, seq_len);
 
             // Extract stage feature map (drop CLS token, apply backbone.layernorm, transpose to CHW)

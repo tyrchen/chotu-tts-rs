@@ -7,7 +7,9 @@
 
 use tensa_zoo_rt::BinaryReader;
 use tensa_zoo_rt::attn::{MhaSdpaParams, sdpa_mha_kv_cache_f32, sdpa_mha_windowed_f32};
-use tensa_zoo_rt::nn::{Q4Linear, SampleParams, SplitMix64, sample_logits};
+use tensa_zoo_rt::nn::{
+    Q4Linear, SampleParams, SplitMix64, prepare_q4_batch_activations_i8, sample_logits,
+};
 use tensa_zoo_rt::quant::{QuantizedActivationsI8, prepare_q4_activations_i8};
 use tensa_zoo_rt::simd::{
     add_slice_f32, gelu_tanh_inplace, layer_norm_inplace, sample_top_k_top_p,
@@ -316,7 +318,7 @@ impl TinyStoriesEngine {
             }
 
             // Shared activation quantization for Q, K, V projections
-            prepare_q4_activations_i8(&x_norm, d, seq_len, d, Q4_GROUP_SIZE, &mut xq_buf);
+            prepare_q4_batch_activations_i8(&x_norm, d, seq_len, d, Q4_GROUP_SIZE, &mut xq_buf);
             let k_cache = &mut self.kv_k[layer_idx];
             let v_cache = &mut self.kv_v[layer_idx];
             k_cache.resize(seq_len * d, 0.0);
@@ -353,9 +355,14 @@ impl TinyStoriesEngine {
                 &mut scores,
             );
 
-            layer
-                .o_w
-                .linear_batch(&ctx, seq_len, Some(&layer.o_b), &mut proj, &mut q_scratch);
+            layer.o_w.linear_batch_with_xq(
+                &ctx,
+                seq_len,
+                Some(&layer.o_b),
+                &mut proj,
+                &mut xq_buf,
+                &mut q_scratch,
+            );
             add_slice_f32(&mut h, &proj);
 
             // Pre-LN 2 + MLP
@@ -368,19 +375,21 @@ impl TinyStoriesEngine {
                     self.ln_eps,
                 );
             }
-            layer.fc_w.linear_batch(
+            layer.fc_w.linear_batch_with_xq(
                 &x_norm,
                 seq_len,
                 Some(&layer.fc_b),
                 &mut mid,
+                &mut xq_buf,
                 &mut q_scratch,
             );
             gelu_tanh_inplace(&mut mid);
-            layer.proj_w.linear_batch(
+            layer.proj_w.linear_batch_with_xq(
                 &mid,
                 seq_len,
                 Some(&layer.proj_b),
                 &mut proj,
+                &mut xq_buf,
                 &mut q_scratch,
             );
             add_slice_f32(&mut h, &proj);
@@ -563,11 +572,15 @@ mod tests {
 
     #[test]
     fn tinystories_real_weights_match_reference_and_kv_cache() {
-        let model_path = Path::new(env!("CARGO_MANIFEST_DIR"))
-            .join("../../../studio/public/models/tinystories_33m_q4.tllm");
-        if !model_path.exists() {
+        let manifest_dir = Path::new(env!("CARGO_MANIFEST_DIR"));
+        let Some(model_path) = [
+            manifest_dir.join("../../../studio/public/models/tinystories_33m_q4.tllm"),
+            manifest_dir.join("../../../../tensa-zoo/studio/public/models/tinystories_33m_q4.tllm"),
+        ]
+        .into_iter()
+        .find(|p| p.exists()) else {
             return;
-        }
+        };
         let Ok(bytes) = std::fs::read(&model_path) else {
             return;
         };
@@ -594,7 +607,9 @@ mod tests {
         let top5: Vec<usize> = ranked.iter().take(5).map(|&(i, _)| i).collect();
         assert_eq!(top5, vec![6151, 550, 373, 5615, 8288]);
 
-        // Verify batched prefill matches pure token-by-token KV-cache decode on a 4-token prompt
+        // Verify batched W4A8 prefill agrees closely with token-by-token KV-cache decode on a
+        // 4-token prompt (same top-1 token and high logit cosine similarity; prefill uses packed
+        // W4A8 while native single-token decode uses W4A32).
         let short_ids = engine.prefill("Once upon a time");
         assert!(short_ids.len() >= 4);
         let short_last = short_ids[short_ids.len() - 1];
@@ -604,14 +619,30 @@ mod tests {
         for &tok in &short_ids {
             short_seq = engine.forward_token_logits(tok).to_vec();
         }
-        let max_diff = short_prefill
+        let (mut dot, mut na, mut nb) = (0.0f64, 0.0f64, 0.0f64);
+        for (&a, &b) in short_prefill.iter().zip(short_seq.iter()) {
+            dot += f64::from(a) * f64::from(b);
+            na += f64::from(a) * f64::from(a);
+            nb += f64::from(b) * f64::from(b);
+        }
+        let cos = dot / (na.sqrt() * nb.sqrt()).max(1e-12);
+        let top1_prefill = short_prefill
             .iter()
-            .zip(short_seq.iter())
-            .map(|(a, b)| (a - b).abs())
-            .fold(0.0f32, f32::max);
+            .enumerate()
+            .max_by(|a, b| a.1.total_cmp(b.1))
+            .map(|(i, _)| i);
+        let top1_seq = short_seq
+            .iter()
+            .enumerate()
+            .max_by(|a, b| a.1.total_cmp(b.1))
+            .map(|(i, _)| i);
+        assert_eq!(
+            top1_prefill, top1_seq,
+            "prefill vs token-by-token top1 mismatch (cos={cos:.6})"
+        );
         assert!(
-            max_diff < 1e-3,
-            "prefill vs token-by-token max_diff too large: {max_diff}"
+            cos > 0.995,
+            "prefill vs token-by-token cosine too low: {cos:.6}"
         );
 
         // Verify coherent greedy story generation

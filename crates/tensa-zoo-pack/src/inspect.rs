@@ -1,4 +1,4 @@
-//! Binary checkpoint inspector for all 25 Tensa-Zoo model formats and manifest verifier for
+//! Binary checkpoint inspector for all Tensa-Zoo model formats and manifest verifier for
 //! `mlpupil/tensa-zoo-models` `manifest.json`.
 
 use std::collections::BTreeMap;
@@ -95,7 +95,7 @@ impl ManifestReport {
     }
 }
 
-/// Inspects a Tensa-Zoo binary checkpoint buffer by its magic header across all 25 supported
+/// Inspects a Tensa-Zoo binary checkpoint buffer by its magic header across all supported
 /// model formats (plus RFC 1952 gzipped `.tzf.gz` archives).
 pub fn inspect_bytes(bytes: &[u8]) -> Result<CheckpointInfo, PackError> {
     if bytes.len() < 4 {
@@ -1099,6 +1099,83 @@ pub fn inspect_bytes(bytes: &[u8]) -> Result<CheckpointInfo, PackError> {
                 fields,
             })
         }
+        b"GLM1" | b"GLM2" => {
+            let fmt_str = core::str::from_utf8(magic).unwrap_or("GLM2").to_owned();
+            let version = r.u32()?;
+            let flags = r.u32()?;
+            let dir_byte = r.u8()?;
+            let _pad = r.take(3)?;
+            let direction = match dir_byte {
+                0 => "en2zh",
+                1 => "zh2en",
+                other => {
+                    return Err(PackError::Format(format!("glm: unknown direction {other}")));
+                }
+            };
+            let vocab_size = r.u32()?;
+            let embed_rank = r.u32()?;
+            let d_model = r.u32()?;
+            let enc_phys_layers = r.u32()?;
+            let enc_loops = r.u32()?;
+            let dec_layers = r.u32()?;
+            let n_heads = r.u32()?;
+            let d_ff = r.u32()?;
+            let max_seq_len = r.u32()?;
+            let crc32 = r.u32()?;
+            let prec = if (flags & (1 << 4)) != 0 && (flags & (1 << 5)) != 0 {
+                "MixedQ4G64+INT8"
+            } else if (flags & (1 << 4)) != 0 {
+                "Q4G64"
+            } else if (flags & (1 << 0)) != 0 {
+                "INT8"
+            } else {
+                "FP32"
+            };
+            fields.insert("direction".into(), direction.into());
+            fields.insert("flags".into(), format!("0x{flags:08x}"));
+            fields.insert("vocab_size".into(), vocab_size.to_string());
+            fields.insert("embed_rank".into(), embed_rank.to_string());
+            fields.insert("d_model".into(), d_model.to_string());
+            fields.insert("enc_phys_layers".into(), enc_phys_layers.to_string());
+            fields.insert("enc_loops".into(), enc_loops.to_string());
+            fields.insert("dec_layers".into(), dec_layers.to_string());
+            fields.insert("n_heads".into(), n_heads.to_string());
+            fields.insert("d_ff".into(), d_ff.to_string());
+            fields.insert("max_seq_len".into(), max_seq_len.to_string());
+            fields.insert("crc32".into(), format!("0x{crc32:08x}"));
+            Ok(CheckpointInfo {
+                format: fmt_str,
+                model: "glossa".into(),
+                version,
+                precision: prec.into(),
+                byte_len: bytes.len(),
+                sha256,
+                fields,
+            })
+        }
+        b"GLX1" => {
+            let version = r.u32()?;
+            let num_entries = r.u32()?;
+            let src_vocab_count = r.u32()?;
+            let core_vocab_len = r.u32()?;
+            let shortlist_targets_len = r.u32()?;
+            fields.insert("num_entries".into(), num_entries.to_string());
+            fields.insert("src_vocab_count".into(), src_vocab_count.to_string());
+            fields.insert("core_vocab_len".into(), core_vocab_len.to_string());
+            fields.insert(
+                "shortlist_targets_len".into(),
+                shortlist_targets_len.to_string(),
+            );
+            Ok(CheckpointInfo {
+                format: "GLX1".into(),
+                model: "glossa-lexicon".into(),
+                version,
+                precision: "Lexicon".into(),
+                byte_len: bytes.len(),
+                sha256,
+                fields,
+            })
+        }
         other => Err(PackError::Format(format!(
             "unrecognized checkpoint magic bytes: {:02x} {:02x} {:02x} {:02x}",
             other[0], other[1], other[2], other[3]
@@ -1385,6 +1462,36 @@ mod tests {
         assert_eq!(info.format, "OMT1");
         assert_eq!(info.model, "opus-mt");
         assert_eq!(info.fields.get("d_model").map(String::as_str), Some("512"));
+
+        // GLM2 header
+        let mut glm2 = Vec::new();
+        glm2.extend_from_slice(b"GLM2");
+        glm2.extend_from_slice(&2u32.to_le_bytes());
+        glm2.extend_from_slice(&0x3au32.to_le_bytes());
+        glm2.extend_from_slice(&[0u8, 0, 0, 0]);
+        for v in [32768u32, 256, 512, 6, 1, 4, 8, 2048, 320, 0x1234_5678] {
+            glm2.extend_from_slice(&v.to_le_bytes());
+        }
+        let info = inspect_bytes(&glm2)?;
+        assert_eq!(info.format, "GLM2");
+        assert_eq!(info.model, "glossa");
+        assert_eq!(info.version, 2);
+        assert_eq!(info.precision, "MixedQ4G64+INT8");
+        assert_eq!(info.fields.get("d_model").map(String::as_str), Some("512"));
+
+        // GLX1 header
+        let mut glx1 = Vec::new();
+        glx1.extend_from_slice(b"GLX1");
+        for v in [1u32, 494, 32768, 2048, 65536] {
+            glx1.extend_from_slice(&v.to_le_bytes());
+        }
+        let info = inspect_bytes(&glx1)?;
+        assert_eq!(info.format, "GLX1");
+        assert_eq!(info.model, "glossa-lexicon");
+        assert_eq!(
+            info.fields.get("num_entries").map(String::as_str),
+            Some("494")
+        );
 
         // Minimal GZIP envelope with FNAME
         let mut gz = vec![0x1f, 0x8b, 0x08, 0x08, 0, 0, 0, 0, 0, 0xff];

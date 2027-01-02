@@ -1,8 +1,8 @@
 //! Shared `#![forbid(unsafe_code)]` neural network layer and sampling primitives
 //! built on [`tensa_cpu_kernels`] for `tensa-zoo` model engines:
 //!
-//! - [`Q4Linear`] — Group-quantized signed 4-bit linear projection with optional 4-row
-//!   pre-packed RHS ([`PackedQ4Rhs`]) for single-token decode acceleration.
+//! - [`Q4Linear`] — Group-quantized signed 4-bit linear projection backed by zero-duplicate
+//!   4-row pre-packed RHS ([`PackedQ4Rhs`]) for both single-token decode and batched GEMM.
 //! - [`Conv2dLayer`] — 2D convolution layer with automatic load-time `1×1` pointwise and
 //!   Winograd `F(2×2, 3×3)` filter prepacking.
 //! - [`SplitMix64`], [`SampleParams`], and [`sample_logits`] — Deterministic Top-K / Top-P
@@ -15,38 +15,83 @@ use crate::conv::{
     prepack_conv2d_1x1_weight, prepack_winograd_3x3_filter, winograd_3x3_packed_filter_len,
 };
 use crate::quant::{
-    PackedQ4Rhs, QuantizedActivationsI8, dequant_row_q4_group, linear_q4_group_batch,
-    linear_q4_group_batch_prequant, linear_q4_group_vec, linear_q4_group_vec_prequant,
+    PackedQ4Rhs, QuantizedActivationsI8, dequant_row_q4_group, dequant_row_q4_packed,
+    linear_q4_group_batch, linear_q4_group_batch_prequant, linear_q4_group_vec,
+    linear_q4_group_vec_prequant, linear_q4_packed_batch, linear_q4_packed_batch_prequant,
     linear_q4_packed_vec, linear_q4_packed_vec_prequant, pack_q4_rhs_4row,
+    quantize_activations_group_i8,
 };
 use crate::simd::{EpilogueAct, packed_rhs_len, sample_top_k_top_p};
 
 // --------------------------------------------------------------------------- Q4Linear
 
-/// Group-quantized signed 4-bit linear weight matrix (`val = (nibble - 8) * scale`) with
-/// optional 4-row pre-packed RHS ([`PackedQ4Rhs`]) for single-token decode acceleration.
+/// Prepares [`QuantizedActivationsI8`] for shared batched Q4 projections
+/// ([`Q4Linear::linear_batch_prequant`]) across all targets (native, baseline
+/// `wasm32+simd128`, and `wasm32+relaxed-simd`).
+///
+/// When `in_dim` is a positive multiple of `group_size` and `group_size` is a positive multiple
+/// of `16`, quantizes `x[t_len, in_dim]` once into `dst` so all packed Q4 projections sharing `x`
+/// (e.g. `Q`, `K`, `V` or `Gate`, `Up`) reuse it with zero redundant quantization. Otherwise
+/// records shape metadata for the raw Q4 fallback path and clears stale quantized buffers.
+#[inline]
+pub fn prepare_q4_batch_activations_i8(
+    x: &[f32],
+    x_stride: usize,
+    t_len: usize,
+    in_dim: usize,
+    group_size: usize,
+    dst: &mut QuantizedActivationsI8,
+) {
+    if t_len >= 1
+        && in_dim > 0
+        && group_size > 0
+        && in_dim.is_multiple_of(group_size)
+        && group_size.is_multiple_of(16)
+    {
+        quantize_activations_group_i8(x, x_stride, t_len, in_dim, group_size, dst);
+    } else {
+        dst.t_len = t_len;
+        dst.in_dim = in_dim;
+        dst.group_size = group_size;
+        dst.data.clear();
+        dst.scales.clear();
+        dst.sums8.clear();
+    }
+}
+
+#[derive(Debug, Clone)]
+enum Q4Storage {
+    Packed(PackedQ4Rhs),
+    Raw { scales: Vec<f32>, packed: Vec<u8> },
+}
+
+/// Group-quantized signed 4-bit linear weight matrix (`val = (nibble - 8) * scale`).
+///
+/// Automatically pre-packs weights into a single 4-row interleaved [`PackedQ4Rhs`] representation
+/// at load time whenever dimensions are supported (`cols % group_size == 0` and
+/// `group_size % 16 == 0`), immediately dropping row-major weight copies for zero duplicate RAM
+/// while accelerating single-token decode, batched GEMM, and single-row dequantization.
 #[derive(Debug, Clone)]
 pub struct Q4Linear {
     rows: usize,
     cols: usize,
     group_size: usize,
-    scales: Vec<f32>,
-    packed: Vec<u8>,
-    packed_4row: Option<PackedQ4Rhs>,
+    storage: Q4Storage,
 }
 
 impl Q4Linear {
     /// Reads a group-quantized Q4 matrix (`f16` scales followed by packed nibble bytes) from `r`.
     ///
-    /// When `pack_decode` is `true`, pre-packs a 4-row interleaved [`PackedQ4Rhs`] representation
-    /// for faster single-token decode (`linear_vec` / `linear_vec_prequant`) when dimensions are
-    /// supported by the packed microkernel.
+    /// Always pre-packs into a single zero-duplicate 4-row interleaved [`PackedQ4Rhs`] whenever
+    /// dimensions are supported by the packed microkernel (`cols % group_size == 0` and
+    /// `group_size % 16 == 0`), falling back to raw row-major storage otherwise. The `_pack_decode`
+    /// flag is retained for call-site compatibility.
     pub fn from_reader(
         r: &mut BinaryReader<'_>,
         rows: usize,
         cols: usize,
         group_size: usize,
-        pack_decode: bool,
+        _pack_decode: bool,
     ) -> Result<Self, &'static str> {
         if cols == 0 || !cols.is_multiple_of(2) {
             return Err("q4: cols must be positive and even");
@@ -63,20 +108,21 @@ impl Q4Linear {
         let packed_len = rows
             .checked_mul(bytes_per_row)
             .ok_or("q4: packed byte length overflow")?;
-        let packed = r.take(packed_len)?.to_vec();
-        let packed_4row = if pack_decode {
-            let p = pack_q4_rhs_4row(&packed, &scales, rows, cols, group_size);
-            (p.out_dim == rows).then_some(p)
+        let packed_slice = r.take(packed_len)?;
+        let p = pack_q4_rhs_4row(packed_slice, &scales, rows, cols, group_size);
+        let storage = if p.out_dim == rows {
+            Q4Storage::Packed(p)
         } else {
-            None
+            Q4Storage::Raw {
+                scales,
+                packed: packed_slice.to_vec(),
+            }
         };
         Ok(Self {
             rows,
             cols,
             group_size,
-            scales,
-            packed,
-            packed_4row,
+            storage,
         })
     }
 
@@ -101,36 +147,49 @@ impl Q4Linear {
         self.group_size
     }
 
+    /// Returns `true` if weights are stored in zero-duplicate 4-row interleaved [`PackedQ4Rhs`].
+    #[inline]
+    #[must_use]
+    pub const fn is_packed(&self) -> bool {
+        matches!(self.storage, Q4Storage::Packed(_))
+    }
+
     /// Dequantizes a single row `row` into `dst[..self.cols()]`.
     #[inline]
     pub fn dequant_row(&self, row: usize, dst: &mut [f32]) {
-        let groups_per_row = self.cols.div_ceil(self.group_size);
-        let bytes_per_row = self.cols / 2;
-        dequant_row_q4_group(
-            &self.packed[row * bytes_per_row..(row + 1) * bytes_per_row],
-            &self.scales[row * groups_per_row..(row + 1) * groups_per_row],
-            self.cols,
-            self.group_size,
-            dst,
-        );
+        match &self.storage {
+            Q4Storage::Packed(p4) => dequant_row_q4_packed(p4, row, dst),
+            Q4Storage::Raw { scales, packed } => {
+                let groups_per_row = self.cols.div_ceil(self.group_size);
+                let bytes_per_row = self.cols / 2;
+                dequant_row_q4_group(
+                    &packed[row * bytes_per_row..(row + 1) * bytes_per_row],
+                    &scales[row * groups_per_row..(row + 1) * groups_per_row],
+                    self.cols,
+                    self.group_size,
+                    dst,
+                );
+            }
+        }
     }
 
     /// Single-vector linear projection: `out[r] = dot(x, W[r]) + bias[r]`.
     #[inline]
     pub fn linear_vec(&self, x: &[f32], bias: Option<&[f32]>, out: &mut [f32]) {
-        if let Some(ref p4) = self.packed_4row {
-            linear_q4_packed_vec(x, p4, bias, out);
-        } else {
-            linear_q4_group_vec(
-                x,
-                self.cols,
-                &self.packed,
-                &self.scales,
-                self.group_size,
-                self.rows,
-                bias,
-                out,
-            );
+        match &self.storage {
+            Q4Storage::Packed(p4) => linear_q4_packed_vec(x, p4, bias, out),
+            Q4Storage::Raw { scales, packed } => {
+                linear_q4_group_vec(
+                    x,
+                    self.cols,
+                    packed,
+                    scales,
+                    self.group_size,
+                    self.rows,
+                    bias,
+                    out,
+                );
+            }
         }
     }
 
@@ -143,10 +202,11 @@ impl Q4Linear {
         bias: Option<&[f32]>,
         out: &mut [f32],
     ) {
-        if let Some(ref p4) = self.packed_4row {
-            linear_q4_packed_vec_prequant(x, xq, p4, bias, out);
-        } else {
-            linear_q4_group_vec_prequant(x, xq, &self.packed, &self.scales, self.rows, bias, out);
+        match &self.storage {
+            Q4Storage::Packed(p4) => linear_q4_packed_vec_prequant(x, xq, p4, bias, out),
+            Q4Storage::Raw { scales, packed } => {
+                linear_q4_group_vec_prequant(x, xq, packed, scales, self.rows, bias, out);
+            }
         }
     }
 
@@ -160,23 +220,71 @@ impl Q4Linear {
         out: &mut [f32],
         scratch: &mut Vec<f32>,
     ) {
-        linear_q4_group_batch(
-            x,
-            self.cols,
-            seq_len,
-            self.cols,
-            &self.packed,
-            &self.scales,
-            self.group_size,
-            self.rows,
-            bias,
-            out,
-            false,
-            scratch,
-        );
+        match &self.storage {
+            Q4Storage::Packed(p4) => {
+                let mut xq = QuantizedActivationsI8::default();
+                linear_q4_packed_batch(x, seq_len, p4, bias, out, &mut xq);
+            }
+            Q4Storage::Raw { scales, packed } => {
+                linear_q4_group_batch(
+                    x,
+                    self.cols,
+                    seq_len,
+                    self.cols,
+                    packed,
+                    scales,
+                    self.group_size,
+                    self.rows,
+                    bias,
+                    out,
+                    false,
+                    scratch,
+                );
+            }
+        }
+    }
+
+    /// Batched linear projection over `seq_len` rows reusing caller-owned `xq_scratch`
+    /// (zero per-call activation buffer allocation on packed weights) and `scratch`.
+    #[inline]
+    pub fn linear_batch_with_xq(
+        &self,
+        x: &[f32],
+        seq_len: usize,
+        bias: Option<&[f32]>,
+        out: &mut [f32],
+        xq_scratch: &mut QuantizedActivationsI8,
+        scratch: &mut Vec<f32>,
+    ) {
+        match &self.storage {
+            Q4Storage::Packed(p4) => {
+                linear_q4_packed_batch(x, seq_len, p4, bias, out, xq_scratch);
+            }
+            Q4Storage::Raw { scales, packed } => {
+                linear_q4_group_batch(
+                    x,
+                    self.cols,
+                    seq_len,
+                    self.cols,
+                    packed,
+                    scales,
+                    self.group_size,
+                    self.rows,
+                    bias,
+                    out,
+                    false,
+                    scratch,
+                );
+            }
+        }
     }
 
     /// Batched linear projection reusing pre-quantized activations `xq` and caller-reused `scratch`.
+    ///
+    /// For packed weights, dispatches directly to [`linear_q4_packed_batch_prequant`] when `xq`
+    /// carries quantized INT8 activations (populated by [`prepare_q4_batch_activations_i8`] /
+    /// [`quantize_activations_group_i8`], or [`crate::quant::prepare_q4_activations_i8`] under
+    /// `wasm32+relaxed-simd`), and transparently quantizes `x` on demand otherwise.
     #[inline]
     pub fn linear_batch_prequant(
         &self,
@@ -186,18 +294,29 @@ impl Q4Linear {
         out: &mut [f32],
         scratch: &mut Vec<f32>,
     ) {
-        linear_q4_group_batch_prequant(
-            x,
-            self.cols,
-            xq,
-            &self.packed,
-            &self.scales,
-            self.rows,
-            bias,
-            out,
-            false,
-            scratch,
-        );
+        match &self.storage {
+            Q4Storage::Packed(p4) => {
+                let seq_len = xq.t_len;
+                let groups = self.cols / self.group_size;
+                if seq_len > 0
+                    && xq.in_dim == self.cols
+                    && xq.group_size == self.group_size
+                    && xq.data.len() >= seq_len * self.cols
+                    && xq.scales.len() >= seq_len * groups
+                    && xq.sums8.len() >= seq_len * groups
+                {
+                    linear_q4_packed_batch_prequant(xq, p4, bias, out);
+                } else {
+                    let mut xq_tmp = QuantizedActivationsI8::default();
+                    linear_q4_packed_batch(x, seq_len, p4, bias, out, &mut xq_tmp);
+                }
+            }
+            Q4Storage::Raw { scales, packed } => {
+                linear_q4_group_batch_prequant(
+                    x, self.cols, xq, packed, scales, self.rows, bias, out, false, scratch,
+                );
+            }
+        }
     }
 }
 
@@ -504,7 +623,7 @@ mod tests {
 
     #[test]
     fn q4_linear_from_reader_and_forward_match_reference() -> Result<(), &'static str> {
-        let rows = 8usize;
+        let rows = 7usize; // exercises non-multiple-of-4 tail block
         let cols = 64usize;
         let group = 64usize;
         let mut buf = Vec::new();
@@ -520,33 +639,105 @@ mod tests {
             }
         }
         let mut rdr = BinaryReader::new(&buf);
-        let q4 = Q4Linear::from_reader(&mut rdr, rows, cols, group, true)?;
+        // Even with pack_decode=false, Q4Linear always uses zero-duplicate PackedQ4Rhs when valid.
+        let q4 = Q4Linear::from_reader(&mut rdr, rows, cols, group, false)?;
+        assert!(q4.is_packed());
         assert_eq!(q4.rows(), rows);
         assert_eq!(q4.cols(), cols);
         assert_eq!(q4.group_size(), group);
 
-        let x: Vec<f32> = (0..cols).map(|i| ((i % 7) as f32 - 3.0) * 0.2).collect();
         let bias: Vec<f32> = (0..rows).map(|r| r as f32 * 0.1 - 0.3).collect();
+        let seq_len = 5usize;
+        let x_batch: Vec<f32> = (0..seq_len * cols)
+            .map(|i| (((i * 7 + 3) % 19) as f32 - 9.0) * 0.17)
+            .collect();
+        let x = &x_batch[..cols];
 
-        let mut xq = QuantizedActivationsI8::default();
-        prepare_q4_activations_i8(&x, cols, 1, cols, group, &mut xq);
+        let mut xq_vec = QuantizedActivationsI8::default();
+        prepare_q4_activations_i8(x, cols, 1, cols, group, &mut xq_vec);
 
         let mut out_vec = vec![0.0f32; rows];
         let mut out_pre = vec![0.0f32; rows];
-        let mut out_batch = vec![0.0f32; rows];
+        let mut out_batch1 = vec![0.0f32; rows];
         let mut scratch = Vec::new();
-        q4.linear_vec(&x, Some(&bias), &mut out_vec);
-        q4.linear_vec_prequant(&x, &xq, Some(&bias), &mut out_pre);
-        q4.linear_batch(&x, 1, Some(&bias), &mut out_batch, &mut scratch);
+        q4.linear_vec(x, Some(&bias), &mut out_vec);
+        q4.linear_vec_prequant(x, &xq_vec, Some(&bias), &mut out_pre);
+        q4.linear_batch(x, 1, Some(&bias), &mut out_batch1, &mut scratch);
 
         let mut row_f32 = vec![0.0f32; cols];
         for r in 0..rows {
             q4.dequant_row(r, &mut row_f32);
-            let ref_val: f32 = row_f32.iter().zip(&x).map(|(w, xv)| w * xv).sum::<f32>() + bias[r];
+            let ref_val: f32 = row_f32.iter().zip(x).map(|(w, xv)| w * xv).sum::<f32>() + bias[r];
             assert!((out_vec[r] - ref_val).abs() < 1e-4);
             assert!((out_pre[r] - ref_val).abs() < 1e-4);
-            assert!((out_batch[r] - ref_val).abs() < 1e-4);
+            assert!((out_batch1[r] - ref_val).abs() < 1e-4);
         }
+
+        // Batched parity across linear_batch, linear_batch_with_xq, and linear_batch_prequant
+        // with BOTH prepare_q4_batch_activations_i8 (quantize_activations_group_i8) and
+        // legacy prepare_q4_activations_i8.
+        let mut xq_batch = QuantizedActivationsI8::default();
+        prepare_q4_batch_activations_i8(&x_batch, cols, seq_len, cols, group, &mut xq_batch);
+        let mut xq_legacy = QuantizedActivationsI8::default();
+        prepare_q4_activations_i8(&x_batch, cols, seq_len, cols, group, &mut xq_legacy);
+
+        let mut out_b = vec![0.0f32; seq_len * rows];
+        let mut out_bxq = vec![0.0f32; seq_len * rows];
+        let mut out_bp = vec![0.0f32; seq_len * rows];
+        let mut out_bl = vec![0.0f32; seq_len * rows];
+        let mut xq_scratch = QuantizedActivationsI8::default();
+        q4.linear_batch(&x_batch, seq_len, Some(&bias), &mut out_b, &mut scratch);
+        q4.linear_batch_with_xq(
+            &x_batch,
+            seq_len,
+            Some(&bias),
+            &mut out_bxq,
+            &mut xq_scratch,
+            &mut scratch,
+        );
+        q4.linear_batch_prequant(&x_batch, &xq_batch, Some(&bias), &mut out_bp, &mut scratch);
+        q4.linear_batch_prequant(&x_batch, &xq_legacy, Some(&bias), &mut out_bl, &mut scratch);
+
+        assert_eq!(out_b, out_bxq);
+        assert_eq!(out_b, out_bp);
+        assert_eq!(out_b, out_bl);
+
+        let mut ref_batch = vec![0.0f32; seq_len * rows];
+        for t in 0..seq_len {
+            let xt = &x_batch[t * cols..(t + 1) * cols];
+            for r in 0..rows {
+                q4.dequant_row(r, &mut row_f32);
+                ref_batch[t * rows + r] =
+                    row_f32.iter().zip(xt).map(|(w, xv)| w * xv).sum::<f32>() + bias[r];
+            }
+        }
+        let (mut dot, mut na, mut nb) = (0.0f64, 0.0f64, 0.0f64);
+        for (&a, &b) in out_bp.iter().zip(&ref_batch) {
+            dot += f64::from(a) * f64::from(b);
+            na += f64::from(a) * f64::from(a);
+            nb += f64::from(b) * f64::from(b);
+        }
+        let cos = dot / (na.sqrt() * nb.sqrt()).max(1e-12);
+        assert!(cos > 0.999, "packed Q4 batch cosine too low: {cos}");
+
+        // Raw fallback mode (cols not divisible by group_size)
+        let (r_raw, c_raw, g_raw) = (5usize, 20usize, 64usize);
+        let mut raw_buf = Vec::new();
+        for r in 0..r_raw {
+            raw_buf.extend_from_slice(&f32_to_f16(0.1 * (r as f32 + 1.0)).to_le_bytes());
+        }
+        raw_buf.extend(std::iter::repeat_n(0x97u8, r_raw * (c_raw / 2)));
+        let mut rdr_raw = BinaryReader::new(&raw_buf);
+        let q4_raw = Q4Linear::from_reader(&mut rdr_raw, r_raw, c_raw, g_raw, true)?;
+        assert!(!q4_raw.is_packed());
+        let x_raw: Vec<f32> = (0..3 * c_raw).map(|i| (i as f32 - 20.0) * 0.05).collect();
+        let mut xq_raw = QuantizedActivationsI8::default();
+        prepare_q4_batch_activations_i8(&x_raw, c_raw, 3, c_raw, g_raw, &mut xq_raw);
+        let mut out_raw_b = vec![0.0f32; 3 * r_raw];
+        let mut out_raw_p = vec![0.0f32; 3 * r_raw];
+        q4_raw.linear_batch(&x_raw, 3, None, &mut out_raw_b, &mut scratch);
+        q4_raw.linear_batch_prequant(&x_raw, &xq_raw, None, &mut out_raw_p, &mut scratch);
+        assert_eq!(out_raw_b, out_raw_p);
         Ok(())
     }
 
