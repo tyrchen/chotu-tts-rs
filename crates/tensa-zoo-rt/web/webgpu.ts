@@ -8,6 +8,16 @@
  * SIMD128 when `navigator.gpu` is unavailable.
  */
 
+import {
+  GPU_COPY_DST,
+  GPU_COPY_SRC,
+  WebGpuRunner,
+  acquireWebGpuDevice,
+  type WebGpuBufferLike,
+  type WebGpuComputePipelineLike,
+  type WebGpuDeviceLike,
+} from "./webgpu-runner";
+
 // ---------------------------------------------------------------------------
 // 1. Six Compact Reusable WGSL Compute Shaders (Vision + Quantized Transformer)
 // ---------------------------------------------------------------------------
@@ -440,94 +450,63 @@ export function parseMnetBinary(bytes: Uint8Array): ParsedModnetWeights {
 // 3. Minimal WebGPU MODNet Executor (Zero Dependencies, ~60 FPS on Browser GPU)
 // ---------------------------------------------------------------------------
 
-/* Minimal structural WebGPU types to avoid requiring @webgpu/types in consumer packages */
-interface GpuBuf {
-  destroy(): void;
-  mapAsync(mode: number): Promise<void>;
-  getMappedRange(): ArrayBuffer;
-  unmap(): void;
-}
-interface GpuDev {
-  createShaderModule(d: { code: string }): unknown;
-  createComputePipeline(d: { layout: "auto"; compute: { module: unknown; entryPoint: string } }): {
-    getBindGroupLayout(idx: number): unknown;
-  };
-  createBuffer(d: { size: number; usage: number }): GpuBuf;
-  createBindGroup(d: { layout: unknown; entries: Array<{ binding: number; resource: { buffer: GpuBuf } }> }): unknown;
-  createCommandEncoder(): {
-    beginComputePass(): {
-      setPipeline(p: unknown): void;
-      setBindGroup(i: number, bg: unknown): void;
-      dispatchWorkgroups(x: number, y?: number, z?: number): void;
-      end(): void;
-    };
-    copyBufferToBuffer(src: GpuBuf, srcOff: number, dst: GpuBuf, dstOff: number, size: number): void;
-    finish(): unknown;
-  };
-  queue: {
-    writeBuffer(buf: GpuBuf, off: number, data: ArrayBufferView): void;
-    submit(cmds: unknown[]): void;
-  };
-  destroy(): void;
-}
-
-const GPU_STORAGE = 0x80;
-const GPU_UNIFORM = 0x40;
-const GPU_COPY_SRC = 0x04;
-const GPU_COPY_DST = 0x08;
-const GPU_MAP_READ = 0x01;
-
 interface GpuConv {
   meta: ParsedConvLayer;
-  w: GpuBuf;
-  b: GpuBuf;
+  w: WebGpuBufferLike;
+  b: WebGpuBufferLike;
 }
 
 /** Complete WebGPU MODNet portrait matting engine running all 69 layers on the GPU. */
 export class WebGpuModnetEngine {
-  private device: GpuDev;
-  private dummyBuf: GpuBuf;
-  private pipelines: Record<string, { getBindGroupLayout(idx: number): unknown }>;
-  private ownedBuffers: GpuBuf[] = [];
-  private stem: GpuConv;
-  private blocks: Array<{ expand: GpuConv | null; dw: GpuConv; project: GpuConv; residual: boolean }>;
-  private head: GpuConv;
-  private seW1: GpuBuf;
-  private seW2: GpuBuf;
-  private lr16: GpuConv;
-  private lr8: GpuConv;
-  private tohr2: GpuConv;
-  private enc2: GpuConv;
-  private tohr4: GpuConv;
-  private enc4: GpuConv;
-  private hr4: [GpuConv, GpuConv, GpuConv];
-  private hr2: [GpuConv, GpuConv, GpuConv, GpuConv];
-  private lr4: GpuConv;
-  private f2x: GpuConv;
-  private f0: GpuConv;
-  private f1: GpuConv;
+  private readonly runner: WebGpuRunner;
+  private readonly dummyBuf: WebGpuBufferLike;
+  private readonly pipelines: {
+    conv: WebGpuComputePipelineLike;
+    ibn: WebGpuComputePipelineLike;
+    resize: WebGpuComputePipelineLike;
+    gap: WebGpuComputePipelineLike;
+    concat: WebGpuComputePipelineLike;
+    linear: WebGpuComputePipelineLike;
+  };
+  private readonly stem: GpuConv;
+  private readonly blocks: Array<{
+    expand: GpuConv | null;
+    dw: GpuConv;
+    project: GpuConv;
+    residual: boolean;
+  }>;
+  private readonly head: GpuConv;
+  private readonly seW1: WebGpuBufferLike;
+  private readonly seW2: WebGpuBufferLike;
+  private readonly lr16: GpuConv;
+  private readonly lr8: GpuConv;
+  private readonly tohr2: GpuConv;
+  private readonly enc2: GpuConv;
+  private readonly tohr4: GpuConv;
+  private readonly enc4: GpuConv;
+  private readonly hr4: [GpuConv, GpuConv, GpuConv];
+  private readonly hr2: [GpuConv, GpuConv, GpuConv, GpuConv];
+  private readonly lr4: GpuConv;
+  private readonly f2x: GpuConv;
+  private readonly f0: GpuConv;
+  private readonly f1: GpuConv;
 
-  private constructor(device: GpuDev, parsed: ParsedModnetWeights) {
-    this.device = device;
-    const makePipe = (code: string) =>
-      device.createComputePipeline({
-        layout: "auto",
-        compute: { module: device.createShaderModule({ code }), entryPoint: "main" },
-      });
+  private constructor(device: WebGpuDeviceLike, parsed: ParsedModnetWeights, ownsDevice: boolean) {
+    this.runner = new WebGpuRunner(device, ownsDevice);
     this.pipelines = {
-      conv: makePipe(WGSL_CONV2D_FUSED),
-      ibn: makePipe(WGSL_IBNORM_RELU),
-      resize: makePipe(WGSL_BILINEAR_RESIZE),
-      gap: makePipe(WGSL_GAP_SE_SCALE),
-      concat: makePipe(WGSL_CONCAT_CH),
-      linear: makePipe(WGSL_LINEAR_F32),
+      conv: this.runner.createComputePipeline(WGSL_CONV2D_FUSED, "modnet-conv2d-fused"),
+      ibn: this.runner.createComputePipeline(WGSL_IBNORM_RELU, "modnet-ibnorm-relu"),
+      resize: this.runner.createComputePipeline(WGSL_BILINEAR_RESIZE, "modnet-bilinear-resize"),
+      gap: this.runner.createComputePipeline(WGSL_GAP_SE_SCALE, "modnet-gap-se-scale"),
+      concat: this.runner.createComputePipeline(WGSL_CONCAT_CH, "modnet-concat-ch"),
+      linear: this.runner.createComputePipeline(WGSL_LINEAR_F32, "modnet-linear-f32"),
     };
-    this.dummyBuf = this.uploadF32(new Float32Array(4));
+    this.dummyBuf = this.runner.uploadStorageBuffer(new Float32Array(4));
 
     const upConv = (c: ParsedConvLayer): GpuConv => ({
       meta: c,
-      w: this.uploadF32(c.weight),
-      b: this.uploadF32(c.bias),
+      w: this.runner.uploadStorageBuffer(c.weight),
+      b: this.runner.uploadStorageBuffer(c.bias),
     });
 
     this.stem = upConv(parsed.stem);
@@ -538,8 +517,8 @@ export class WebGpuModnetEngine {
       residual: b.residual,
     }));
     this.head = upConv(parsed.backboneHead);
-    this.seW1 = this.uploadF32(parsed.seW1);
-    this.seW2 = this.uploadF32(parsed.seW2);
+    this.seW1 = this.runner.uploadStorageBuffer(parsed.seW1);
+    this.seW2 = this.runner.uploadStorageBuffer(parsed.seW2);
     this.lr16 = upConv(parsed.convLr16x);
     this.lr8 = upConv(parsed.convLr8x);
     this.tohr2 = upConv(parsed.tohrEnc2x);
@@ -559,55 +538,51 @@ export class WebGpuModnetEngine {
     this.f1 = upConv(parsed.convF1);
   }
 
-  /** Creates a WebGPU MODNet engine from `.mnet` weights, or returns `null` if WebGPU is unavailable. */
-  static async create(mnetBytes: Uint8Array): Promise<WebGpuModnetEngine | null> {
-    try {
-      const nav = typeof navigator !== "undefined"
-        ? (navigator as unknown as {
-            gpu?: { requestAdapter(o?: unknown): Promise<{ requestDevice(): Promise<GpuDev> } | null> };
-          })
-        : undefined;
-      const adapter = await nav?.gpu?.requestAdapter({ powerPreference: "high-performance" });
-      if (!adapter) return null;
-      const device = await adapter.requestDevice();
-      const parsed = parseMnetBinary(mnetBytes);
-      return new WebGpuModnetEngine(device, parsed);
-    } catch {
-      return null;
+  /**
+   * Creates a WebGPU MODNet engine from `.mnet` weights (returning `null` if WebGPU is
+   * unavailable), or from a caller-provided `GPUDevice`.
+   */
+  static async create(mnetBytes: Uint8Array): Promise<WebGpuModnetEngine | null>;
+  static async create(
+    device: WebGpuDeviceLike,
+    mnetBytes: Uint8Array,
+  ): Promise<WebGpuModnetEngine>;
+  static async create(
+    deviceOrBytes: WebGpuDeviceLike | Uint8Array,
+    maybeBytes?: Uint8Array,
+  ): Promise<WebGpuModnetEngine | null> {
+    if (deviceOrBytes instanceof Uint8Array) {
+      try {
+        const device = await acquireWebGpuDevice({ powerPreference: "high-performance" });
+        const parsed = parseMnetBinary(deviceOrBytes);
+        return new WebGpuModnetEngine(device, parsed, true);
+      } catch {
+        return null;
+      }
     }
+    if (!maybeBytes) {
+      throw new Error("mnet: mnetBytes is required when passing a WebGPU device");
+    }
+    const parsed = parseMnetBinary(maybeBytes);
+    return new WebGpuModnetEngine(deviceOrBytes, parsed, false);
   }
 
-  private uploadF32(arr: Float32Array): GpuBuf {
-    const buf = this.device.createBuffer({
-      size: Math.max(16, arr.byteLength),
-      usage: GPU_STORAGE | GPU_COPY_DST,
-    });
-    this.device.queue.writeBuffer(buf, 0, arr);
-    this.ownedBuffers.push(buf);
-    return buf;
+  private makeUniform(words: Uint32Array | Float32Array, temps: WebGpuBufferLike[]): WebGpuBufferLike {
+    return this.runner.createUniformBuffer(words, { temps });
   }
 
-  private makeUniform(words: Uint32Array | Float32Array, temps: GpuBuf[]): GpuBuf {
-    const buf = this.device.createBuffer({
-      size: Math.max(16, words.byteLength),
-      usage: GPU_UNIFORM | GPU_COPY_DST,
+  private makeStorage(floats: number, temps: WebGpuBufferLike[], extraUsage = 0): WebGpuBufferLike {
+    return this.runner.createStorageBuffer(floats * 4, {
+      usage: GPU_COPY_SRC | GPU_COPY_DST | extraUsage,
+      temps,
     });
-    this.device.queue.writeBuffer(buf, 0, words);
-    temps.push(buf);
-    return buf;
-  }
-
-  private makeStorage(floats: number, temps: GpuBuf[], extraUsage = 0): GpuBuf {
-    const buf = this.device.createBuffer({
-      size: Math.max(16, floats * 4),
-      usage: GPU_STORAGE | GPU_COPY_SRC | GPU_COPY_DST | extraUsage,
-    });
-    temps.push(buf);
-    return buf;
   }
 
   /** Runs portrait alpha matting on the GPU and returns `[height * width]` alpha in `[0, 1]`. */
   async predictRgba(rgba: Uint8Array | Uint8ClampedArray, width: number, height: number): Promise<Float32Array> {
+    if (this.runner.isDisposed) {
+      throw new Error("mnet: WebGpuModnetEngine has been disposed");
+    }
     if (width <= 0 || height <= 0 || width % 32 !== 0 || height % 32 !== 0) {
       throw new Error("mnet: width and height must be positive multiples of 32");
     }
@@ -620,20 +595,20 @@ export class WebGpuModnetEngine {
       input[2 * hw + i] = rgba[i * 4 + 2]! * inv - 1.0;
     }
 
-    const temps: GpuBuf[] = [];
+    const temps: WebGpuBufferLike[] = [];
     try {
-      const enc = this.device.createCommandEncoder();
+      const enc = this.runner.createCommandEncoder();
       const inpBuf = this.makeStorage(3 * hw, temps);
-      this.device.queue.writeBuffer(inpBuf, 0, input);
+      this.runner.writeBuffer(inpBuf, input);
 
       const runConv = (
         layer: GpuConv,
-        src: GpuBuf,
+        src: WebGpuBufferLike,
         inH: number,
         inW: number,
         act: number,
-        res: GpuBuf | null = null,
-      ): { buf: GpuBuf; h: number; w: number } => {
+        res: WebGpuBufferLike | null = null,
+      ): { buf: WebGpuBufferLike; h: number; w: number } => {
         const m = layer.meta;
         const oh = Math.floor((inH + 2 * m.pad - m.k) / m.stride) + 1;
         const ow = Math.floor((inW + 2 * m.pad - m.k) / m.stride) + 1;
@@ -645,27 +620,18 @@ export class WebGpuModnetEngine {
           ]),
           temps,
         );
-        const pipe = this.pipelines.conv!;
-        const bg = this.device.createBindGroup({
-          layout: pipe.getBindGroupLayout(0),
-          entries: [
-            { binding: 0, resource: { buffer: u } },
-            { binding: 1, resource: { buffer: src } },
-            { binding: 2, resource: { buffer: layer.w } },
-            { binding: 3, resource: { buffer: layer.b } },
-            { binding: 4, resource: { buffer: res ?? this.dummyBuf } },
-            { binding: 5, resource: { buffer: outBuf } },
-          ],
-        });
-        const pass = enc.beginComputePass();
-        pass.setPipeline(pipe);
-        pass.setBindGroup(0, bg);
-        pass.dispatchWorkgroups(Math.ceil(ow / 16), Math.ceil(oh / 16), m.outC);
-        pass.end();
+        this.runner.dispatch(
+          enc,
+          this.pipelines.conv,
+          [u, src, layer.w, layer.b, res ?? this.dummyBuf, outBuf],
+          Math.ceil(ow / 16),
+          Math.ceil(oh / 16),
+          m.outC,
+        );
         return { buf: outBuf, h: oh, w: ow };
       };
 
-      const runIbn = (layer: GpuConv, src: GpuBuf, inH: number, inW: number) => {
+      const runIbn = (layer: GpuConv, src: WebGpuBufferLike, inH: number, inW: number) => {
         const r = runConv(layer, src, inH, inW, 0);
         const uBytes = new ArrayBuffer(16);
         const uv = new DataView(uBytes);
@@ -674,83 +640,50 @@ export class WebGpuModnetEngine {
         uv.setUint32(8, layer.meta.outC >> 1, true);
         uv.setFloat32(12, 1e-5, true);
         const u = this.makeUniform(new Uint32Array(uBytes), temps);
-        const pipe = this.pipelines.ibn!;
-        const bg = this.device.createBindGroup({
-          layout: pipe.getBindGroupLayout(0),
-          entries: [
-            { binding: 0, resource: { buffer: u } },
-            { binding: 1, resource: { buffer: r.buf } },
-          ],
-        });
-        const pass = enc.beginComputePass();
-        pass.setPipeline(pipe);
-        pass.setBindGroup(0, bg);
-        pass.dispatchWorkgroups(layer.meta.outC, 1, 1);
-        pass.end();
+        this.runner.dispatch(enc, this.pipelines.ibn, [u, r.buf], layer.meta.outC, 1, 1);
         return r;
       };
 
-      const runResize = (src: GpuBuf, c: number, ih: number, iw: number, oh: number, ow: number) => {
+      const runResize = (src: WebGpuBufferLike, c: number, ih: number, iw: number, oh: number, ow: number) => {
         const outBuf = this.makeStorage(c * oh * ow, temps);
         const u = this.makeUniform(new Uint32Array([c, ih, iw, oh, ow, 0, 0, 0]), temps);
-        const pipe = this.pipelines.resize!;
-        const bg = this.device.createBindGroup({
-          layout: pipe.getBindGroupLayout(0),
-          entries: [
-            { binding: 0, resource: { buffer: u } },
-            { binding: 1, resource: { buffer: src } },
-            { binding: 2, resource: { buffer: outBuf } },
-          ],
-        });
-        const pass = enc.beginComputePass();
-        pass.setPipeline(pipe);
-        pass.setBindGroup(0, bg);
-        pass.dispatchWorkgroups(Math.ceil(ow / 16), Math.ceil(oh / 16), c);
-        pass.end();
+        this.runner.dispatch(
+          enc,
+          this.pipelines.resize,
+          [u, src, outBuf],
+          Math.ceil(ow / 16),
+          Math.ceil(oh / 16),
+          c,
+        );
         return outBuf;
       };
 
-      const runConcat = (a: GpuBuf, la: number, b: GpuBuf, lb: number, c?: GpuBuf, lc = 0) => {
+      const runConcat = (
+        a: WebGpuBufferLike,
+        la: number,
+        b: WebGpuBufferLike,
+        lb: number,
+        c?: WebGpuBufferLike,
+        lc = 0,
+      ) => {
         const total = la + lb + lc;
         const dst = this.makeStorage(total, temps);
         const u = this.makeUniform(new Uint32Array([la, lb, lc, total]), temps);
-        const pipe = this.pipelines.concat!;
-        const bg = this.device.createBindGroup({
-          layout: pipe.getBindGroupLayout(0),
-          entries: [
-            { binding: 0, resource: { buffer: u } },
-            { binding: 1, resource: { buffer: a } },
-            { binding: 2, resource: { buffer: b } },
-            { binding: 3, resource: { buffer: c ?? this.dummyBuf } },
-            { binding: 4, resource: { buffer: dst } },
-          ],
-        });
-        const pass = enc.beginComputePass();
-        pass.setPipeline(pipe);
-        pass.setBindGroup(0, bg);
-        pass.dispatchWorkgroups(Math.ceil(total / 256), 1, 1);
-        pass.end();
+        this.runner.dispatch(
+          enc,
+          this.pipelines.concat,
+          [u, a, b, c ?? this.dummyBuf, dst],
+          Math.ceil(total / 256),
+          1,
+          1,
+        );
         return dst;
       };
 
-      const runLinear = (x: GpuBuf, w: GpuBuf, n: number, k: number, act: number) => {
+      const runLinear = (x: WebGpuBufferLike, w: WebGpuBufferLike, n: number, k: number, act: number) => {
         const y = this.makeStorage(n, temps);
         const u = this.makeUniform(new Uint32Array([1, n, k, act]), temps);
-        const pipe = this.pipelines.linear!;
-        const bg = this.device.createBindGroup({
-          layout: pipe.getBindGroupLayout(0),
-          entries: [
-            { binding: 0, resource: { buffer: u } },
-            { binding: 1, resource: { buffer: x } },
-            { binding: 2, resource: { buffer: w } },
-            { binding: 3, resource: { buffer: y } },
-          ],
-        });
-        const pass = enc.beginComputePass();
-        pass.setPipeline(pipe);
-        pass.setBindGroup(0, bg);
-        pass.dispatchWorkgroups(Math.ceil(n / 16), 1, 1);
-        pass.end();
+        this.runner.dispatch(enc, this.pipelines.linear, [u, x, w, y], Math.ceil(n / 16), 1, 1);
         return y;
       };
 
@@ -773,40 +706,25 @@ export class WebGpuModnetEngine {
       // 2. LRBranch SE-Block + Upsample
       const gapBuf = this.makeStorage(1280, temps);
       const uGap = this.makeUniform(new Uint32Array([1280, enc32.h * enc32.w, 0, 0]), temps);
-      const gapPipe = this.pipelines.gap!;
-      {
-        const bg = this.device.createBindGroup({
-          layout: gapPipe.getBindGroupLayout(0),
-          entries: [
-            { binding: 0, resource: { buffer: uGap } },
-            { binding: 1, resource: { buffer: enc32.buf } },
-            { binding: 2, resource: { buffer: gapBuf } },
-          ],
-        });
-        const pass = enc.beginComputePass();
-        pass.setPipeline(gapPipe);
-        pass.setBindGroup(0, bg);
-        pass.dispatchWorkgroups(Math.ceil(1280 / 64), 1, 1);
-        pass.end();
-      }
+      this.runner.dispatch(
+        enc,
+        this.pipelines.gap,
+        [uGap, enc32.buf, gapBuf],
+        Math.ceil(1280 / 64),
+        1,
+        1,
+      );
       const seMid = runLinear(gapBuf, this.seW1, 320, 1280, 1);
       const seGate = runLinear(seMid, this.seW2, 1280, 320, 3);
-      {
-        const uScale = this.makeUniform(new Uint32Array([1280, enc32.h * enc32.w, 1, 0]), temps);
-        const bg = this.device.createBindGroup({
-          layout: gapPipe.getBindGroupLayout(0),
-          entries: [
-            { binding: 0, resource: { buffer: uScale } },
-            { binding: 1, resource: { buffer: enc32.buf } },
-            { binding: 2, resource: { buffer: seGate } },
-          ],
-        });
-        const pass = enc.beginComputePass();
-        pass.setPipeline(gapPipe);
-        pass.setBindGroup(0, bg);
-        pass.dispatchWorkgroups(Math.ceil(1280 / 64), 1, 1);
-        pass.end();
-      }
+      const uScale = this.makeUniform(new Uint32Array([1280, enc32.h * enc32.w, 1, 0]), temps);
+      this.runner.dispatch(
+        enc,
+        this.pipelines.gap,
+        [uScale, enc32.buf, seGate],
+        Math.ceil(1280 / 64),
+        1,
+        1,
+      );
 
       const h16 = height >> 4, w16 = width >> 4;
       const h8 = height >> 3, w8 = width >> 3;
@@ -849,27 +767,16 @@ export class WebGpuModnetEngine {
       const alpha = runConv(this.f1, f0.buf, height, width, 3); // fused Sigmoid!
 
       // Readback single-channel matte [height * width]
-      const readback = this.device.createBuffer({
-        size: hw * 4,
-        usage: GPU_COPY_DST | GPU_MAP_READ,
-      });
-      temps.push(readback);
-      enc.copyBufferToBuffer(alpha.buf, 0, readback, 0, hw * 4);
-      this.device.queue.submit([enc.finish()]);
-
-      await readback.mapAsync(GPU_MAP_READ);
-      const out = new Float32Array(readback.getMappedRange().slice(0));
-      readback.unmap();
-      return out;
+      const readback = this.runner.createReadbackBuffer(hw * 4, { temps });
+      const raw = await this.runner.submitAndReadback(enc, alpha.buf, readback, hw * 4);
+      return new Float32Array(raw);
     } finally {
       for (const b of temps) b.destroy();
     }
   }
 
-  /** Releases all GPU buffers and destroys the device. */
+  /** Releases all GPU buffers (and destroys the device if owned). */
   dispose(): void {
-    for (const b of this.ownedBuffers) b.destroy();
-    this.ownedBuffers.length = 0;
-    this.device.destroy();
+    this.runner.dispose();
   }
 }
