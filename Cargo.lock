@@ -192,6 +192,16 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "e3c3a4e570f79b755af57f99d8785ba92ca5d94a8b8f17aec3c9e8c966b25aa7"
 
 [[package]]
+name = "tensa-zoo-pack"
+version = "0.1.2"
+dependencies = [
+ "bge-zh-core",
+ "minilm-reranker-core",
+ "realesrgan-core",
+ "tensa-zoo-rt",
+]
+
+[[package]]
 name = "tensa-zoo-rt"
 version = "0.1.2"
 dependencies = [

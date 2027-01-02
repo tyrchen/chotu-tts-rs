@@ -11,6 +11,7 @@ homepage.workspace = true
 rust-version.workspace = true
 keywords = ["wasm", "simd", "edge-ai", "ml", "tensa"]
 categories.workspace = true
+exclude = ["web/"]
 
 [features]
 default = []

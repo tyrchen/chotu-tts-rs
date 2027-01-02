@@ -1,0 +1,23 @@
+[package]
+name = "tensa-zoo-pack"
+description = "Pure-Rust, zero-third-party-dependency checkpoint inspector, manifest verifier, and Safetensors-to-Tensa-Zoo weight packer"
+version.workspace = true
+authors.workspace = true
+edition.workspace = true
+license-file.workspace = true
+repository.workspace = true
+homepage.workspace = true
+rust-version.workspace = true
+keywords = ["tensa", "safetensors", "quantization", "edge-ai", "wasm"]
+categories = ["command-line-utilities", "science"]
+
+[dependencies]
+tensa-zoo-rt = { path = "../tensa-zoo-rt" }
+
+[dev-dependencies]
+bge-zh-core = { path = "../../models/bge-zh/core" }
+minilm-reranker-core = { path = "../../models/minilm-reranker/core" }
+realesrgan-core = { path = "../../models/realesrgan/core" }
+
+[lints]
+workspace = true

@@ -1,4 +1,4 @@
-.PHONY: check check-chotu check-tinyasr check-vad check-train test clippy fmt \
+.PHONY: check check-chotu check-tinyasr check-vad check-train check-release pack-inspect test clippy fmt \
 	build-wasm build-asr-wasm build-vad-wasm build-bge-wasm build-modnet-wasm \
 	build-gtcrn-wasm build-smart-turn-wasm build-yolox-wasm build-depth-wasm \
 	build-tinyclip-wasm build-chronos-wasm build-mobilesam-wasm build-ppocr-wasm \
@@ -214,3 +214,14 @@ check: fmt clippy build-all-web build-studio test
 publish-crate:
 	cargo publish -p tensa-zoo-rt
 	cargo publish -p chotu-tts-core
+
+check-release:
+	cargo package --allow-dirty -p tensa-zoo-rt
+	cargo test -p tensa-zoo-pack
+
+pack-inspect:
+	@if [ -z "$(FILE)" ]; then \
+		echo "Usage: make pack-inspect FILE=path/to/model.tzf"; \
+		exit 1; \
+	fi
+	cargo run --release -p tensa-zoo-pack -- inspect "$(FILE)"
