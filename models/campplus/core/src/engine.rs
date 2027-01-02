@@ -14,8 +14,9 @@ use tensa_zoo_rt::{
     BinaryReader,
     audio::{KALDI_NUM_MELS, KaldiFbank80},
     conv::{Conv1dParams, Conv2dParams, conv1d_f32_fused_with_scratch, conv2d_f32_fused},
+    nn::Q8Linear,
     norm::batch_norm_infer_inplace,
-    quant::{dequant_row_q8, linear_q8_per_channel_batch_with_scratch},
+    quant::dequant_row_q8,
     simd::{
         EpilogueAct, add_slice_f32, dot_f32, l2_normalize_inplace, linear_batch, linear_vec,
         relu_inplace, sigmoid_inplace, stats_pool_1d_f32, sum_sq,
@@ -92,11 +93,11 @@ struct AffineBn {
     shift: Vec<f32>,
 }
 
-/// Row-major dense matrix stored either as per-channel symmetric INT8 (SDOT-ready) or FP32.
+/// Row-major dense matrix stored either as per-channel symmetric INT8 ([`Q8Linear`]) or FP32.
 #[derive(Debug, Clone)]
 enum MatrixWeight {
     Fp32(Vec<f32>),
-    I8 { q: Vec<i8>, scales: Vec<f32> },
+    I8(Q8Linear),
 }
 
 impl MatrixWeight {
@@ -122,10 +123,8 @@ impl MatrixWeight {
                     );
                 }
             }
-            Self::I8 { q, scales } => {
-                linear_q8_per_channel_batch_with_scratch(
-                    x_tc, in_dim, t_len, in_dim, q, scales, out_dim, bias, out_tc, false, scratch,
-                );
+            Self::I8(q8) => {
+                q8.linear_batch(x_tc, t_len, bias, out_tc, scratch);
             }
         }
     }
@@ -272,14 +271,9 @@ fn read_weight_matrix(
             Ok(MatrixWeight::Fp32(r.vec_f32(total).map_err(str::to_owned)?))
         }
         CamPlusPlusPrecision::PerChannelI8 => {
-            let scales = r.vec_f32(out_c).map_err(str::to_owned)?;
-            let raw = r.take(total).map_err(str::to_owned)?;
+            let q8 = Q8Linear::from_reader_f32_scales(r, out_c, in_c).map_err(str::to_owned)?;
             r.align4().map_err(str::to_owned)?;
-            let mut q = Vec::with_capacity(total);
-            for &b in raw {
-                q.push(b as i8);
-            }
-            Ok(MatrixWeight::I8 { q, scales })
+            Ok(MatrixWeight::I8(q8))
         }
     }
 }

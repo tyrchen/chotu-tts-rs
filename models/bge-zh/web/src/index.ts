@@ -1,13 +1,13 @@
 import {
   WasmWorkerPool,
+  assertNotDisposed,
+  initZooWasm,
   isRelaxedSimdEnabled,
   isSimdEnabled,
-  selectWasmVariant,
+  type WasmSource,
 } from "tensa-zoo-rt-web";
 
 export { WasmWorkerPool, isRelaxedSimdEnabled, isSimdEnabled };
-
-const DEFAULT_ASSET_BASE = "https://tyrchen.github.io/tensa-zoo";
 
 export type BgePrecision = "q4" | "i8";
 
@@ -21,9 +21,9 @@ export interface BgeZhOptions {
   /** Base URL hosting `models/` when `modelUrl` and `modelBytes` are omitted. */
   assetBaseUrl?: string;
   /** Explicit URL, `BufferSource`, or `WebAssembly.Module` for `bge_zh_core_bg.wasm`. */
-  wasmUrl?: string | URL | ArrayBuffer | Uint8Array | WebAssembly.Module;
+  wasmUrl?: WasmSource;
   /** Optional explicit URL for the `+relaxed-simd` build (auto-selected when supported). */
-  relaxedWasmUrl?: string | URL | ArrayBuffer | Uint8Array | WebAssembly.Module;
+  relaxedWasmUrl?: WasmSource;
 }
 
 export interface RankedMatch {
@@ -52,6 +52,7 @@ interface WasmBgeModule {
 export class BgeZhEmbedder {
   private handle: WasmBgeZhHandle;
   private mod: WasmBgeModule;
+  private disposed = false;
   public readonly embeddingDim: number;
   public readonly capabilities: Record<string, unknown>;
 
@@ -68,49 +69,35 @@ export class BgeZhEmbedder {
 
   /** Initializes WASM (auto-selecting `+relaxed-simd` SDOT when supported) and loads `.bge` weights. */
   static async create(options: BgeZhOptions = {}): Promise<BgeZhEmbedder> {
-    const mod = (await import("../wasm/bge_zh_core.js" as string)) as WasmBgeModule;
-    let wasmInput = options.wasmUrl;
-    if (options.relaxedWasmUrl && options.wasmUrl) {
-      wasmInput = selectWasmVariant(options.wasmUrl, options.relaxedWasmUrl).target;
-    } else if (!wasmInput && options.relaxedWasmUrl && isRelaxedSimdEnabled()) {
-      wasmInput = options.relaxedWasmUrl;
-    }
-    await mod.default(wasmInput ? { module_or_path: wasmInput } : undefined);
-
-    let bytes: Uint8Array;
-    if (options.modelBytes) {
-      bytes =
-        options.modelBytes instanceof Uint8Array
-          ? options.modelBytes
-          : new Uint8Array(options.modelBytes);
-    } else {
-      const precision = options.precision ?? "q4";
-      const base = (options.assetBaseUrl ?? DEFAULT_ASSET_BASE).replace(/\/+$/, "");
-      const url = options.modelUrl ?? `${base}/models/bge_small_zh_v15_${precision}.bge`;
-      const res = await fetch(url);
-      if (!res.ok) {
-        throw new Error(`Failed to fetch BGE weights (${res.status}): ${url}`);
-      }
-      bytes = new Uint8Array(await res.arrayBuffer());
-    }
-
-    const handle = new mod.WasmBgeZh(bytes);
-    const caps = JSON.parse(mod.WasmBgeZh.capabilities_json()) as Record<string, unknown>;
-    return new BgeZhEmbedder(handle, mod, caps);
+    const precision = options.precision ?? "q4";
+    const { handle, mod, capabilities } = await initZooWasm<WasmBgeModule, WasmBgeZhHandle>({
+      importGlue: () => import("../wasm/bge_zh_core.js" as string) as Promise<WasmBgeModule>,
+      wasmUrl: options.wasmUrl,
+      relaxedWasmUrl: options.relaxedWasmUrl,
+      modelBytes: options.modelBytes,
+      modelUrl: options.modelUrl,
+      assetBaseUrl: options.assetBaseUrl,
+      defaultModelFile: `bge_small_zh_v15_${precision}.bge`,
+      instantiate: (m, bytes) => new m.WasmBgeZh(bytes),
+    });
+    return new BgeZhEmbedder(handle, mod, capabilities);
   }
 
   /** Tokenizes UTF-8 text into BERT WordPiece IDs (`[CLS] ... [SEP]`). */
   tokenize(text: string, maxLen = 128): Uint32Array {
+    assertNotDisposed(this.disposed, "BgeZhEmbedder");
     return this.handle.tokenize(text, maxLen);
   }
 
   /** Computes a 512-dim L2-normalized semantic vector for `text`. */
   embed(text: string, maxLen = 128): Float32Array {
+    assertNotDisposed(this.disposed, "BgeZhEmbedder");
     return this.handle.embed(text, maxLen);
   }
 
   /** Computes 512-dim L2-normalized semantic vectors for a batch of texts. */
   embedBatch(texts: readonly string[], maxLen = 128): Float32Array[] {
+    assertNotDisposed(this.disposed, "BgeZhEmbedder");
     return texts.map((text) => this.handle.embed(text, maxLen));
   }
 
@@ -133,6 +120,8 @@ export class BgeZhEmbedder {
 
   /** Releases underlying WASM memory. */
   dispose(): void {
+    if (this.disposed) return;
+    this.disposed = true;
     this.handle.free();
   }
 }

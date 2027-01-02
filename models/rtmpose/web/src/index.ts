@@ -1,8 +1,13 @@
-import { isRelaxedSimdEnabled, isSimdEnabled, selectWasmVariant } from "tensa-zoo-rt-web";
+import {
+  assertNotDisposed,
+  initZooWasm,
+  isRelaxedSimdEnabled,
+  isSimdEnabled,
+  toUint8Array,
+  type WasmSource,
+} from "tensa-zoo-rt-web";
 
 export { isRelaxedSimdEnabled, isSimdEnabled };
-
-const DEFAULT_ASSET_BASE = "https://tyrchen.github.io/tensa-zoo";
 
 /** Standard 17 COCO human body keypoint names in index order (`0..17`). */
 export const COCO_KEYPOINTS = [
@@ -63,9 +68,9 @@ export interface RtmPoseOptions {
   /** Base URL hosting `models/` when `modelUrl` and `modelBytes` are omitted. */
   assetBaseUrl?: string;
   /** Explicit URL, `BufferSource`, or `WebAssembly.Module` for `rtmpose_core_bg.wasm`. */
-  wasmUrl?: string | URL | ArrayBuffer | Uint8Array | WebAssembly.Module;
+  wasmUrl?: WasmSource;
   /** Optional explicit URL for `rtmpose_core_relaxed_bg.wasm` (auto-selected when supported). */
-  relaxedWasmUrl?: string | URL | ArrayBuffer | Uint8Array | WebAssembly.Module;
+  relaxedWasmUrl?: WasmSource;
 }
 
 export interface PoseKeypoint {
@@ -124,6 +129,7 @@ export function computeJointAngle(
  */
 export class RtmPoseEstimator {
   private handle: WasmRtmPoseHandle;
+  private disposed = false;
   public readonly inputWidth: number;
   public readonly inputHeight: number;
   public readonly backend: ActiveRtmPoseBackend;
@@ -143,36 +149,23 @@ export class RtmPoseEstimator {
 
   /** Loads `.rpose` weights and initializes the WASM SIMD128 / Relaxed-SIMD pose estimator. */
   static async create(options: RtmPoseOptions = {}): Promise<RtmPoseEstimator> {
-    let bytes: Uint8Array;
-    if (options.modelBytes) {
-      bytes =
-        options.modelBytes instanceof Uint8Array
-          ? options.modelBytes
-          : new Uint8Array(options.modelBytes);
-    } else {
-      const precision = options.precision ?? "i8";
-      const base = (options.assetBaseUrl ?? DEFAULT_ASSET_BASE).replace(/\/+$/, "");
-      const url = options.modelUrl ?? `${base}/models/rtmpose_t_${precision}.rpose`;
-      const res = await fetch(url);
-      if (!res.ok) {
-        throw new Error(`Failed to fetch RTMPose-t weights (${res.status}): ${url}`);
-      }
-      bytes = new Uint8Array(await res.arrayBuffer());
-    }
-
-    const mod = (await import("../wasm/rtmpose_core.js" as string)) as WasmRtmPoseModule;
-    let wasmInput = options.wasmUrl;
-    if (options.relaxedWasmUrl && options.wasmUrl) {
-      wasmInput = selectWasmVariant(options.wasmUrl, options.relaxedWasmUrl).target;
-    } else if (!wasmInput && options.relaxedWasmUrl && isRelaxedSimdEnabled()) {
-      wasmInput = options.relaxedWasmUrl;
-    }
-    await mod.default(wasmInput ? { module_or_path: wasmInput } : undefined);
-
-    const handle = new mod.WasmRtmPose(bytes);
-    const caps = JSON.parse(mod.WasmRtmPose.capabilities_json()) as Record<string, unknown>;
-    const backend: ActiveRtmPoseBackend = caps.relaxedSimd ? "wasm-relaxed-simd" : "wasm-simd128";
-    return new RtmPoseEstimator(handle, backend, caps);
+    const precision = options.precision ?? "i8";
+    const { handle, backend, capabilities } = await initZooWasm<
+      WasmRtmPoseModule,
+      WasmRtmPoseHandle
+    >({
+      importGlue: () => import("../wasm/rtmpose_core.js" as string) as Promise<WasmRtmPoseModule>,
+      wasmUrl: options.wasmUrl,
+      relaxedWasmUrl: options.relaxedWasmUrl,
+      modelBytes: options.modelBytes,
+      modelUrl: options.modelUrl,
+      assetBaseUrl: options.assetBaseUrl,
+      defaultModelFile: `rtmpose_t_${precision}.rpose`,
+      instantiate: (m, bytes) => new m.WasmRtmPose(bytes),
+    });
+    const activeBackend: ActiveRtmPoseBackend =
+      backend === "wasm-relaxed-simd" ? "wasm-relaxed-simd" : "wasm-simd128";
+    return new RtmPoseEstimator(handle, activeBackend, capabilities);
   }
 
   /** Runs 17-keypoint COCO pose estimation on an RGBA image buffer (`width * height * 4`). */
@@ -181,12 +174,9 @@ export class RtmPoseEstimator {
     width: number,
     height: number,
   ): PoseEstimateResult {
-    const view =
-      rgba instanceof Uint8Array
-        ? rgba
-        : new Uint8Array(rgba.buffer, rgba.byteOffset, rgba.byteLength);
+    assertNotDisposed(this.disposed, "RtmPoseEstimator");
     const t0 = performance.now();
-    const json = this.handle.estimate_rgba(view, width, height);
+    const json = this.handle.estimate_rgba(toUint8Array(rgba), width, height);
     const elapsedMs = performance.now() - t0;
     const keypoints = JSON.parse(json) as PoseKeypoint[];
     return { keypoints, width, height, elapsedMs, backend: this.backend };
@@ -194,6 +184,8 @@ export class RtmPoseEstimator {
 
   /** Releases underlying WASM memory. */
   dispose(): void {
+    if (this.disposed) return;
+    this.disposed = true;
     this.handle.free();
   }
 }

@@ -8,6 +8,8 @@
  *   bun models/depth-anything/web/scripts/convert-safetensors.ts <model.safetensors> <out.dpt> [q4|i8] [i8|fp16]
  */
 
+import { BinaryWriter, parseSafetensors } from "../../../../crates/tensa-zoo-rt/web/pack-utils";
+
 const [stPath, outPath, vitPrecArg = "q4", convPrecArg = "i8"] = process.argv.slice(2);
 if (!stPath || !outPath) {
   console.error(
@@ -25,147 +27,33 @@ if (convPrecCode < 0) {
   throw new Error(`Unsupported Conv precision: ${convPrecArg} (expected i8 | fp16)`);
 }
 
-const raw = new Uint8Array(await Bun.file(stPath).arrayBuffer());
-const hlen = Number(new DataView(raw.buffer).getBigUint64(0, true));
-const hdr = JSON.parse(new TextDecoder().decode(raw.subarray(8, 8 + hlen))) as Record<
-  string,
-  { dtype: string; shape: number[]; data_offsets: [number, number] }
->;
-const dataBase = 8 + hlen;
+const st = parseSafetensors(new Uint8Array(await Bun.file(stPath).arrayBuffer()));
 const consumed = new Set<string>();
 
 function getF32(name: string, expectedShape: readonly number[]): Float32Array {
-  const meta = hdr[name];
-  if (!meta) throw new Error(`Missing tensor: ${name}`);
-  if (meta.dtype !== "F32") {
-    throw new Error(`Unexpected dtype for ${name}: ${meta.dtype} (expected F32)`);
-  }
-  if (
-    meta.shape.length !== expectedShape.length ||
-    meta.shape.some((d, i) => d !== expectedShape[i])
-  ) {
-    throw new Error(
-      `Shape mismatch for ${name}: got [${meta.shape.join(",")}], expected [${expectedShape.join(",")}]`,
-    );
-  }
+  const data = st.getFloat32(name, expectedShape, "F32");
   consumed.add(name);
-  const [s, e] = meta.data_offsets;
-  const slice = new Uint8Array(e - s);
-  slice.set(raw.subarray(dataBase + s, dataBase + e));
-  return new Float32Array(slice.buffer);
+  return data;
 }
 
-function f32ToF16(val: number): number {
-  const f32 = new Float32Array([val]);
-  const u32 = new Uint32Array(f32.buffer)[0]!;
-  const sign = (u32 >>> 16) & 0x8000;
-  const exp = ((u32 >>> 23) & 0xff) - 127 + 15;
-  const mant = u32 & 0x007fffff;
-  if (exp >= 31) return sign | 0x7c00;
-  if (exp <= 0) {
-    if (exp < -10) return sign;
-    const m = (mant | 0x00800000) >>> (1 - exp);
-    return sign | ((m >>> 13) + ((m >>> 12) & 1));
-  }
-  const rounded = mant + 0x00000fff + ((mant >>> 13) & 1);
-  if ((rounded & 0x00800000) !== 0) {
-    const e2 = exp + 1;
-    return e2 >= 31 ? sign | 0x7c00 : sign | (e2 << 10);
-  }
-  return sign | (exp << 10) | (rounded >>> 13);
-}
-
-const chunks: Uint8Array[] = [];
-
-function pushU16(v: number) {
-  const b = new Uint8Array(2);
-  new DataView(b.buffer).setUint16(0, v, true);
-  chunks.push(b);
-}
-
-function pushF32(arr: Float32Array) {
-  const b = new Uint8Array(arr.length * 4);
-  const dv = new DataView(b.buffer);
-  for (let i = 0; i < arr.length; i++) dv.setFloat32(i * 4, arr[i]!, true);
-  chunks.push(b);
-}
-
-function pushF16(arr: Float32Array) {
-  const b = new Uint8Array(arr.length * 2);
-  const dv = new DataView(b.buffer);
-  for (let i = 0; i < arr.length; i++) dv.setUint16(i * 2, f32ToF16(arr[i]!), true);
-  chunks.push(b);
-}
-
-function pushInt8Matrix(arr: Float32Array, rows: number, cols: number) {
-  if (arr.length !== rows * cols) {
-    throw new Error(`INT8 matrix length mismatch: ${arr.length} != ${rows} * ${cols}`);
-  }
-  const scales = new Uint8Array(rows * 2);
-  const sdv = new DataView(scales.buffer);
-  const q = new Int8Array(rows * cols);
-  for (let r = 0; r < rows; r++) {
-    const off = r * cols;
-    let maxAbs = 0;
-    for (let c = 0; c < cols; c++) {
-      const a = Math.abs(arr[off + c]!);
-      if (a > maxAbs) maxAbs = a;
-    }
-    const scale = maxAbs > 1e-8 ? maxAbs / 127.0 : 1.0 / 127.0;
-    sdv.setUint16(r * 2, f32ToF16(scale), true);
-    const inv = maxAbs > 1e-8 ? 127.0 / maxAbs : 0.0;
-    for (let c = 0; c < cols; c++) {
-      q[off + c] = Math.max(-127, Math.min(127, Math.round(arr[off + c]! * inv)));
-    }
-  }
-  chunks.push(scales);
-  chunks.push(new Uint8Array(q.buffer));
-}
+const writer = new BinaryWriter(20 * 1024 * 1024);
 
 function pushVitMatrix(arr: Float32Array, rows: number, cols: number) {
   if (vitPrecCode === 2) {
-    pushInt8Matrix(arr, rows, cols);
+    writer.writePerChannelI8(arr, rows, cols);
     return;
   }
-  // Group-64 signed 4-bit nibbles (offset +8 -> [0..15])
-  const G = 64;
-  if (cols % G !== 0) {
-    throw new Error(`Q4 Group-64 matrix cols (${cols}) must be divisible by ${G}`);
+  if (cols % 64 !== 0) {
+    throw new Error(`Q4 Group-64 matrix cols (${cols}) must be divisible by 64`);
   }
-  const groupsPerRow = cols / G;
-  const scales = new Uint8Array(rows * groupsPerRow * 2);
-  const sdv = new DataView(scales.buffer);
-  const packed = new Uint8Array(rows * (cols / 2));
-  for (let r = 0; r < rows; r++) {
-    const off = r * cols;
-    const pOff = r * (cols / 2);
-    for (let g = 0; g < groupsPerRow; g++) {
-      const k0 = g * G;
-      const k1 = k0 + G;
-      let maxAbs = 0;
-      for (let k = k0; k < k1; k++) {
-        const a = Math.abs(arr[off + k]!);
-        if (a > maxAbs) maxAbs = a;
-      }
-      const scale = maxAbs > 1e-8 ? maxAbs / 7.0 : 1.0 / 7.0;
-      sdv.setUint16((r * groupsPerRow + g) * 2, f32ToF16(scale), true);
-      const inv = maxAbs > 1e-8 ? 7.0 / maxAbs : 0.0;
-      for (let k = k0; k < k1; k += 2) {
-        const q0 = Math.max(-7, Math.min(7, Math.round(arr[off + k]! * inv))) + 8;
-        const q1 = Math.max(-7, Math.min(7, Math.round(arr[off + k + 1]! * inv))) + 8;
-        packed[pOff + (k >> 1)] = (q0 & 0x0f) | ((q1 & 0x0f) << 4);
-      }
-    }
-  }
-  chunks.push(scales);
-  chunks.push(packed);
+  writer.writeGroupQ4(arr, rows, cols, 64);
 }
 
 function pushConvMatrix(arr: Float32Array, rows: number, cols: number) {
   if (convPrecCode === 1) {
-    pushF16(arr);
+    writer.writeF16Array(arr);
   } else {
-    pushInt8Matrix(arr, rows, cols);
+    writer.writePerChannelI8(arr, rows, cols);
   }
 }
 
@@ -180,23 +68,26 @@ const FUSION_HIDDEN = 64;
 const HEAD_HIDDEN = 32;
 
 // 1. Header (28 bytes)
-chunks.push(new TextEncoder().encode("DPT2"));
-pushU16(1); // format version
-pushU16(vitPrecCode);
-pushU16(convPrecCode);
-pushU16(HIDDEN);
-pushU16(LAYERS);
-pushU16(HEADS);
-pushU16(MLP_DIM);
-pushU16(PATCH_SIZE);
-pushU16(POS_GRID);
-pushU16(FUSION_HIDDEN);
-pushU16(HEAD_HIDDEN);
-pushU16(0); // reserved
+writer
+  .writeMagic("DPT2")
+  .writeU16(1) // format version
+  .writeU16(vitPrecCode)
+  .writeU16(convPrecCode)
+  .writeU16(HIDDEN)
+  .writeU16(LAYERS)
+  .writeU16(HEADS)
+  .writeU16(MLP_DIM)
+  .writeU16(PATCH_SIZE)
+  .writeU16(POS_GRID)
+  .writeU16(FUSION_HIDDEN)
+  .writeU16(HEAD_HIDDEN)
+  .writeU16(0); // reserved
 
 // 2. Backbone Embeddings
-pushF32(getF32("backbone.embeddings.cls_token", [1, 1, HIDDEN]));
-pushF16(getF32("backbone.embeddings.position_embeddings", [1, 1 + POS_GRID * POS_GRID, HIDDEN]));
+writer.writeF32Array(getF32("backbone.embeddings.cls_token", [1, 1, HIDDEN]));
+writer.writeF16Array(
+  getF32("backbone.embeddings.position_embeddings", [1, 1 + POS_GRID * POS_GRID, HIDDEN]),
+);
 pushConvMatrix(
   getF32("backbone.embeddings.patch_embeddings.projection.weight", [
     HIDDEN,
@@ -207,37 +98,37 @@ pushConvMatrix(
   HIDDEN,
   3 * PATCH_SIZE * PATCH_SIZE,
 );
-pushF32(getF32("backbone.embeddings.patch_embeddings.projection.bias", [HIDDEN]));
+writer.writeF32Array(getF32("backbone.embeddings.patch_embeddings.projection.bias", [HIDDEN]));
 
 // 3. Backbone DINOv2 ViT-Small 12 Encoder Blocks
 for (let l = 0; l < LAYERS; l++) {
   const p = `backbone.encoder.layer.${l}`;
-  pushF32(getF32(`${p}.norm1.weight`, [HIDDEN]));
-  pushF32(getF32(`${p}.norm1.bias`, [HIDDEN]));
+  writer.writeF32Array(getF32(`${p}.norm1.weight`, [HIDDEN]));
+  writer.writeF32Array(getF32(`${p}.norm1.bias`, [HIDDEN]));
 
   pushVitMatrix(getF32(`${p}.attention.attention.query.weight`, [HIDDEN, HIDDEN]), HIDDEN, HIDDEN);
-  pushF32(getF32(`${p}.attention.attention.query.bias`, [HIDDEN]));
+  writer.writeF32Array(getF32(`${p}.attention.attention.query.bias`, [HIDDEN]));
   pushVitMatrix(getF32(`${p}.attention.attention.key.weight`, [HIDDEN, HIDDEN]), HIDDEN, HIDDEN);
-  pushF32(getF32(`${p}.attention.attention.key.bias`, [HIDDEN]));
+  writer.writeF32Array(getF32(`${p}.attention.attention.key.bias`, [HIDDEN]));
   pushVitMatrix(getF32(`${p}.attention.attention.value.weight`, [HIDDEN, HIDDEN]), HIDDEN, HIDDEN);
-  pushF32(getF32(`${p}.attention.attention.value.bias`, [HIDDEN]));
+  writer.writeF32Array(getF32(`${p}.attention.attention.value.bias`, [HIDDEN]));
   pushVitMatrix(getF32(`${p}.attention.output.dense.weight`, [HIDDEN, HIDDEN]), HIDDEN, HIDDEN);
-  pushF32(getF32(`${p}.attention.output.dense.bias`, [HIDDEN]));
-  pushF32(getF32(`${p}.layer_scale1.lambda1`, [HIDDEN]));
+  writer.writeF32Array(getF32(`${p}.attention.output.dense.bias`, [HIDDEN]));
+  writer.writeF32Array(getF32(`${p}.layer_scale1.lambda1`, [HIDDEN]));
 
-  pushF32(getF32(`${p}.norm2.weight`, [HIDDEN]));
-  pushF32(getF32(`${p}.norm2.bias`, [HIDDEN]));
+  writer.writeF32Array(getF32(`${p}.norm2.weight`, [HIDDEN]));
+  writer.writeF32Array(getF32(`${p}.norm2.bias`, [HIDDEN]));
 
   pushVitMatrix(getF32(`${p}.mlp.fc1.weight`, [MLP_DIM, HIDDEN]), MLP_DIM, HIDDEN);
-  pushF32(getF32(`${p}.mlp.fc1.bias`, [MLP_DIM]));
+  writer.writeF32Array(getF32(`${p}.mlp.fc1.bias`, [MLP_DIM]));
   pushVitMatrix(getF32(`${p}.mlp.fc2.weight`, [HIDDEN, MLP_DIM]), HIDDEN, MLP_DIM);
-  pushF32(getF32(`${p}.mlp.fc2.bias`, [HIDDEN]));
-  pushF32(getF32(`${p}.layer_scale2.lambda1`, [HIDDEN]));
+  writer.writeF32Array(getF32(`${p}.mlp.fc2.bias`, [HIDDEN]));
+  writer.writeF32Array(getF32(`${p}.layer_scale2.lambda1`, [HIDDEN]));
 }
 
 // 4. Backbone Final LayerNorm (applied to each extracted stage [3, 6, 9, 12])
-pushF32(getF32("backbone.layernorm.weight", [HIDDEN]));
-pushF32(getF32("backbone.layernorm.bias", [HIDDEN]));
+writer.writeF32Array(getF32("backbone.layernorm.weight", [HIDDEN]));
+writer.writeF32Array(getF32("backbone.layernorm.bias", [HIDDEN]));
 
 // 5. DPT Neck: Reassemble Stage (layers 0..3)
 // Stage 0: 384 -> 48 (1x1 conv), ConvTranspose2d(48 -> 48, k=4, s=4)
@@ -246,13 +137,13 @@ pushConvMatrix(
   48,
   HIDDEN,
 );
-pushF32(getF32("neck.reassemble_stage.layers.0.projection.bias", [48]));
+writer.writeF32Array(getF32("neck.reassemble_stage.layers.0.projection.bias", [48]));
 pushConvMatrix(
   getF32("neck.reassemble_stage.layers.0.resize.weight", [48, 48, 4, 4]),
   48,
   48 * 16,
 );
-pushF32(getF32("neck.reassemble_stage.layers.0.resize.bias", [48]));
+writer.writeF32Array(getF32("neck.reassemble_stage.layers.0.resize.bias", [48]));
 
 // Stage 1: 384 -> 96 (1x1 conv), ConvTranspose2d(96 -> 96, k=2, s=2)
 pushConvMatrix(
@@ -260,13 +151,13 @@ pushConvMatrix(
   96,
   HIDDEN,
 );
-pushF32(getF32("neck.reassemble_stage.layers.1.projection.bias", [96]));
+writer.writeF32Array(getF32("neck.reassemble_stage.layers.1.projection.bias", [96]));
 pushConvMatrix(
   getF32("neck.reassemble_stage.layers.1.resize.weight", [96, 96, 2, 2]),
   96,
   96 * 4,
 );
-pushF32(getF32("neck.reassemble_stage.layers.1.resize.bias", [96]));
+writer.writeF32Array(getF32("neck.reassemble_stage.layers.1.resize.bias", [96]));
 
 // Stage 2: 384 -> 192 (1x1 conv), identity resize
 pushConvMatrix(
@@ -274,7 +165,7 @@ pushConvMatrix(
   192,
   HIDDEN,
 );
-pushF32(getF32("neck.reassemble_stage.layers.2.projection.bias", [192]));
+writer.writeF32Array(getF32("neck.reassemble_stage.layers.2.projection.bias", [192]));
 
 // Stage 3: 384 -> 384 (1x1 conv), Conv2d(384 -> 384, k=3, s=2, p=1)
 pushConvMatrix(
@@ -282,13 +173,13 @@ pushConvMatrix(
   384,
   HIDDEN,
 );
-pushF32(getF32("neck.reassemble_stage.layers.3.projection.bias", [384]));
+writer.writeF32Array(getF32("neck.reassemble_stage.layers.3.projection.bias", [384]));
 pushConvMatrix(
   getF32("neck.reassemble_stage.layers.3.resize.weight", [384, 384, 3, 3]),
   384,
   384 * 9,
 );
-pushF32(getF32("neck.reassemble_stage.layers.3.resize.bias", [384]));
+writer.writeF32Array(getF32("neck.reassemble_stage.layers.3.resize.bias", [384]));
 
 // 6. DPT Neck: Scratch Convs (k=3, s=1, p=1, no bias)
 const neckChannels = [48, 96, 192, 384] as const;
@@ -306,32 +197,32 @@ for (let i = 0; i < 4; i++) {
       FUSION_HIDDEN,
       FUSION_HIDDEN * 9,
     );
-    pushF32(getF32(`${p}.residual_layer1.convolution1.bias`, [FUSION_HIDDEN]));
+    writer.writeF32Array(getF32(`${p}.residual_layer1.convolution1.bias`, [FUSION_HIDDEN]));
     pushConvMatrix(
       getF32(`${p}.residual_layer1.convolution2.weight`, [FUSION_HIDDEN, FUSION_HIDDEN, 3, 3]),
       FUSION_HIDDEN,
       FUSION_HIDDEN * 9,
     );
-    pushF32(getF32(`${p}.residual_layer1.convolution2.bias`, [FUSION_HIDDEN]));
+    writer.writeF32Array(getF32(`${p}.residual_layer1.convolution2.bias`, [FUSION_HIDDEN]));
   }
   pushConvMatrix(
     getF32(`${p}.residual_layer2.convolution1.weight`, [FUSION_HIDDEN, FUSION_HIDDEN, 3, 3]),
     FUSION_HIDDEN,
     FUSION_HIDDEN * 9,
   );
-  pushF32(getF32(`${p}.residual_layer2.convolution1.bias`, [FUSION_HIDDEN]));
+  writer.writeF32Array(getF32(`${p}.residual_layer2.convolution1.bias`, [FUSION_HIDDEN]));
   pushConvMatrix(
     getF32(`${p}.residual_layer2.convolution2.weight`, [FUSION_HIDDEN, FUSION_HIDDEN, 3, 3]),
     FUSION_HIDDEN,
     FUSION_HIDDEN * 9,
   );
-  pushF32(getF32(`${p}.residual_layer2.convolution2.bias`, [FUSION_HIDDEN]));
+  writer.writeF32Array(getF32(`${p}.residual_layer2.convolution2.bias`, [FUSION_HIDDEN]));
   pushConvMatrix(
     getF32(`${p}.projection.weight`, [FUSION_HIDDEN, FUSION_HIDDEN, 1, 1]),
     FUSION_HIDDEN,
     FUSION_HIDDEN,
   );
-  pushF32(getF32(`${p}.projection.bias`, [FUSION_HIDDEN]));
+  writer.writeF32Array(getF32(`${p}.projection.bias`, [FUSION_HIDDEN]));
 }
 
 // 8. DPT Depth Estimation Head
@@ -340,15 +231,15 @@ pushConvMatrix(
   HEAD_HIDDEN,
   FUSION_HIDDEN * 9,
 );
-pushF32(getF32("head.conv1.bias", [HEAD_HIDDEN]));
+writer.writeF32Array(getF32("head.conv1.bias", [HEAD_HIDDEN]));
 pushConvMatrix(
   getF32("head.conv2.weight", [HEAD_HIDDEN, HEAD_HIDDEN, 3, 3]),
   HEAD_HIDDEN,
   HEAD_HIDDEN * 9,
 );
-pushF32(getF32("head.conv2.bias", [HEAD_HIDDEN]));
+writer.writeF32Array(getF32("head.conv2.bias", [HEAD_HIDDEN]));
 pushConvMatrix(getF32("head.conv3.weight", [1, HEAD_HIDDEN, 1, 1]), 1, HEAD_HIDDEN);
-pushF32(getF32("head.conv3.bias", [1]));
+writer.writeF32Array(getF32("head.conv3.bias", [1]));
 
 // Verify all 287 tensors are accounted for
 const expectedUnused = new Set([
@@ -358,20 +249,14 @@ const expectedUnused = new Set([
   "neck.fusion_stage.layers.0.residual_layer1.convolution2.weight",
   "neck.fusion_stage.layers.0.residual_layer1.convolution2.bias",
 ]);
-const allKeys = Object.keys(hdr).filter((k) => k !== "__metadata__");
+const allKeys = st.keys();
 const unaccounted = allKeys.filter((k) => !consumed.has(k) && !expectedUnused.has(k));
 if (unaccounted.length > 0) {
   throw new Error(`Unaccounted tensors in safetensors: ${unaccounted.join(", ")}`);
 }
 
-const totalBytes = chunks.reduce((a, b) => a + b.length, 0);
-const out = new Uint8Array(totalBytes);
-let offset = 0;
-for (const c of chunks) {
-  out.set(c, offset);
-  offset += c.length;
-}
+const out = writer.toUint8Array();
 await Bun.write(outPath, out);
 console.log(
-  `Wrote ${outPath} (vit=${vitPrecArg}, conv=${convPrecArg}, ${consumed.size}/${allKeys.length} tensors): ${totalBytes} bytes (${(totalBytes / 1048576).toFixed(2)} MiB)`,
+  `Wrote ${outPath} (vit=${vitPrecArg}, conv=${convPrecArg}, ${consumed.size}/${allKeys.length} tensors): ${out.byteLength} bytes (${(out.byteLength / 1048576).toFixed(2)} MiB)`,
 );

@@ -12,6 +12,7 @@ use tensa_zoo_rt::simd::{EpilogueAct, add_slice_f32, clamp_inplace, prelu_per_ch
 use tensa_zoo_rt::vision::{
     ResizeMode, bilinear_resize_2d_f32, nearest_resize_2d_f32, pixel_shuffle_2d_f32,
 };
+use tensa_zoo_rt::vision_io::{RgbaNorm, rgba_to_chw_norm};
 
 /// Computes deterministic, load-balanced half-open `[start, end)` Winograd 2×2 tile shard
 /// ranges over `h.div_ceil(2) * w.div_ceil(2)` tiles across up to `num_shards` lanes.
@@ -684,16 +685,12 @@ impl RealEsrganEngine {
 
         let inv255 = 1.0f32 / 255.0;
         let mut rgb_chw = vec![0.0f32; 3 * hw];
-        let mut has_alpha = false;
-        for i in 0..hw {
-            let p = i * 4;
-            rgb_chw[i] = f32::from(rgba[p]) * inv255;
-            rgb_chw[hw + i] = f32::from(rgba[p + 1]) * inv255;
-            rgb_chw[2 * hw + i] = f32::from(rgba[p + 2]) * inv255;
-            if rgba[p + 3] != 255 {
-                has_alpha = true;
-            }
-        }
+        rgba_to_chw_norm(rgba, width, height, &RgbaNorm::UNIT_01, &mut rgb_chw);
+        let has_alpha = rgba[..rgba_len]
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .any(|px| px[3] != 255);
 
         let out_chw =
             self.upscale_chw_sharded(&rgb_chw, width, height, tile_size, tile_pad, num_shards)?;

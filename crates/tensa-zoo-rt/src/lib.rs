@@ -8,6 +8,7 @@ pub use tensa_cpu_kernels::{attn, audio, binary, conv, math, norm, quant, rnn, v
 pub mod nn;
 pub mod simd;
 pub mod tokenizer;
+pub mod vision_io;
 #[cfg(feature = "wasm")]
 pub mod wasm;
 

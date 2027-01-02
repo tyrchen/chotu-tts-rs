@@ -1,13 +1,15 @@
 import {
   WasmWorkerPool,
+  assertNotDisposed,
+  initZooWasm,
   isRelaxedSimdEnabled,
   isSimdEnabled,
   selectWasmVariant,
+  type WasmSource,
 } from "tensa-zoo-rt-web";
 
 export { WasmWorkerPool, isRelaxedSimdEnabled, isSimdEnabled, selectWasmVariant };
 
-const DEFAULT_ASSET_BASE = "https://tyrchen.github.io/tensa-zoo";
 const HOP_LENGTH = 512;
 const BITS_PER_TOKEN = 12; // log2(4096)
 
@@ -19,9 +21,9 @@ export interface SnacOptions {
   /** Base URL hosting `models/` when `modelUrl` and `modelBytes` are omitted. */
   assetBaseUrl?: string;
   /** Explicit URL, `BufferSource`, or `WebAssembly.Module` for `snac_core_bg.wasm`. */
-  wasmUrl?: string | URL | ArrayBuffer | Uint8Array | WebAssembly.Module;
+  wasmUrl?: WasmSource;
   /** Optional explicit URL for the `+relaxed-simd` build (auto-selected when supported). */
-  relaxedWasmUrl?: string | URL | ArrayBuffer | Uint8Array | WebAssembly.Module;
+  relaxedWasmUrl?: WasmSource;
 }
 
 export type SnacCodeLevels = readonly [Uint32Array, Uint32Array, Uint32Array];
@@ -125,6 +127,7 @@ export function packSnacCodes(levels: SnacCodeLevels): Uint32Array {
  */
 export class SnacCodec {
   private handle: WasmSnacHandle;
+  private disposed = false;
   public readonly sampleRate: number;
   public readonly capabilities: Record<string, unknown>;
 
@@ -136,38 +139,22 @@ export class SnacCodec {
 
   /** Initializes WASM (auto-selecting `+relaxed-simd` when supported) and loads `.snac` weights. */
   static async create(options: SnacOptions = {}): Promise<SnacCodec> {
-    const mod = (await import("../wasm/snac_core.js" as string)) as WasmSnacModule;
-    let wasmInput = options.wasmUrl;
-    if (options.relaxedWasmUrl && options.wasmUrl) {
-      wasmInput = selectWasmVariant(options.wasmUrl, options.relaxedWasmUrl).target;
-    } else if (!wasmInput && options.relaxedWasmUrl && isRelaxedSimdEnabled()) {
-      wasmInput = options.relaxedWasmUrl;
-    }
-    await mod.default(wasmInput ? { module_or_path: wasmInput } : undefined);
-
-    let bytes: Uint8Array;
-    if (options.modelBytes) {
-      bytes =
-        options.modelBytes instanceof Uint8Array
-          ? options.modelBytes
-          : new Uint8Array(options.modelBytes);
-    } else {
-      const base = (options.assetBaseUrl ?? DEFAULT_ASSET_BASE).replace(/\/+$/, "");
-      const url = options.modelUrl ?? `${base}/models/snac_24khz_i8.snac`;
-      const res = await fetch(url);
-      if (!res.ok) {
-        throw new Error(`Failed to fetch SNAC weights (${res.status}): ${url}`);
-      }
-      bytes = new Uint8Array(await res.arrayBuffer());
-    }
-
-    const handle = new mod.WasmSnac(bytes);
-    const caps = JSON.parse(mod.WasmSnac.capabilities_json()) as Record<string, unknown>;
-    return new SnacCodec(handle, caps);
+    const { handle, capabilities } = await initZooWasm<WasmSnacModule, WasmSnacHandle>({
+      importGlue: () => import("../wasm/snac_core.js" as string) as Promise<WasmSnacModule>,
+      wasmUrl: options.wasmUrl,
+      relaxedWasmUrl: options.relaxedWasmUrl,
+      modelBytes: options.modelBytes,
+      modelUrl: options.modelUrl,
+      assetBaseUrl: options.assetBaseUrl,
+      defaultModelFile: "snac_24khz_i8.snac",
+      instantiate: (m, bytes) => new m.WasmSnac(bytes),
+    });
+    return new SnacCodec(handle, capabilities);
   }
 
   /** Encodes 24 kHz mono PCM into 3-level multi-scale RVQ tokens with bitrate telemetry. */
   encode(pcm24k: Float32Array): SnacEncodedResult {
+    assertNotDisposed(this.disposed, "SnacCodec");
     const t0 = performance.now();
     const packed = this.handle.encode_pcm(pcm24k);
     const latencyMs = performance.now() - t0;
@@ -194,6 +181,7 @@ export class SnacCodec {
 
   /** Decodes packed or unpacked 3-level multi-scale RVQ tokens back to 24 kHz mono PCM. */
   decode(packedOrLevels: Uint32Array | SnacCodeLevels): SnacDecodedResult {
+    assertNotDisposed(this.disposed, "SnacCodec");
     const packed =
       packedOrLevels instanceof Uint32Array ? packedOrLevels : packSnacCodes(packedOrLevels);
     const t0 = performance.now();
@@ -222,11 +210,14 @@ export class SnacCodec {
 
   /** Runs fused WASM `roundtrip_pcm` directly without intermediate JS unpacking. */
   roundtripPcm(pcm24k: Float32Array): Float32Array {
+    assertNotDisposed(this.disposed, "SnacCodec");
     return this.handle.roundtrip_pcm(pcm24k);
   }
 
   /** Releases underlying WASM memory. */
   dispose(): void {
+    if (this.disposed) return;
+    this.disposed = true;
     this.handle.free();
   }
 }

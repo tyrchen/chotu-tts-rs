@@ -1,7 +1,10 @@
 import {
+  assertNotDisposed,
+  initZooWasm,
   isRelaxedSimdEnabled,
   isSimdEnabled,
   selectWasmVariant,
+  type WasmSource,
 } from "tensa-zoo-rt-web";
 
 export { isRelaxedSimdEnabled, isSimdEnabled, selectWasmVariant };
@@ -13,9 +16,6 @@ export const OWW_CHUNK_SAMPLES = 1280;
 /** Streaming step duration in milliseconds (`80` ms). */
 export const OWW_CHUNK_MS = 80;
 
-const DEFAULT_HF_MODEL_URL =
-  "https://huggingface.co/mlpupil/tensa-zoo-models/resolve/main/openwakeword_v01_i8.oww";
-
 export interface OpenWakeWordOptions {
   /** Pre-loaded `.oww` weight bytes (skips `fetch`). */
   modelBytes?: Uint8Array | ArrayBuffer;
@@ -24,9 +24,9 @@ export interface OpenWakeWordOptions {
   /** Base URL hosting `models/openwakeword_v01_i8.oww` (falls back to HuggingFace mirror). */
   assetBaseUrl?: string;
   /** Explicit URL, `BufferSource`, or `WebAssembly.Module` for `openwakeword_core_bg.wasm`. */
-  wasmUrl?: string | URL | ArrayBuffer | Uint8Array | WebAssembly.Module;
+  wasmUrl?: WasmSource;
   /** Optional explicit URL for the `+relaxed-simd` build (auto-selected when supported). */
-  relaxedWasmUrl?: string | URL | ArrayBuffer | Uint8Array | WebAssembly.Module;
+  relaxedWasmUrl?: WasmSource;
 }
 
 export interface WakeWordScore {
@@ -78,6 +78,7 @@ interface WasmOpenWakeWordModule {
  */
 export class OpenWakeWord {
   private handle: WasmOpenWakeWordHandle;
+  private disposed = false;
   public readonly sampleRate: number;
   public readonly chunkSamples: number;
   public readonly wakeWords: readonly string[];
@@ -97,60 +98,28 @@ export class OpenWakeWord {
 
   /** Initializes WASM (auto-selecting `+relaxed-simd` when supported) and loads `.oww` weights. */
   static async create(options: OpenWakeWordOptions = {}): Promise<OpenWakeWord> {
-    const mod = (await import("../wasm/openwakeword_core.js" as string)) as WasmOpenWakeWordModule;
-    let wasmInput = options.wasmUrl;
-    if (options.relaxedWasmUrl && options.wasmUrl) {
-      wasmInput = selectWasmVariant(options.wasmUrl, options.relaxedWasmUrl).target;
-    } else if (!wasmInput && options.relaxedWasmUrl && isRelaxedSimdEnabled()) {
-      wasmInput = options.relaxedWasmUrl;
-    }
-    await mod.default(wasmInput ? { module_or_path: wasmInput } : undefined);
-
-    let bytes: Uint8Array;
-    if (options.modelBytes) {
-      bytes =
-        options.modelBytes instanceof Uint8Array
-          ? options.modelBytes
-          : new Uint8Array(options.modelBytes);
-    } else {
-      const candidates: string[] = [];
-      if (options.modelUrl) {
-        candidates.push(options.modelUrl);
-      } else {
-        if (options.assetBaseUrl) {
-          const base = options.assetBaseUrl.replace(/\/+$/, "");
-          candidates.push(`${base}/models/openwakeword_v01_i8.oww`);
-        }
-        candidates.push(DEFAULT_HF_MODEL_URL);
-      }
-      let loaded: Uint8Array | null = null;
-      let lastErr = "No model URL available";
-      for (const url of candidates) {
-        try {
-          const res = await fetch(url);
-          if (res.ok) {
-            loaded = new Uint8Array(await res.arrayBuffer());
-            break;
-          }
-          lastErr = `HTTP ${res.status} fetching ${url}`;
-        } catch (err) {
-          lastErr = err instanceof Error ? err.message : String(err);
-        }
-      }
-      if (!loaded) {
-        throw new Error(`Failed to fetch OpenWakeWord weights: ${lastErr}`);
-      }
-      bytes = loaded;
-    }
-
-    const handle = new mod.WasmOpenWakeWord(bytes);
+    const { handle, capabilities } = await initZooWasm<
+      WasmOpenWakeWordModule,
+      WasmOpenWakeWordHandle
+    >({
+      importGlue: () =>
+        import("../wasm/openwakeword_core.js" as string) as Promise<WasmOpenWakeWordModule>,
+      wasmUrl: options.wasmUrl,
+      relaxedWasmUrl: options.relaxedWasmUrl,
+      modelBytes: options.modelBytes,
+      modelUrl: options.modelUrl,
+      assetBaseUrl: options.assetBaseUrl,
+      defaultModelFile: "openwakeword_v01_i8.oww",
+      fetchOptions: options.assetBaseUrl ? undefined : { skipLocal: true },
+      instantiate: (m, bytes) => new m.WasmOpenWakeWord(bytes),
+    });
     const wakeWords = JSON.parse(handle.wake_word_names_json()) as string[];
-    const caps = JSON.parse(mod.WasmOpenWakeWord.capabilities_json()) as Record<string, unknown>;
-    return new OpenWakeWord(handle, wakeWords, caps);
+    return new OpenWakeWord(handle, wakeWords, capabilities);
   }
 
   /** Resets streaming PCM, Mel-spectrogram, and speech embedding ring buffers. */
   reset(): void {
+    assertNotDisposed(this.disposed, "OpenWakeWord");
     this.handle.reset();
   }
 
@@ -159,6 +128,7 @@ export class OpenWakeWord {
    * probabilities observed across all 80 ms steps completed in this call.
    */
   processPcm(pcm16k: Float32Array, threshold = 0.5): WakeWordScore[] {
+    assertNotDisposed(this.disposed, "OpenWakeWord");
     const raw = this.handle.process_pcm(pcm16k);
     return this.toScores(raw, threshold);
   }
@@ -168,11 +138,13 @@ export class OpenWakeWord {
    * frame-by-frame probabilities.
    */
   processTimeline(pcm16k: Float32Array): Float32Array {
+    assertNotDisposed(this.disposed, "OpenWakeWord");
     return this.handle.process_pcm_timeline(pcm16k);
   }
 
   /** Resets state, scores a full 16 kHz mono utterance, and returns peak scores + telemetry. */
   analyze(pcm16k: Float32Array, threshold = 0.5): WakeWordAnalysis {
+    assertNotDisposed(this.disposed, "OpenWakeWord");
     const t0 = performance.now();
     const raw = this.handle.score_pcm(pcm16k);
     const elapsedMs = performance.now() - t0;
@@ -190,6 +162,7 @@ export class OpenWakeWord {
 
   /** Returns the most recently computed probabilities without advancing state. */
   lastScores(threshold = 0.5): WakeWordScore[] {
+    assertNotDisposed(this.disposed, "OpenWakeWord");
     return this.toScores(this.handle.last_scores(), threshold);
   }
 
@@ -202,6 +175,8 @@ export class OpenWakeWord {
 
   /** Releases underlying WASM memory. */
   dispose(): void {
+    if (this.disposed) return;
+    this.disposed = true;
     this.handle.free();
   }
 }

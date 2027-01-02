@@ -1,12 +1,13 @@
 import {
+  assertNotDisposed,
+  initZooWasm,
   isRelaxedSimdEnabled,
   isSimdEnabled,
-  selectWasmVariant,
+  toUint8Array,
+  type WasmSource,
 } from "tensa-zoo-rt-web";
 
 export { isRelaxedSimdEnabled, isSimdEnabled };
-
-const DEFAULT_ASSET_BASE = "https://tyrchen.github.io/tensa-zoo";
 
 export type ActiveSamBackend = "wasm-relaxed-simd" | "wasm-simd128";
 
@@ -27,9 +28,9 @@ export interface MobileSamOptions {
   /** Base URL hosting `models/` when `modelUrl` and `modelBytes` are omitted. */
   assetBaseUrl?: string;
   /** Explicit URL, `BufferSource`, or `WebAssembly.Module` for `mobilesam_core_bg.wasm`. */
-  wasmUrl?: string | URL | ArrayBuffer | Uint8Array | WebAssembly.Module;
+  wasmUrl?: WasmSource;
   /** Optional explicit URL for `mobilesam_core_relaxed_bg.wasm` (auto-selected when supported). */
-  relaxedWasmUrl?: string | URL | ArrayBuffer | Uint8Array | WebAssembly.Module;
+  relaxedWasmUrl?: WasmSource;
 }
 
 export interface EncodeResult {
@@ -77,6 +78,7 @@ interface WasmMobileSamModule {
  */
 export class MobileSamSegmenter {
   private handle: WasmMobileSamHandle;
+  private disposed = false;
   private imageW = 0;
   private imageH = 0;
   public readonly inputSize: number;
@@ -96,35 +98,23 @@ export class MobileSamSegmenter {
 
   /** Initializes WASM (auto-selecting `+relaxed-simd` when supported) and loads `.msam` weights. */
   static async create(options: MobileSamOptions = {}): Promise<MobileSamSegmenter> {
-    let bytes: Uint8Array;
-    if (options.modelBytes) {
-      bytes =
-        options.modelBytes instanceof Uint8Array
-          ? options.modelBytes
-          : new Uint8Array(options.modelBytes);
-    } else {
-      const base = (options.assetBaseUrl ?? DEFAULT_ASSET_BASE).replace(/\/+$/, "");
-      const url = options.modelUrl ?? `${base}/models/mobilesam_q4.msam`;
-      const res = await fetch(url);
-      if (!res.ok) {
-        throw new Error(`Failed to fetch MobileSAM weights (${res.status}): ${url}`);
-      }
-      bytes = new Uint8Array(await res.arrayBuffer());
-    }
-
-    const mod = (await import("../wasm/mobilesam_core.js" as string)) as WasmMobileSamModule;
-    let wasmInput = options.wasmUrl;
-    if (options.relaxedWasmUrl && options.wasmUrl) {
-      wasmInput = selectWasmVariant(options.wasmUrl, options.relaxedWasmUrl).target;
-    } else if (!wasmInput && options.relaxedWasmUrl && isRelaxedSimdEnabled()) {
-      wasmInput = options.relaxedWasmUrl;
-    }
-    await mod.default(wasmInput ? { module_or_path: wasmInput } : undefined);
-
-    const handle = new mod.WasmMobileSam(bytes);
-    const caps = JSON.parse(mod.WasmMobileSam.capabilities_json()) as Record<string, unknown>;
-    const backend: ActiveSamBackend = caps.relaxedSimd ? "wasm-relaxed-simd" : "wasm-simd128";
-    return new MobileSamSegmenter(handle, backend, caps);
+    const { handle, backend, capabilities } = await initZooWasm<
+      WasmMobileSamModule,
+      WasmMobileSamHandle
+    >({
+      importGlue: () =>
+        import("../wasm/mobilesam_core.js" as string) as Promise<WasmMobileSamModule>,
+      wasmUrl: options.wasmUrl,
+      relaxedWasmUrl: options.relaxedWasmUrl,
+      modelBytes: options.modelBytes,
+      modelUrl: options.modelUrl,
+      assetBaseUrl: options.assetBaseUrl,
+      defaultModelFile: "mobilesam_q4.msam",
+      instantiate: (m, bytes) => new m.WasmMobileSam(bytes),
+    });
+    const activeBackend: ActiveSamBackend =
+      backend === "wasm-relaxed-simd" ? "wasm-relaxed-simd" : "wasm-simd128";
+    return new MobileSamSegmenter(handle, activeBackend, capabilities);
   }
 
   /**
@@ -132,12 +122,9 @@ export class MobileSamSegmenter {
    * interactive point/box decoding.
    */
   encodeImageRgba(rgba: Uint8Array | Uint8ClampedArray, width: number, height: number): EncodeResult {
-    const view =
-      rgba instanceof Uint8Array
-        ? rgba
-        : new Uint8Array(rgba.buffer, rgba.byteOffset, rgba.byteLength);
+    assertNotDisposed(this.disposed, "MobileSamSegmenter");
     const t0 = performance.now();
-    this.handle.encode_image_rgba(view, width, height);
+    this.handle.encode_image_rgba(toUint8Array(rgba), width, height);
     const elapsedMs = performance.now() - t0;
     this.imageW = width;
     this.imageH = height;
@@ -158,6 +145,7 @@ export class MobileSamSegmenter {
     outWidth = this.imageW,
     outHeight = this.imageH,
   ): DecodeResult {
+    assertNotDisposed(this.disposed, "MobileSamSegmenter");
     const xy = new Float32Array(points.length * 2);
     const labels = new Float32Array(points.length);
     for (let i = 0; i < points.length; i++) {
@@ -200,6 +188,8 @@ export class MobileSamSegmenter {
 
   /** Releases underlying WASM memory. */
   dispose(): void {
+    if (this.disposed) return;
+    this.disposed = true;
     this.handle.free();
   }
 }

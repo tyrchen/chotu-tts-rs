@@ -51,8 +51,9 @@ RUST_OPT_FLAG = $(if $(filter p,$(1)),,-C opt-level=$(1))
 WASM_OPT_LEVEL = $(if $(filter p,$(1)),3,$(1))
 
 define build_wasm_single
+	CARGO_PROFILE_RELEASE_LTO=fat \
 	RUSTFLAGS="-C target-feature=+simd128 -C panic=abort $(call RUST_OPT_FLAG,$(4))" \
-		cargo build --release --target wasm32-unknown-unknown -p $(1) --features wasm
+		cargo rustc --release --target wasm32-unknown-unknown -p $(1) --features wasm --lib --crate-type cdylib
 	mkdir -p models/$(2)/web/wasm $(STUDIO_VENDOR)
 	$(WASM_BINDGEN) $(TARGET_DIR)/wasm32-unknown-unknown/release/$(3).wasm \
 		--out-dir models/$(2)/web/wasm --target web --no-typescript
@@ -68,8 +69,9 @@ endef
 
 define build_wasm_dual
 	$(call build_wasm_single,$(1),$(2),$(3),$(4))
+	CARGO_PROFILE_RELEASE_LTO=fat \
 	RUSTFLAGS="-C target-feature=+simd128,+relaxed-simd -C panic=abort $(call RUST_OPT_FLAG,$(4))" \
-		cargo build --release --target wasm32-unknown-unknown -p $(1) --features wasm
+		cargo rustc --release --target wasm32-unknown-unknown -p $(1) --features wasm --lib --crate-type cdylib
 	$(WASM_BINDGEN) $(TARGET_DIR)/wasm32-unknown-unknown/release/$(3).wasm \
 		--out-dir models/$(2)/web/wasm/relaxed --target web --no-typescript
 	@if command -v wasm-opt >/dev/null 2>&1; then \

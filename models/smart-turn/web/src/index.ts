@@ -1,13 +1,13 @@
 import {
   WasmWorkerPool,
+  assertNotDisposed,
+  initZooWasm,
   isRelaxedSimdEnabled,
   isSimdEnabled,
-  selectWasmVariant,
+  type WasmSource,
 } from "tensa-zoo-rt-web";
 
 export { WasmWorkerPool, isRelaxedSimdEnabled, isSimdEnabled };
-
-const DEFAULT_ASSET_BASE = "https://tyrchen.github.io/tensa-zoo";
 
 export type SmartTurnPrecision = "q4" | "i8";
 
@@ -21,9 +21,9 @@ export interface SmartTurnOptions {
   /** Base URL hosting `models/` when `modelUrl` and `modelBytes` are omitted. */
   assetBaseUrl?: string;
   /** Explicit URL, `BufferSource`, or `WebAssembly.Module` for `smart_turn_core_bg.wasm`. */
-  wasmUrl?: string | URL | ArrayBuffer | Uint8Array | WebAssembly.Module;
+  wasmUrl?: WasmSource;
   /** Optional explicit URL for the `+relaxed-simd` build (auto-selected when supported). */
-  relaxedWasmUrl?: string | URL | ArrayBuffer | Uint8Array | WebAssembly.Module;
+  relaxedWasmUrl?: WasmSource;
 }
 
 export interface TurnPrediction {
@@ -60,6 +60,7 @@ interface WasmSmartTurnModule {
  */
 export class SmartTurnDetector {
   private handle: WasmSmartTurnHandle;
+  private disposed = false;
   public readonly sampleRate: number;
   public readonly maxSamples: number;
   public readonly capabilities: Record<string, unknown>;
@@ -76,35 +77,19 @@ export class SmartTurnDetector {
 
   /** Initializes WASM (auto-selecting `+relaxed-simd` SDOT when supported) and loads `.sturn` weights. */
   static async create(options: SmartTurnOptions = {}): Promise<SmartTurnDetector> {
-    const mod = (await import("../wasm/smart_turn_core.js" as string)) as WasmSmartTurnModule;
-    let wasmInput = options.wasmUrl;
-    if (options.relaxedWasmUrl && options.wasmUrl) {
-      wasmInput = selectWasmVariant(options.wasmUrl, options.relaxedWasmUrl).target;
-    } else if (!wasmInput && options.relaxedWasmUrl && isRelaxedSimdEnabled()) {
-      wasmInput = options.relaxedWasmUrl;
-    }
-    await mod.default(wasmInput ? { module_or_path: wasmInput } : undefined);
-
-    let bytes: Uint8Array;
-    if (options.modelBytes) {
-      bytes =
-        options.modelBytes instanceof Uint8Array
-          ? options.modelBytes
-          : new Uint8Array(options.modelBytes);
-    } else {
-      const precision = options.precision ?? "q4";
-      const base = (options.assetBaseUrl ?? DEFAULT_ASSET_BASE).replace(/\/+$/, "");
-      const url = options.modelUrl ?? `${base}/models/smart_turn_v3_${precision}.sturn`;
-      const res = await fetch(url);
-      if (!res.ok) {
-        throw new Error(`Failed to fetch Smart Turn weights (${res.status}): ${url}`);
-      }
-      bytes = new Uint8Array(await res.arrayBuffer());
-    }
-
-    const handle = new mod.WasmSmartTurn(bytes);
-    const caps = JSON.parse(mod.WasmSmartTurn.capabilities_json()) as Record<string, unknown>;
-    return new SmartTurnDetector(handle, caps);
+    const precision = options.precision ?? "q4";
+    const { handle, capabilities } = await initZooWasm<WasmSmartTurnModule, WasmSmartTurnHandle>({
+      importGlue: () =>
+        import("../wasm/smart_turn_core.js" as string) as Promise<WasmSmartTurnModule>,
+      wasmUrl: options.wasmUrl,
+      relaxedWasmUrl: options.relaxedWasmUrl,
+      modelBytes: options.modelBytes,
+      modelUrl: options.modelUrl,
+      assetBaseUrl: options.assetBaseUrl,
+      defaultModelFile: `smart_turn_v3_${precision}.sturn`,
+      instantiate: (m, bytes) => new m.WasmSmartTurn(bytes),
+    });
+    return new SmartTurnDetector(handle, capabilities);
   }
 
   /**
@@ -112,21 +97,25 @@ export class SmartTurnDetector {
    * from 16 kHz mono PCM (left-padded with zeros / truncated to trailing 8.0 s).
    */
   extractMel(pcm16k: Float32Array): Float32Array {
+    assertNotDisposed(this.disposed, "SmartTurnDetector");
     return this.handle.extract_mel(pcm16k);
   }
 
   /** Predicts turn-completion probability in `[0.0, 1.0]` directly from 16 kHz mono PCM. */
   predictPcm(pcm16k: Float32Array): number {
+    assertNotDisposed(this.disposed, "SmartTurnDetector");
     return this.handle.predict_pcm(pcm16k);
   }
 
   /** Predicts turn-completion probability in `[0.0, 1.0]` from a precomputed `[80, 800]` Mel spectrogram. */
   predictMel(mel80x800: Float32Array): number {
+    assertNotDisposed(this.disposed, "SmartTurnDetector");
     return this.handle.predict_mel(mel80x800);
   }
 
   /** Runs full end-of-turn detection and returns probability, decision flag, and latency telemetry. */
   detect(pcm16k: Float32Array, threshold = 0.5): TurnPrediction {
+    assertNotDisposed(this.disposed, "SmartTurnDetector");
     const t0 = performance.now();
     const probability = this.handle.predict_pcm(pcm16k);
     const latencyMs = performance.now() - t0;
@@ -140,6 +129,8 @@ export class SmartTurnDetector {
 
   /** Releases underlying WASM memory. */
   dispose(): void {
+    if (this.disposed) return;
+    this.disposed = true;
     this.handle.free();
   }
 }

@@ -1,13 +1,14 @@
 import {
   WasmWorkerPool,
+  assertNotDisposed,
+  initZooWasm,
   isRelaxedSimdEnabled,
   isSimdEnabled,
   selectWasmVariant,
+  type WasmSource,
 } from "tensa-zoo-rt-web";
 
 export { WasmWorkerPool, isRelaxedSimdEnabled, isSimdEnabled, selectWasmVariant };
-
-const DEFAULT_ASSET_BASE = "https://tyrchen.github.io/tensa-zoo";
 
 export interface CamPlusPlusOptions {
   /** Pre-loaded `.camp` binary blob (skips `fetch`). */
@@ -17,9 +18,9 @@ export interface CamPlusPlusOptions {
   /** Base URL hosting `models/` when `modelUrl` and `modelBytes` are omitted. */
   assetBaseUrl?: string;
   /** Explicit URL, `BufferSource`, or `WebAssembly.Module` for `campplus_core_bg.wasm`. */
-  wasmUrl?: string | URL | ArrayBuffer | Uint8Array | WebAssembly.Module;
+  wasmUrl?: WasmSource;
   /** Optional explicit URL for the `+relaxed-simd` build (auto-selected when supported). */
-  relaxedWasmUrl?: string | URL | ArrayBuffer | Uint8Array | WebAssembly.Module;
+  relaxedWasmUrl?: WasmSource;
 }
 
 export interface EmbeddingResult {
@@ -76,6 +77,7 @@ interface WasmCamPlusPlusModule {
 export class CamPlusPlusEncoder {
   private handle: WasmCamPlusPlusHandle;
   private wasmClass: WasmCamPlusPlusClass;
+  private disposed = false;
   public readonly sampleRate: number;
   public readonly embeddingDim: number;
   public readonly capabilities: Record<string, unknown>;
@@ -94,43 +96,32 @@ export class CamPlusPlusEncoder {
 
   /** Initializes WASM (auto-selecting `+relaxed-simd` SDOT when supported) and loads `.camp` weights. */
   static async create(options: CamPlusPlusOptions = {}): Promise<CamPlusPlusEncoder> {
-    const mod = (await import("../wasm/campplus_core.js" as string)) as WasmCamPlusPlusModule;
-    let wasmInput = options.wasmUrl;
-    if (options.relaxedWasmUrl && options.wasmUrl) {
-      wasmInput = selectWasmVariant(options.wasmUrl, options.relaxedWasmUrl).target;
-    } else if (!wasmInput && options.relaxedWasmUrl && isRelaxedSimdEnabled()) {
-      wasmInput = options.relaxedWasmUrl;
-    }
-    await mod.default(wasmInput ? { module_or_path: wasmInput } : undefined);
-
-    let bytes: Uint8Array;
-    if (options.modelBytes) {
-      bytes =
-        options.modelBytes instanceof Uint8Array
-          ? options.modelBytes
-          : new Uint8Array(options.modelBytes);
-    } else {
-      const base = (options.assetBaseUrl ?? DEFAULT_ASSET_BASE).replace(/\/+$/, "");
-      const url = options.modelUrl ?? `${base}/models/campplus_voxceleb_i8.camp`;
-      const res = await fetch(url);
-      if (!res.ok) {
-        throw new Error(`Failed to fetch CAM++ weights (${res.status}): ${url}`);
-      }
-      bytes = new Uint8Array(await res.arrayBuffer());
-    }
-
-    const handle = new mod.WasmCamPlusPlus(bytes);
-    const caps = JSON.parse(mod.WasmCamPlusPlus.capabilities_json()) as Record<string, unknown>;
-    return new CamPlusPlusEncoder(handle, mod.WasmCamPlusPlus, caps);
+    const { handle, mod, capabilities } = await initZooWasm<
+      WasmCamPlusPlusModule,
+      WasmCamPlusPlusHandle
+    >({
+      importGlue: () =>
+        import("../wasm/campplus_core.js" as string) as Promise<WasmCamPlusPlusModule>,
+      wasmUrl: options.wasmUrl,
+      relaxedWasmUrl: options.relaxedWasmUrl,
+      modelBytes: options.modelBytes,
+      modelUrl: options.modelUrl,
+      assetBaseUrl: options.assetBaseUrl,
+      defaultModelFile: "campplus_voxceleb_i8.camp",
+      instantiate: (m, bytes) => new m.WasmCamPlusPlus(bytes),
+    });
+    return new CamPlusPlusEncoder(handle, mod.WasmCamPlusPlus, capabilities);
   }
 
   /** Extracts a unit L2-normalized voiceprint embedding directly from 16 kHz mono PCM. */
   extractEmbedding(pcm16k: Float32Array): Float32Array {
+    assertNotDisposed(this.disposed, "CamPlusPlusEncoder");
     return this.handle.extract_embedding(pcm16k);
   }
 
   /** Extracts a unit L2-normalized voiceprint embedding along with latency telemetry. */
   extractEmbeddingWithStats(pcm16k: Float32Array): EmbeddingResult {
+    assertNotDisposed(this.disposed, "CamPlusPlusEncoder");
     const t0 = performance.now();
     const embedding = this.handle.extract_embedding(pcm16k);
     const latencyMs = performance.now() - t0;
@@ -144,6 +135,7 @@ export class CamPlusPlusEncoder {
 
   /** Extracts a unit L2-normalized voiceprint from precomputed `[numFrames, 80]` Kaldi fbank. */
   extractEmbeddingFromFbank(fbankT80: Float32Array, numFrames: number): Float32Array {
+    assertNotDisposed(this.disposed, "CamPlusPlusEncoder");
     return this.handle.extract_embedding_from_fbank(fbankT80, numFrames);
   }
 
@@ -170,6 +162,8 @@ export class CamPlusPlusEncoder {
 
   /** Releases underlying WASM memory. */
   dispose(): void {
+    if (this.disposed) return;
+    this.disposed = true;
     this.handle.free();
   }
 }
