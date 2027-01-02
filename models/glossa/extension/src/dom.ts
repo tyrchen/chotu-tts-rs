@@ -20,6 +20,7 @@ export const SKIP_TAG_NAMES = new Set([
   "CODE",
   "KBD",
   "SAMP",
+  "TIME",
   "SCRIPT",
   "STYLE",
   "NOSCRIPT",
@@ -36,6 +37,7 @@ export const INLINE_SKIP_TAG_NAMES = new Set([
   "PRE",
   "KBD",
   "SAMP",
+  "TIME",
   "SCRIPT",
   "STYLE",
   "NOSCRIPT",
@@ -46,6 +48,28 @@ export const INLINE_SKIP_TAG_NAMES = new Set([
   "SELECT",
   "NAV",
   "FOOTER",
+]);
+
+/**
+ * Site-aware class exclusions: `.notranslate`, Glossa UI elements, GitHub code/diff
+ * containers, and Hacker News metadata blocks.
+ */
+export const SKIP_CLASS_NAMES = new Set([
+  "glossa-zh-block",
+  "glossa-selection-popover",
+  "notranslate",
+  // GitHub code & diff containers
+  "blob-code",
+  "blob-num",
+  "react-code-text",
+  "diff-line-number",
+  "js-file-line-container",
+  // Hacker News metadata
+  "subtext",
+  "rank",
+  "score",
+  "sitebit",
+  "votelinks",
 ]);
 
 const NESTED_CONTAINER_TAGS = new Set([
@@ -135,11 +159,18 @@ export function isPredominantlyCjk(text: string): boolean {
   return cjk >= 6 && cjk * 2 > latin;
 }
 
+function hasSkipClass(el: Element): boolean {
+  for (let i = 0; i < el.classList.length; i += 1) {
+    if (SKIP_CLASS_NAMES.has(el.classList[i]!)) return true;
+  }
+  return false;
+}
+
 /** Checks whether an element itself is strictly excluded from translation. */
 export function isExcludedElement(el: Element): boolean {
   const tag = el.tagName.toUpperCase();
   if (SKIP_TAG_NAMES.has(tag)) return true;
-  if (el.classList.contains(TRANSLATION_CLASS)) return true;
+  if (hasSkipClass(el)) return true;
   if (el.getAttribute("translate")?.toLowerCase() === "no") return true;
   if (el.getAttribute("contenteditable")?.toLowerCase() === "true") return true;
   if (el.hasAttribute("hidden") || el.getAttribute("aria-hidden") === "true") return true;
@@ -194,7 +225,7 @@ export function extractShieldedText(el: Element): string {
     const tag = childEl.tagName.toUpperCase();
 
     if (!isRoot) {
-      if (childEl.classList.contains(TRANSLATION_CLASS)) return;
+      if (hasSkipClass(childEl)) return;
       if (childEl.getAttribute("translate")?.toLowerCase() === "no") return;
       if (childEl.getAttribute("contenteditable")?.toLowerCase() === "true") return;
       if (childEl.hasAttribute("hidden") || childEl.getAttribute("aria-hidden") === "true") {
@@ -302,6 +333,252 @@ export function extractTranslatableBlocks(root: Document | Element): ExtractedBl
     return collectBlocksFromRoots([root.body]);
   }
   return [];
+}
+
+export interface ViewportPartition {
+  readonly visible: ExtractedBlock[];
+  readonly offscreen: ExtractedBlock[];
+  readonly ordered: ExtractedBlock[];
+}
+
+export interface ViewportMetrics {
+  readonly innerHeight?: number;
+  readonly innerWidth?: number;
+}
+
+/**
+ * Partitions extracted blocks so elements currently inside or near the viewport translate
+ * first, while offscreen blocks follow in reading order (below viewport first, then above).
+ * Gracefully falls back to original DOM order when no layout geometry is available
+ * (e.g., headless `happy-dom` without mocked bounding rects).
+ */
+export function prioritizeBlocksByViewport(
+  blocks: readonly ExtractedBlock[],
+  viewport?: ViewportMetrics | null,
+  marginPx = 240,
+): ViewportPartition {
+  if (blocks.length === 0) {
+    return { visible: [], offscreen: [], ordered: [] };
+  }
+
+  const vh =
+    viewport && typeof viewport.innerHeight === "number" && viewport.innerHeight > 0
+      ? viewport.innerHeight
+      : 900;
+
+  interface Measured {
+    readonly block: ExtractedBlock;
+    readonly index: number;
+    readonly top: number;
+    readonly bottom: number;
+    readonly hasGeometry: boolean;
+  }
+
+  const measured: Measured[] = blocks.map((block, index) => {
+    if (typeof block.element.getBoundingClientRect !== "function") {
+      return { block, index, top: 0, bottom: 0, hasGeometry: false };
+    }
+    const r = block.element.getBoundingClientRect();
+    const hasGeometry =
+      r.width !== 0 || r.height !== 0 || r.top !== 0 || r.bottom !== 0;
+    return { block, index, top: r.top, bottom: r.bottom, hasGeometry };
+  });
+
+  if (!measured.some((m) => m.hasGeometry)) {
+    const ordered = [...blocks];
+    return { visible: ordered, offscreen: [], ordered };
+  }
+
+  const visibleMeasured: Measured[] = [];
+  const belowMeasured: Measured[] = [];
+  const aboveMeasured: Measured[] = [];
+
+  for (const m of measured) {
+    if (!m.hasGeometry) {
+      belowMeasured.push(m);
+      continue;
+    }
+    if (m.bottom >= -marginPx && m.top <= vh + marginPx) {
+      visibleMeasured.push(m);
+    } else if (m.top > vh + marginPx) {
+      belowMeasured.push(m);
+    } else {
+      aboveMeasured.push(m);
+    }
+  }
+
+  visibleMeasured.sort((a, b) => a.top - b.top || a.index - b.index);
+  belowMeasured.sort((a, b) => a.index - b.index);
+  aboveMeasured.sort((a, b) => a.index - b.index);
+
+  const visible = visibleMeasured.map((m) => m.block);
+  const offscreen = [...belowMeasured, ...aboveMeasured].map((m) => m.block);
+  return {
+    visible,
+    offscreen,
+    ordered: [...visible, ...offscreen],
+  };
+}
+
+const rootCleanups = new WeakMap<object, Set<() => void>>();
+
+function cleanupKeyFor(root: Document | Element): object {
+  if ("ownerDocument" in root && root.ownerDocument) {
+    return root.ownerDocument;
+  }
+  return root;
+}
+
+/** Registers a cleanup callback (such as disconnecting an IntersectionObserver) for `root`. */
+export function registerRootCleanup(root: Document | Element, cleanup: () => void): () => void {
+  const key = cleanupKeyFor(root);
+  let set = rootCleanups.get(key);
+  if (!set) {
+    set = new Set();
+    rootCleanups.set(key, set);
+  }
+  set.add(cleanup);
+  return () => {
+    set?.delete(cleanup);
+  };
+}
+
+/** Runs and clears all registered observer/resource cleanups associated with `root`. */
+export function disconnectRootObservers(root: Document | Element): number {
+  let ran = 0;
+  const keys = new Set<object>([root, cleanupKeyFor(root)]);
+  for (const key of keys) {
+    const set = rootCleanups.get(key);
+    if (!set || set.size === 0) continue;
+    for (const fn of Array.from(set)) {
+      try {
+        fn();
+      } catch {
+        // Never break restorePage if a custom observer throws on disconnect.
+      }
+      ran += 1;
+    }
+    set.clear();
+  }
+  return ran;
+}
+
+export interface ViewportObserverHandle {
+  readonly disconnect: () => void;
+  readonly unobserveElement: (el: Element) => void;
+  readonly pendingCount: () => number;
+  readonly isActive: () => boolean;
+}
+
+export interface ViewportObserverOptions {
+  readonly rootMargin?: string;
+  readonly ObserverCtor?: typeof IntersectionObserver;
+}
+
+/**
+ * Observes offscreen blocks with `IntersectionObserver` so scrolling immediately promotes
+ * newly-visible blocks. Automatically registers disconnect cleanup with `restorePage(root)`.
+ * Falls back gracefully to a no-op handle when `IntersectionObserver` is unavailable.
+ */
+export function createViewportObserver(
+  root: Document | Element,
+  offscreenBlocks: readonly ExtractedBlock[],
+  onVisible: (blockIds: string[]) => void,
+  options: ViewportObserverOptions = {},
+): ViewportObserverHandle {
+  const Ctor =
+    options.ObserverCtor ??
+    (typeof IntersectionObserver !== "undefined" ? IntersectionObserver : undefined);
+
+  if (!Ctor || offscreenBlocks.length === 0) {
+    return {
+      disconnect: () => {},
+      unobserveElement: () => {},
+      pendingCount: () => 0,
+      isActive: () => false,
+    };
+  }
+
+  const elToId = new Map<Element, string>();
+  let active = true;
+
+  const observer = new Ctor(
+    (entries) => {
+      if (!active) return;
+      const becameVisible: string[] = [];
+      for (const entry of entries) {
+        if (!entry.isIntersecting) continue;
+        const id = elToId.get(entry.target);
+        if (!id) continue;
+        elToId.delete(entry.target);
+        observer.unobserve(entry.target);
+        becameVisible.push(id);
+      }
+      if (becameVisible.length > 0) {
+        onVisible(becameVisible);
+      }
+      if (elToId.size === 0) {
+        disconnect();
+      }
+    },
+    { rootMargin: options.rootMargin ?? "300px 0px" },
+  );
+
+  let unregister: (() => void) | null = null;
+  const disconnect = (): void => {
+    if (!active) return;
+    active = false;
+    elToId.clear();
+    observer.disconnect();
+    unregister?.();
+    unregister = null;
+  };
+
+  unregister = registerRootCleanup(root, disconnect);
+
+  for (const block of offscreenBlocks) {
+    elToId.set(block.element, block.id);
+    observer.observe(block.element);
+  }
+
+  return {
+    disconnect,
+    unobserveElement: (el: Element) => {
+      if (!active) return;
+      if (elToId.delete(el)) {
+        observer.unobserve(el);
+        if (elToId.size === 0) {
+          disconnect();
+        }
+      }
+    },
+    pendingCount: () => elToId.size,
+    isActive: () => active,
+  };
+}
+
+/**
+ * Finds already-translated blocks inside `root` whose shielded source text matches `term`
+ * (case-insensitive) so locking a glossary term can re-translate them immediately.
+ */
+export function findMatchingTranslatedBlocks(
+  root: Document | Element,
+  term: string,
+): ExtractedBlock[] {
+  const needle = term.replace(/\s+/g, " ").trim().toLowerCase();
+  if (!needle) return [];
+
+  const translatedEls = Array.from(root.querySelectorAll(`[${ATTR_TRANSLATED}]`));
+  const matched: ExtractedBlock[] = [];
+  for (const el of translatedEls) {
+    const id = el.getAttribute(ATTR_BLOCK_ID);
+    if (!id) continue;
+    const text = extractShieldedText(el);
+    if (text.toLowerCase().includes(needle)) {
+      matched.push({ id, element: el, text });
+    }
+  }
+  return matched;
 }
 
 /**
@@ -481,10 +758,18 @@ export function setPageDisplayMode(root: Document | Element, mode: DisplayMode):
 }
 
 /**
- * Idempotently removes all Glossa-injected translation nodes and restores every
- * element's original visibility, inline style, and clean attributes.
+ * Idempotently removes all Glossa-injected translation nodes, disconnects any active
+ * `IntersectionObserver` instances registered for `root`, removes any active selection
+ * popover, and restores every element's original visibility, inline style, and attributes.
  */
 export function restorePage(root: Document | Element): number {
+  disconnectRootObservers(root);
+
+  const popovers = Array.from(root.querySelectorAll(".glossa-selection-popover"));
+  for (const popover of popovers) {
+    popover.parentNode?.removeChild(popover);
+  }
+
   const injected = Array.from(root.querySelectorAll(`.${TRANSLATION_CLASS}`));
   for (const node of injected) {
     node.parentNode?.removeChild(node);

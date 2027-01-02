@@ -2,13 +2,18 @@ import {
   createIdleTabState,
   createInitialModelStatus,
   DEFAULT_SETTINGS,
+  isAutoTranslateEnabled,
   normalizeGlossary,
+  normalizeHostname,
   normalizeSettings,
   OFFSCREEN_DOCUMENT_PATH,
+  resolveDomainDisplayMode,
   SETTINGS_STORAGE_KEY,
+  withDomainPref,
   type BackgroundToContentMessage,
   type BackgroundToOffscreenMessage,
   type BackgroundToPopupMessage,
+  type ContentToBackgroundMessage,
   type DisplayMode,
   type ExtensionSettings,
   type ModelStatus,
@@ -94,14 +99,36 @@ async function updateBadge(tabId: number, text: string, color = "#4f46e5"): Prom
   }
 }
 
-function broadcastState(tabId?: number): void {
+const tabHostnames = new Map<number, string | null>();
+
+function getTabHostname(tab?: chrome.tabs.Tab | null): string | null {
+  if (!tab) return null;
+  const fromUrl = normalizeHostname(tab.url);
+  if (fromUrl) {
+    if (tab.id !== undefined) tabHostnames.set(tab.id, fromUrl);
+    return fromUrl;
+  }
+  if (tab.id !== undefined) {
+    return tabHostnames.get(tab.id) ?? null;
+  }
+  return null;
+}
+
+function broadcastState(tabId?: number, activeHostname?: string | null): void {
   const tabState = tabId !== undefined ? (tabStates.get(tabId) ?? null) : null;
+  const resolvedHost =
+    activeHostname !== undefined
+      ? activeHostname
+      : tabId !== undefined
+        ? (tabHostnames.get(tabId) ?? null)
+        : null;
   const payload: BackgroundToPopupMessage = {
     target: "popup",
     type: "stateUpdate",
     settings: cachedSettings,
     modelStatus,
     tabState,
+    activeHostname: resolvedHost,
   };
   chrome.runtime.sendMessage(payload).catch(() => {
     // Popup is not open; expected in MV3.
@@ -159,12 +186,17 @@ function assertTranslatableTabUrl(url?: string): void {
 async function startTabTranslation(tabId: number, tabUrl?: string): Promise<TabTranslationState> {
   assertTranslatableTabUrl(tabUrl);
   const settings = await loadSettings();
+  const hostname = normalizeHostname(tabUrl) ?? tabHostnames.get(tabId) ?? null;
+  if (hostname) {
+    tabHostnames.set(tabId, hostname);
+  }
+  const effectiveDisplayMode = resolveDomainDisplayMode(settings, hostname);
 
   const stateExtracting: TabTranslationState = {
     tabId,
     active: true,
     phase: "extracting",
-    displayMode: settings.displayMode,
+    displayMode: effectiveDisplayMode,
     totalBlocks: 0,
     completedBlocks: 0,
     tokens: 0,
@@ -172,7 +204,7 @@ async function startTabTranslation(tabId: number, tabUrl?: string): Promise<TabT
   };
   tabStates.set(tabId, stateExtracting);
   await updateBadge(tabId, "…", "#f59e0b");
-  broadcastState(tabId);
+  broadcastState(tabId, hostname);
 
   try {
     await ensureContentScript(tabId);
@@ -182,7 +214,7 @@ async function startTabTranslation(tabId: number, tabUrl?: string): Promise<TabT
     >(tabId, {
       target: "content",
       type: "extractBlocks",
-      displayMode: settings.displayMode,
+      displayMode: effectiveDisplayMode,
     });
 
     const blocks = extracted?.blocks ?? [];
@@ -197,7 +229,7 @@ async function startTabTranslation(tabId: number, tabUrl?: string): Promise<TabT
       };
       tabStates.set(tabId, doneState);
       await updateBadge(tabId, "");
-      broadcastState(tabId);
+      broadcastState(tabId, hostname);
       return doneState;
     }
 
@@ -211,7 +243,7 @@ async function startTabTranslation(tabId: number, tabUrl?: string): Promise<TabT
       completedBlocks: 0,
     };
     tabStates.set(tabId, translatingState);
-    broadcastState(tabId);
+    broadcastState(tabId, hostname);
 
     await sendToOffscreen({
       target: "offscreen",
@@ -235,8 +267,59 @@ async function startTabTranslation(tabId: number, tabUrl?: string): Promise<TabT
     };
     tabStates.set(tabId, errState);
     await updateBadge(tabId, "!", "#ef4444");
-    broadcastState(tabId);
+    broadcastState(tabId, hostname);
     return errState;
+  }
+}
+
+async function retranslateMatchingTabBlocks(
+  tabId: number,
+  term: string,
+  settings: ExtensionSettings,
+): Promise<number> {
+  try {
+    const res = await chrome.tabs.sendMessage<
+      BackgroundToContentMessage,
+      { ok?: boolean; blocks?: TranslationBlockPayload[] }
+    >(tabId, {
+      target: "content",
+      type: "extractMatchingBlocks",
+      term,
+    });
+    const blocks = res?.blocks ?? [];
+    if (blocks.length === 0) return 0;
+
+    const hostname = tabHostnames.get(tabId) ?? null;
+    const prev = tabStates.get(tabId);
+    const displayMode = prev?.displayMode ?? resolveDomainDisplayMode(settings, hostname);
+
+    const jobId = nextJobId++;
+    activeJobByTab.set(tabId, jobId);
+    tabStates.set(tabId, {
+      tabId,
+      active: true,
+      phase: "translating",
+      displayMode,
+      totalBlocks: blocks.length,
+      completedBlocks: 0,
+      tokens: 0,
+      elapsedMs: 0,
+    });
+    broadcastState(tabId, hostname);
+
+    await sendToOffscreen({
+      target: "offscreen",
+      type: "translateBatch",
+      jobId,
+      tabId,
+      blocks,
+      workerCount: settings.workerCount,
+      glossary: settings.glossary,
+      mode: "auto",
+    });
+    return blocks.length;
+  } catch {
+    return 0;
   }
 }
 
@@ -305,9 +388,10 @@ chrome.tabs.onRemoved.addListener((tabId) => {
     void sendToOffscreen({ target: "offscreen", type: "cancelJob", jobId }).catch(() => {});
   }
   tabStates.delete(tabId);
+  tabHostnames.delete(tabId);
 });
 
-chrome.tabs.onUpdated.addListener((tabId, changeInfo) => {
+chrome.tabs.onUpdated.addListener((tabId, changeInfo, tab) => {
   if (changeInfo.status === "loading" && changeInfo.url) {
     const jobId = activeJobByTab.get(tabId);
     if (jobId !== undefined) {
@@ -315,19 +399,39 @@ chrome.tabs.onUpdated.addListener((tabId, changeInfo) => {
       void sendToOffscreen({ target: "offscreen", type: "cancelJob", jobId }).catch(() => {});
     }
     tabStates.delete(tabId);
+    tabHostnames.set(tabId, normalizeHostname(changeInfo.url));
     void updateBadge(tabId, "");
+    return;
+  }
+
+  if (changeInfo.status === "complete" && tab.url) {
+    const host = normalizeHostname(tab.url);
+    tabHostnames.set(tabId, host);
+    if (!host) return;
+    void (async () => {
+      const settings = await loadSettings();
+      if (!isAutoTranslateEnabled(settings, host)) return;
+      const existing = tabStates.get(tabId);
+      if (existing && (existing.active || existing.phase === "translating" || existing.phase === "extracting")) {
+        return;
+      }
+      await startTabTranslation(tabId, tab.url);
+    })();
   }
 });
 
-chrome.runtime.onMessage.addListener((raw, _sender, sendResponse) => {
+chrome.runtime.onMessage.addListener((raw, sender, sendResponse) => {
   if (!raw || typeof raw !== "object") return false;
-  const msg = raw as PopupToBackgroundMessage | OffscreenToBackgroundMessage;
+  const msg = raw as
+    | PopupToBackgroundMessage
+    | ContentToBackgroundMessage
+    | OffscreenToBackgroundMessage;
   if (msg.target !== "background") return false;
 
   // --- Events streamed back from the MV3 Offscreen worker pool ---
   if (msg.type === "modelStatus") {
     modelStatus = msg.status;
-    void getActiveTab().then((tab) => broadcastState(tab?.id));
+    void getActiveTab().then((tab) => broadcastState(tab?.id, getTabHostname(tab)));
     return false;
   }
 
@@ -349,11 +453,88 @@ chrome.runtime.onMessage.addListener((raw, _sender, sendResponse) => {
         type: "applyBlock",
         blockId: msg.blockId,
         translated: msg.translated,
-        displayMode: cachedSettings.displayMode,
+        displayMode: updated.displayMode,
       })
       .catch(() => {});
     broadcastState(msg.tabId);
     return false;
+  }
+
+  // --- Messages from content script (viewport priority, selection popover, 1-click lock term) ---
+  if (msg.type === "prioritizeBlocks") {
+    const tabId = sender.tab?.id;
+    if (tabId !== undefined && msg.blockIds.length > 0) {
+      void sendToOffscreen({
+        target: "offscreen",
+        type: "prioritizeBlocks",
+        tabId,
+        blockIds: msg.blockIds,
+      }).catch(() => {});
+    }
+    sendResponse({ ok: true });
+    return false;
+  }
+
+  if (msg.type === "translateSelection") {
+    void (async () => {
+      try {
+        const settings = await loadSettings();
+        const res = await sendToOffscreen<{
+          ok?: boolean;
+          translated?: string;
+          tokens?: number;
+          elapsedMs?: number;
+          error?: string;
+        }>({
+          target: "offscreen",
+          type: "translateSnippet",
+          text: msg.text,
+          workerCount: settings.workerCount,
+          glossary: settings.glossary,
+          mode: "auto",
+        });
+        sendResponse(res ?? { ok: false, error: "Offscreen worker did not respond." });
+      } catch (err) {
+        sendResponse({
+          ok: false,
+          error: err instanceof Error ? err.message : String(err),
+        });
+      }
+    })();
+    return true;
+  }
+
+  if (msg.type === "lockTerm") {
+    void (async () => {
+      try {
+        const current = await loadSettings();
+        const glossary = normalizeGlossary([
+          ...current.glossary,
+          { source: msg.source, target: msg.targetTerm },
+        ]);
+        const next = await saveSettings({ ...current, glossary });
+        await sendToOffscreen({
+          target: "offscreen",
+          type: "setGlossary",
+          glossary: next.glossary,
+        }).catch(() => {});
+
+        const tabId = sender.tab?.id;
+        let retranslatedBlocks = 0;
+        if (tabId !== undefined) {
+          retranslatedBlocks = await retranslateMatchingTabBlocks(tabId, msg.source, next);
+        }
+        const activeTab = sender.tab ?? (await getActiveTab());
+        broadcastState(activeTab?.id, getTabHostname(activeTab));
+        sendResponse({ ok: true, retranslatedBlocks, settings: next });
+      } catch (err) {
+        sendResponse({
+          ok: false,
+          error: err instanceof Error ? err.message : String(err),
+        });
+      }
+    })();
+    return true;
   }
 
   if (msg.type === "jobDone") {
@@ -397,9 +578,11 @@ chrome.runtime.onMessage.addListener((raw, _sender, sendResponse) => {
     void (async () => {
       const settings = await loadSettings();
       const tab = await getActiveTab();
+      const activeHostname = getTabHostname(tab);
+      const effectiveMode = resolveDomainDisplayMode(settings, activeHostname);
       let tabState: TabTranslationState | null = null;
       if (tab?.id !== undefined) {
-        tabState = tabStates.get(tab.id) ?? createIdleTabState(tab.id, settings.displayMode);
+        tabState = tabStates.get(tab.id) ?? createIdleTabState(tab.id, effectiveMode);
         // Probe live DOM in case the service worker restarted after an earlier translation.
         try {
           const pong = await chrome.tabs.sendMessage<
@@ -411,7 +594,7 @@ chrome.runtime.onMessage.addListener((raw, _sender, sendResponse) => {
               ...tabState,
               active: true,
               phase: "done",
-              displayMode: pong.displayMode ?? settings.displayMode,
+              displayMode: pong.displayMode ?? effectiveMode,
             };
             tabStates.set(tab.id, tabState);
           }
@@ -438,6 +621,7 @@ chrome.runtime.onMessage.addListener((raw, _sender, sendResponse) => {
         settings,
         modelStatus,
         tabState,
+        activeHostname,
       });
     })();
     return true;
@@ -472,23 +656,59 @@ chrome.runtime.onMessage.addListener((raw, _sender, sendResponse) => {
   if (msg.type === "setDisplayMode") {
     void (async () => {
       const current = await loadSettings();
-      const next = await saveSettings({ ...current, displayMode: msg.displayMode });
       const tab = await getActiveTab();
+      const host = normalizeHostname(msg.hostname) ?? getTabHostname(tab);
+      let updated: ExtensionSettings = { ...current, displayMode: msg.displayMode };
+      if (host) {
+        updated = withDomainPref(updated, host, { displayMode: msg.displayMode });
+      }
+      const next = await saveSettings(updated);
       if (tab?.id !== undefined) {
         const prev = tabStates.get(tab.id);
         if (prev) {
-          tabStates.set(tab.id, { ...prev, displayMode: next.displayMode });
+          tabStates.set(tab.id, { ...prev, displayMode: msg.displayMode });
         }
         await chrome.tabs
           .sendMessage<BackgroundToContentMessage>(tab.id, {
             target: "content",
             type: "setDisplayMode",
-            displayMode: next.displayMode,
+            displayMode: msg.displayMode,
           })
           .catch(() => {});
       }
-      broadcastState(tab?.id);
-      sendResponse({ ok: true, settings: next });
+      broadcastState(tab?.id, host);
+      sendResponse({ ok: true, settings: next, activeHostname: host });
+    })();
+    return true;
+  }
+
+  if (msg.type === "setDomainAutoTranslate") {
+    void (async () => {
+      const current = await loadSettings();
+      const host = normalizeHostname(msg.hostname);
+      if (!host) {
+        sendResponse({ ok: false, error: "Invalid site hostname." });
+        return;
+      }
+      const next = await saveSettings(
+        withDomainPref(current, host, { autoTranslate: msg.enabled }),
+      );
+      const tab = await getActiveTab();
+      const activeHost = getTabHostname(tab);
+      let tabState: TabTranslationState | null =
+        tab?.id !== undefined ? (tabStates.get(tab.id) ?? null) : null;
+
+      if (
+        msg.enabled &&
+        tab?.id !== undefined &&
+        activeHost === host &&
+        (!tabState || (!tabState.active && tabState.phase !== "translating" && tabState.phase !== "extracting"))
+      ) {
+        tabState = await startTabTranslation(tab.id, tab.url);
+      }
+
+      broadcastState(tab?.id, activeHost);
+      sendResponse({ ok: true, settings: next, tabState, activeHostname: activeHost });
     })();
     return true;
   }
