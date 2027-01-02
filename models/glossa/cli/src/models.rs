@@ -12,7 +12,9 @@ use crate::args::ModelFlags;
 use crate::glx::parse_domain_mask;
 
 /// Default `.glm` weights filename.
-pub const DEFAULT_MODEL_FILE: &str = "glossa_en2zh_v5_q4_mixed.glm";
+pub const DEFAULT_MODEL_FILE: &str = "glossa_en2zh_v6_q4_mixed.glm";
+/// Alternate V5 `.glm` weights filename checked if V6 is absent.
+pub const ALT_MODEL_FILE: &str = "glossa_en2zh_v5_q4_mixed.glm";
 /// Default `.glx` lexicon filename.
 pub const DEFAULT_LEXICON_FILE: &str = "glossa_en2zh_v5_6.glx";
 /// Alternate `.glx` v5.5 lexicon filename checked if v5.6 is absent.
@@ -37,7 +39,7 @@ pub fn resolve_model_paths(flags: &ModelFlags) -> Result<ResolvedModelPaths, Str
 
     let model = resolve_one(
         flags.model.as_deref(),
-        &[DEFAULT_MODEL_FILE],
+        &[DEFAULT_MODEL_FILE, ALT_MODEL_FILE],
         "model (.glm)",
         &search_dirs,
     )?;

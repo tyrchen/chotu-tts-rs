@@ -23,7 +23,7 @@ bun add glossa-web
 import { Glossa } from "glossa-web";
 
 const glossa = await Glossa.create({
-  glmUrl: "https://huggingface.co/mlpupil/tensa-zoo-models/resolve/main/glossa_en2zh_v5_q4_mixed.glm",
+  glmUrl: "https://huggingface.co/mlpupil/tensa-zoo-models/resolve/main/glossa_en2zh_v6_q4_mixed.glm",
   glxUrl: "https://huggingface.co/mlpupil/tensa-zoo-models/resolve/main/glossa_en2zh_v5_6.glx",
   vocabUrl: "https://huggingface.co/mlpupil/tensa-zoo-models/resolve/main/glossa_vocab_32k.json",
 });

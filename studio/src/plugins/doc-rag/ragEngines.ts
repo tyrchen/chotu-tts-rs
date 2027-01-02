@@ -578,9 +578,9 @@ export async function ensureGlossaEngine(
           "glossa_core_bg.wasm",
           "glossa_core_relaxed_bg.wasm",
         ),
-        loadStudioModelBytes("./models/glossa_en2zh_v5_q4_mixed.glm", {
-          label: "Glossa V5 Q4_Mixed",
-          onProgress: makeProgressReporter("translate", "Glossa V5 EN→ZH (32.6 MiB)", cb),
+        loadStudioModelBytes("./models/glossa_en2zh_v6_q4_mixed.glm", {
+          label: "Glossa V6 Q4_Mixed",
+          onProgress: makeProgressReporter("translate", "Glossa V6 EN→ZH (32.6 MiB)", cb),
         }),
         loadStudioModelBytes("./models/glossa_en2zh_v5_6.glx", {
           label: "Glossa V5.6 Lexicon",
