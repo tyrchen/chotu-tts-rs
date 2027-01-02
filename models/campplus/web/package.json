@@ -1,6 +1,6 @@
 {
   "name": "campplus-web",
-  "version": "0.4.0",
+  "version": "0.5.0",
   "description": "Zero-backend CAM++ speaker verification and voiceprint embedding (Wespeaker/wespeaker-voxceleb-campplus) powered by pure-Rust wasm32+simd128 built on tensa-cpu-kernels",
   "type": "module",
   "license": "SEE LICENSE IN LICENSE",

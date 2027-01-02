@@ -1,6 +1,6 @@
 {
   "name": "glossa-web",
-  "version": "0.4.0",
+  "version": "0.5.0",
   "description": "Zero-backend offline English-to-Chinese neural machine translator (Glossa V5 6L+4L Pointer-SSRU, Q4_Mixed .glm + Pass-1 .glx glossary locking + Markdown/code shield) powered by a pure-Rust wasm32+simd128 engine",
   "type": "module",
   "license": "SEE LICENSE IN LICENSE",
