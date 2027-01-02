@@ -2,7 +2,15 @@ import type { LucideIcon } from "lucide-react";
 import { lazy, type ComponentType, type LazyExoticComponent } from "react";
 import type { LocalizedText } from "../i18n";
 
-export type ModelCategory = "tts" | "asr" | "vad" | "audio" | "vision" | "nlp" | "bench";
+export type ModelCategory =
+  | "tts"
+  | "asr"
+  | "vad"
+  | "audio"
+  | "vision"
+  | "nlp"
+  | "pipeline"
+  | "bench";
 
 export interface PluginMetric {
   readonly label: LocalizedText;
