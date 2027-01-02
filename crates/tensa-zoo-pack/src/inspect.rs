@@ -656,6 +656,56 @@ pub fn inspect_bytes(bytes: &[u8]) -> Result<CheckpointInfo, PackError> {
                 fields,
             })
         }
+        b"MSHN" => {
+            let version = u32::from(r.u16()?);
+            let prec = match r.u16()? {
+                3 => "Q4Group64+FP16Conv",
+                4 => "Q4Group32+FP16Conv",
+                other => {
+                    return Err(PackError::Format(format!(
+                        "mshn: unknown precision {other}"
+                    )));
+                }
+            };
+            let vocab_size = r.u32()?;
+            let max_pos = r.u16()?;
+            let hidden = r.u16()?;
+            let enc_layers = r.u16()?;
+            let dec_layers = r.u16()?;
+            let num_heads = r.u16()?;
+            let intermediate = r.u16()?;
+            let rotary_dim = r.u16()?;
+            let q4_group_size = r.u16()?;
+            let bos_token_id = r.u32()?;
+            let eos_token_id = r.u32()?;
+            let pad_token_id = r.u32()?;
+            let rope_theta = r.f32()?;
+            let norm_eps = r.f32()?;
+            fields.insert("vocab_size".into(), vocab_size.to_string());
+            fields.insert("max_pos".into(), max_pos.to_string());
+            fields.insert("hidden".into(), hidden.to_string());
+            fields.insert("enc_layers".into(), enc_layers.to_string());
+            fields.insert("dec_layers".into(), dec_layers.to_string());
+            fields.insert("num_heads".into(), num_heads.to_string());
+            fields.insert("intermediate".into(), intermediate.to_string());
+            fields.insert("rotary_dim".into(), rotary_dim.to_string());
+            fields.insert("q4_group_size".into(), q4_group_size.to_string());
+            fields.insert(
+                "special_tokens".into(),
+                format!("bos={bos_token_id} eos={eos_token_id} pad={pad_token_id}"),
+            );
+            fields.insert("rope_theta".into(), format!("{rope_theta}"));
+            fields.insert("norm_eps".into(), format!("{norm_eps:e}"));
+            Ok(CheckpointInfo {
+                format: "MSHN".into(),
+                model: "moonshine-tiny".into(),
+                version,
+                precision: prec.into(),
+                byte_len: bytes.len(),
+                sha256,
+                fields,
+            })
+        }
         b"OMT1" => {
             let version = u32::from(r.u16()?);
             let prec = match r.u16()? {
@@ -1509,6 +1559,30 @@ mod tests {
         assert_eq!(info.format, "OMT1");
         assert_eq!(info.model, "opus-mt");
         assert_eq!(info.fields.get("d_model").map(String::as_str), Some("512"));
+
+        // MSHN header
+        let mut mshn = Vec::new();
+        mshn.extend_from_slice(b"MSHN");
+        mshn.extend_from_slice(&1u16.to_le_bytes());
+        mshn.extend_from_slice(&4u16.to_le_bytes());
+        mshn.extend_from_slice(&32768u32.to_le_bytes());
+        for v in [194u16, 288, 6, 6, 8, 1152, 32, 32] {
+            mshn.extend_from_slice(&v.to_le_bytes());
+        }
+        for v in [1u32, 2, 2] {
+            mshn.extend_from_slice(&v.to_le_bytes());
+        }
+        mshn.extend_from_slice(&10000.0f32.to_le_bytes());
+        mshn.extend_from_slice(&1e-5f32.to_le_bytes());
+        let info = inspect_bytes(&mshn)?;
+        assert_eq!(info.format, "MSHN");
+        assert_eq!(info.model, "moonshine-tiny");
+        assert_eq!(info.precision, "Q4Group32+FP16Conv");
+        assert_eq!(info.fields.get("hidden").map(String::as_str), Some("288"));
+        assert_eq!(
+            info.fields.get("rotary_dim").map(String::as_str),
+            Some("32")
+        );
 
         // GLM2 header
         let mut glm2 = Vec::new();

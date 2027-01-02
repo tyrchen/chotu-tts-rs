@@ -12,6 +12,7 @@ import { gtcrnPlugin } from "./gtcrn";
 import { minilmRerankerPlugin } from "./minilm-reranker";
 import { mobilesamPlugin } from "./mobilesam";
 import { modnetPlugin } from "./modnet";
+import { moonshineTinyPlugin } from "./moonshine-tiny";
 import { openWakeWordPlugin } from "./openwakeword";
 import { opusMtPlugin } from "./opus-mt";
 import { ppOcrv5Plugin } from "./pp-ocrv5";
@@ -39,6 +40,7 @@ export const ZOO_PLUGINS: readonly ZooModelPlugin[] = [
   docRagPlugin,
   chotuTtsPlugin,
   tinyAsrPlugin,
+  moonshineTinyPlugin,
   openWakeWordPlugin,
   sileroVadPlugin,
   gtcrnPlugin,

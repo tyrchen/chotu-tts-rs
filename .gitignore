@@ -30,6 +30,7 @@ studio/public/models/glossa_vocab_*.json
 studio/public/models/*.gtcrn
 studio/public/models/*.rerank
 studio/public/models/*.msam
+studio/public/models/*.mshn
 studio/public/models/*.mnet
 studio/public/models/*.oww
 studio/public/models/*.omt
