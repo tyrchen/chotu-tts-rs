@@ -43,6 +43,6 @@ export const rtmposePlugin: ZooModelPlugin = {
     },
   ],
   trainCommand:
-    "uv run --with torch --with numpy --with pillow --with safetensors python3 models/rtmpose/tools/convert_rtmpose.py --input model.safetensors --output studio/public/models/rtmpose_t_i8.rpose --precision hybrid",
+    "curl -fsSL https://huggingface.co/mlpupil/tensa-zoo-models/resolve/main/rtmpose_t_i8.rpose -o studio/public/models/rtmpose_t_i8.rpose",
   Component: RtmPoseWorkspace,
 };

@@ -43,6 +43,6 @@ export const tinyclipPlugin: ZooModelPlugin = {
     },
   ],
   trainCommand:
-    "uv run --with numpy python3 models/tinyclip/tools/convert_tinyclip.py --out studio/public/models/tinyclip_vit8m_q4.tclip",
+    "curl -fsSL https://huggingface.co/mlpupil/tensa-zoo-models/resolve/main/tinyclip_vit8m_q4.tclip -o studio/public/models/tinyclip_vit8m_q4.tclip",
   Component: TinyClipWorkspace,
 };

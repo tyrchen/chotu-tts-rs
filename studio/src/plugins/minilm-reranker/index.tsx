@@ -43,6 +43,6 @@ export const minilmRerankerPlugin: ZooModelPlugin = {
     },
   ],
   trainCommand:
-    "uv run --with torch --with safetensors --with transformers --with numpy python3 models/minilm-reranker/tools/convert_minilm.py --cache-dir /tmp/minilm_reranker --out studio/public/models/minilm_l6_reranker_q4.rerank",
+    "curl -fsSL https://huggingface.co/mlpupil/tensa-zoo-models/resolve/main/minilm_l6_reranker_q4.rerank -o studio/public/models/minilm_l6_reranker_q4.rerank",
   Component: MiniLmRerankerWorkspace,
 };

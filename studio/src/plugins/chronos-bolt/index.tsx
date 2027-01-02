@@ -43,6 +43,6 @@ export const chronosBoltPlugin: ZooModelPlugin = {
     },
   ],
   trainCommand:
-    "uv run --with numpy --with safetensors python3 models/chronos-bolt/tools/convert_chronos.py --out studio/public/models/chronos_bolt_tiny_q4.cbolt",
+    "curl -fsSL https://huggingface.co/mlpupil/tensa-zoo-models/resolve/main/chronos_bolt_tiny_q4.cbolt -o studio/public/models/chronos_bolt_tiny_q4.cbolt",
   Component: ChronosBoltWorkspace,
 };

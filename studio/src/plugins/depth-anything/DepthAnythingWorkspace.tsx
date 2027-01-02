@@ -15,6 +15,7 @@ import {
 } from "../../../../models/depth-anything/web/src/colormap";
 import { TelemetryChip } from "../../components/TelemetryCard";
 import { usePrefs } from "../../i18n";
+import { loadStudioModelBytes } from "../../lib/modelLoader";
 import type { PluginWorkspaceProps } from "../types";
 
 interface WasmDepthAnythingHandle {
@@ -208,9 +209,12 @@ export function DepthAnythingWorkspace(_props: PluginWorkspaceProps) {
     (async () => {
       try {
         const t0 = performance.now();
-        const res = await fetch("./models/depth_anything_v2_small_q4.dpt");
-        if (!res.ok) throw new Error(`HTTP ${res.status} loading depth_anything_v2_small_q4.dpt`);
-        const bytes = new Uint8Array(await res.arrayBuffer());
+        const { bytes } = await loadStudioModelBytes("./models/depth_anything_v2_small_q4.dpt", {
+          label: "Depth-Anything V2 Q4",
+          onStatus: (msg) => {
+            if (!cancelled) setStatusMsg(msg);
+          },
+        });
         if (cancelled) return;
 
         const jsUrl = new URL("./vendor/depth_anything_core.js", window.location.href).href;

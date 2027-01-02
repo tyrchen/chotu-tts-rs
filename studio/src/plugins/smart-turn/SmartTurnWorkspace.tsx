@@ -16,6 +16,7 @@ import { selectWasmVariant } from "../../../../crates/tensa-zoo-rt/web/index";
 import { TelemetryChip } from "../../components/TelemetryCard";
 import { usePrefs } from "../../i18n";
 import { concatFloat32, decodeAudioBlobTo16k, resampleTo16k } from "../../lib/audio";
+import { loadStudioModelBytes } from "../../lib/modelLoader";
 import type { PluginWorkspaceProps } from "../types";
 
 interface WasmSmartTurnHandle {
@@ -353,9 +354,12 @@ export function SmartTurnWorkspace(_props: PluginWorkspaceProps) {
         );
         const mod = (await import(/* @vite-ignore */ jsUrl)) as WasmSmartTurnModule;
         await mod.default({ module_or_path: wasmUrl });
-        const res = await fetch("./models/smart_turn_v3_q4.sturn");
-        if (!res.ok) throw new Error(`HTTP ${res.status} loading smart_turn_v3_q4.sturn`);
-        const bytes = new Uint8Array(await res.arrayBuffer());
+        const { bytes } = await loadStudioModelBytes("./models/smart_turn_v3_q4.sturn", {
+          label: "Smart-Turn v3 Q4",
+          onStatus: (msg) => {
+            if (!cancelled) setStatusMsg(msg);
+          },
+        });
         if (cancelled) return;
         const handle = new mod.WasmSmartTurn(bytes);
         engineRef.current = handle;

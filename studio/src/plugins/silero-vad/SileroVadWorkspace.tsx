@@ -12,6 +12,7 @@ import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { TelemetryChip } from "../../components/TelemetryCard";
 import { usePrefs } from "../../i18n";
 import { decodeAudioBlobTo16k, resampleTo16k } from "../../lib/audio";
+import { loadStudioModelBytes } from "../../lib/modelLoader";
 import type { PluginWorkspaceProps } from "../types";
 
 interface WasmSileroVadHandle {
@@ -219,7 +220,10 @@ export function SileroVadWorkspace(_props: PluginWorkspaceProps) {
     [probs, threshold, minSilenceMs],
   );
 
+  const loadGenRef = useRef(0);
+
   const loadModel = useCallback(async (id: "fp16" | "i8") => {
+    const gen = ++loadGenRef.current;
     setStatus("loading");
     const preset = MODEL_PRESETS.find((p) => p.id === id) ?? MODEL_PRESETS[0];
     setStatusMsg(`Loading ${preset.sizeLabel} weights...`);
@@ -229,11 +233,16 @@ export function SileroVadWorkspace(_props: PluginWorkspaceProps) {
         const wasmUrl = new URL("./vendor/silero_vad_core_bg.wasm", window.location.href).href;
         const mod = (await import(/* @vite-ignore */ jsUrl)) as WasmSileroModule;
         await mod.default({ module_or_path: wasmUrl });
+        if (gen !== loadGenRef.current) return;
         modRef.current = mod;
       }
-      const res = await fetch(preset.url);
-      if (!res.ok) throw new Error(`HTTP ${res.status} fetching ${preset.url}`);
-      const bytes = new Uint8Array(await res.arrayBuffer());
+      const { bytes } = await loadStudioModelBytes(preset.url, {
+        label: `Silero VAD v5 (${preset.id.toUpperCase()})`,
+        onStatus: (msg) => {
+          if (gen === loadGenRef.current) setStatusMsg(msg);
+        },
+      });
+      if (gen !== loadGenRef.current) return;
       engineRef.current?.free();
       engineRef.current = new modRef.current.WasmSileroVad(bytes);
       const caps = JSON.parse(modRef.current.WasmSileroVad.capabilities_json()) as {
@@ -244,6 +253,7 @@ export function SileroVadWorkspace(_props: PluginWorkspaceProps) {
         `Ready · ${preset.sizeLabel} .svad · ${caps.simd128 ? "WASM SIMD128" : "WASM Scalar"}`,
       );
     } catch (err) {
+      if (gen !== loadGenRef.current) return;
       setStatus("error");
       setStatusMsg(err instanceof Error ? err.message : String(err));
     }
@@ -252,6 +262,7 @@ export function SileroVadWorkspace(_props: PluginWorkspaceProps) {
   useEffect(() => {
     void loadModel(presetId);
     return () => {
+      loadGenRef.current += 1;
       engineRef.current?.free();
       engineRef.current = null;
     };

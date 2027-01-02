@@ -43,6 +43,6 @@ export const ettinPlugin: ZooModelPlugin = {
     },
   ],
   trainCommand:
-    "uv run --with torch --with transformers --with numpy python3 models/ettin/tools/convert_ettin.py --cache-dir /tmp/ettin --out studio/public/models/ettin_encoder_17m_q4.ettin",
+    "curl -fsSL https://huggingface.co/mlpupil/tensa-zoo-models/resolve/main/ettin_encoder_17m_q4.ettin -o studio/public/models/ettin_encoder_17m_q4.ettin",
   Component: EttinWorkspace,
 };

@@ -43,6 +43,6 @@ export const cedTinyPlugin: ZooModelPlugin = {
     },
   ],
   trainCommand:
-    "uv run --with safetensors --with onnxruntime --with numpy --with scipy python3 models/ced-tiny/tools/convert_ced.py --src-dir /tmp/ced_tiny --out studio/public/models/ced_tiny_q4.ced --download --verify",
+    "curl -fsSL https://huggingface.co/mlpupil/tensa-zoo-models/resolve/main/ced_tiny_q4.ced -o studio/public/models/ced_tiny_q4.ced",
   Component: CedTinyWorkspace,
 };

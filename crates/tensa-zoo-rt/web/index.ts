@@ -1,4 +1,17 @@
 export {
+  DEFAULT_HF_MODELS_BASE,
+  MODEL_CACHE_NAME,
+  clearModelCache,
+  extractModelFileName,
+  fetchModelBytes,
+  formatByteSize,
+  formatFetchProgress,
+  type FetchModelOptions,
+  type ModelFetchProgress,
+  type ModelFetchResult,
+  type ModelFetchSource,
+} from "./model-cache";
+export {
   detectCapabilities,
   isRelaxedSimdEnabled,
   isSimdEnabled,

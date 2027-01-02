@@ -3,6 +3,7 @@ import { useCallback, useEffect, useRef, useState } from "react";
 import { selectWasmVariant } from "../../../../crates/tensa-zoo-rt/web/index";
 import { TelemetryChip } from "../../components/TelemetryCard";
 import { usePrefs } from "../../i18n";
+import { loadStudioModelBytes } from "../../lib/modelLoader";
 import type { PluginWorkspaceProps } from "../types";
 
 interface WasmYoloxHandle {
@@ -89,9 +90,12 @@ export function YoloxNanoWorkspace(_props: PluginWorkspaceProps) {
     (async () => {
       try {
         const t0 = performance.now();
-        const res = await fetch("./models/yolox_nano_i8.yolox");
-        if (!res.ok) throw new Error(`HTTP ${res.status} loading yolox_nano_i8.yolox`);
-        const bytes = new Uint8Array(await res.arrayBuffer());
+        const { bytes } = await loadStudioModelBytes("./models/yolox_nano_i8.yolox", {
+          label: "YOLOX-Nano INT8",
+          onStatus: (msg) => {
+            if (!cancelled) setStatusMsg(msg);
+          },
+        });
         if (cancelled) return;
 
         const jsUrl = new URL("./vendor/yolox_nano_core.js", window.location.href).href;

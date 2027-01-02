@@ -11,6 +11,7 @@ import { useCallback, useEffect, useRef, useState } from "react";
 import { WebGpuModnetEngine, selectWasmVariant } from "../../../../crates/tensa-zoo-rt/web/index";
 import { TelemetryChip } from "../../components/TelemetryCard";
 import { usePrefs } from "../../i18n";
+import { loadStudioModelBytes } from "../../lib/modelLoader";
 import type { PluginWorkspaceProps } from "../types";
 
 interface WasmModnetHandle {
@@ -66,9 +67,12 @@ export function ModnetWorkspace(_props: PluginWorkspaceProps) {
     (async () => {
       try {
         const t0 = performance.now();
-        const res = await fetch("./models/modnet_i8.mnet");
-        if (!res.ok) throw new Error(`HTTP ${res.status} loading modnet_i8.mnet`);
-        const bytes = new Uint8Array(await res.arrayBuffer());
+        const { bytes } = await loadStudioModelBytes("./models/modnet_i8.mnet", {
+          label: "MODNet INT8",
+          onStatus: (msg) => {
+            if (!cancelled) setStatusMsg(msg);
+          },
+        });
         if (cancelled) return;
 
         // Tier 1: Lean WebGPU Compute backend (~60 FPS)

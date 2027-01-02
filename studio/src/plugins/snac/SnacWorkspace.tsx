@@ -18,6 +18,7 @@ import { selectWasmVariant } from "../../../../crates/tensa-zoo-rt/web/index";
 import { TelemetryChip, WaveformCanvas } from "../../components/TelemetryCard";
 import { usePrefs } from "../../i18n";
 import { computeRms, concatFloat32, encodeWav } from "../../lib/audio";
+import { loadStudioModelBytes } from "../../lib/modelLoader";
 import type { PluginWorkspaceProps } from "../types";
 
 interface WasmSnacHandle {
@@ -389,9 +390,12 @@ export function SnacWorkspace(_props: PluginWorkspaceProps) {
         const mod = (await import(/* @vite-ignore */ jsUrl)) as WasmSnacModule;
         await mod.default({ module_or_path: selected.target });
 
-        const res = await fetch(MODEL_URL);
-        if (!res.ok) throw new Error(`HTTP ${res.status} fetching ${MODEL_URL}`);
-        const bytes = new Uint8Array(await res.arrayBuffer());
+        const { bytes } = await loadStudioModelBytes(MODEL_URL, {
+          label: "SNAC 24 kHz INT8",
+          onStatus: (msg) => {
+            if (!cancelled) setStatusMsg(msg);
+          },
+        });
         if (cancelled) return;
 
         const handle = new mod.WasmSnac(bytes);
