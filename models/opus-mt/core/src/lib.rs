@@ -96,4 +96,56 @@ mod wasm_api {
                 .translate_with_stats_json(text, max_new_tokens, num_beams)
         }
     }
+
+    /// Chunked streaming loader for `WasmOpusMt` that avoids single-call JS->WASM full-model
+    /// copies and `Vec` reallocation spikes for large `.omt` checkpoints.
+    #[wasm_bindgen]
+    #[derive(Debug)]
+    pub struct WasmOpusMtLoader {
+        buf: tensa_zoo_rt::wasm::ChunkedModelBuffer,
+    }
+
+    #[wasm_bindgen]
+    impl WasmOpusMtLoader {
+        /// Creates a loader pre-reserved to receive exactly `total_bytes` of `.omt` data.
+        #[wasm_bindgen(constructor)]
+        #[must_use]
+        pub fn new(total_bytes: usize) -> Self {
+            Self {
+                buf: tensa_zoo_rt::wasm::ChunkedModelBuffer::with_capacity(total_bytes),
+            }
+        }
+
+        /// Number of bytes received so far.
+        #[wasm_bindgen(getter)]
+        #[must_use]
+        pub fn received_bytes(&self) -> usize {
+            self.buf.received_bytes()
+        }
+
+        /// Total number of bytes declared at construction time.
+        #[wasm_bindgen(getter)]
+        #[must_use]
+        pub fn total_bytes(&self) -> usize {
+            self.buf.total_bytes()
+        }
+
+        /// Appends a chunk of `.omt` bytes and returns the cumulative byte count received.
+        #[wasm_bindgen]
+        pub fn push_chunk(&mut self, chunk: &[u8]) -> Result<usize, JsValue> {
+            self.buf
+                .push_chunk(chunk)
+                .map_err(tensa_zoo_rt::wasm::to_js_err)
+        }
+
+        /// Finalizes the stream, parses the `.omt` checkpoint into a [`WasmOpusMt`] instance,
+        /// and immediately drops the staging byte buffer.
+        #[wasm_bindgen]
+        pub fn build(self) -> Result<WasmOpusMt, JsValue> {
+            let bytes = self.buf.finish().map_err(tensa_zoo_rt::wasm::to_js_err)?;
+            let inner = OpusMtEngine::from_bytes(&bytes).map_err(tensa_zoo_rt::wasm::to_js_err)?;
+            drop(bytes);
+            Ok(WasmOpusMt { inner })
+        }
+    }
 }

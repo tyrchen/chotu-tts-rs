@@ -126,4 +126,57 @@ mod wasm_api {
                 .generate(prompt, max_new_tokens, temp, top_k, top_p, u64::from(seed))
         }
     }
+
+    /// Chunked streaming loader for `WasmTinyStories` that avoids single-call JS->WASM
+    /// full-model copies and `Vec` reallocation spikes for large `.tllm` checkpoints.
+    #[wasm_bindgen]
+    #[derive(Debug)]
+    pub struct WasmTinyStoriesLoader {
+        buf: tensa_zoo_rt::wasm::ChunkedModelBuffer,
+    }
+
+    #[wasm_bindgen]
+    impl WasmTinyStoriesLoader {
+        /// Creates a loader pre-reserved to receive exactly `total_bytes` of `.tllm` data.
+        #[wasm_bindgen(constructor)]
+        #[must_use]
+        pub fn new(total_bytes: usize) -> Self {
+            Self {
+                buf: tensa_zoo_rt::wasm::ChunkedModelBuffer::with_capacity(total_bytes),
+            }
+        }
+
+        /// Number of bytes received so far.
+        #[wasm_bindgen(getter)]
+        #[must_use]
+        pub fn received_bytes(&self) -> usize {
+            self.buf.received_bytes()
+        }
+
+        /// Total number of bytes declared at construction time.
+        #[wasm_bindgen(getter)]
+        #[must_use]
+        pub fn total_bytes(&self) -> usize {
+            self.buf.total_bytes()
+        }
+
+        /// Appends a chunk of `.tllm` bytes and returns the cumulative byte count received.
+        #[wasm_bindgen]
+        pub fn push_chunk(&mut self, chunk: &[u8]) -> Result<usize, JsValue> {
+            self.buf
+                .push_chunk(chunk)
+                .map_err(tensa_zoo_rt::wasm::to_js_err)
+        }
+
+        /// Finalizes the stream, parses the `.tllm` checkpoint into a [`WasmTinyStories`]
+        /// instance, and immediately drops the staging byte buffer.
+        #[wasm_bindgen]
+        pub fn build(self) -> Result<WasmTinyStories, JsValue> {
+            let bytes = self.buf.finish().map_err(tensa_zoo_rt::wasm::to_js_err)?;
+            let inner =
+                TinyStoriesEngine::from_bytes(&bytes).map_err(tensa_zoo_rt::wasm::to_js_err)?;
+            drop(bytes);
+            Ok(WasmTinyStories { inner })
+        }
+    }
 }

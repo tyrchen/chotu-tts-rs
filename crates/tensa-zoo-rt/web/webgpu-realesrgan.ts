@@ -8,6 +8,17 @@
  * encoder submission with two ping-pong feature buffers (zero intermediate CPU readbacks).
  */
 
+import {
+  GPU_COPY_SRC,
+  WebGpuRunner,
+  acquireWebGpuDevice,
+  type WebGpuBufferLike,
+  type WebGpuComputePipelineLike,
+  type WebGpuDeviceLike,
+} from "./webgpu-runner";
+
+export type { WebGpuBufferLike, WebGpuDeviceLike } from "./webgpu-runner";
+
 // ---------------------------------------------------------------------------
 // 1. Compact Zero-Dependency WGSL Compute Shaders
 // ---------------------------------------------------------------------------
@@ -367,57 +378,6 @@ export function parseEsrgBinary(bytes: Uint8Array): ParsedEsrgWeights {
 // 3. WebGPU Real-ESRGAN Compute Engine (Single-Submit Ping-Pong Pipeline)
 // ---------------------------------------------------------------------------
 
-/** Minimal structural WebGPU buffer interface (avoids requiring `@webgpu/types`). */
-export interface WebGpuBufferLike {
-  destroy(): void;
-  mapAsync(mode: number): Promise<void>;
-  getMappedRange(): ArrayBuffer;
-  unmap(): void;
-}
-
-/** Minimal structural WebGPU device interface (avoids requiring `@webgpu/types`). */
-export interface WebGpuDeviceLike {
-  createShaderModule(desc: { code: string }): unknown;
-  createComputePipeline(desc: {
-    layout: "auto";
-    compute: { module: unknown; entryPoint: string };
-  }): {
-    getBindGroupLayout(index: number): unknown;
-  };
-  createBuffer(desc: { size: number; usage: number }): WebGpuBufferLike;
-  createBindGroup(desc: {
-    layout: unknown;
-    entries: Array<{ binding: number; resource: { buffer: WebGpuBufferLike } }>;
-  }): unknown;
-  createCommandEncoder(): {
-    beginComputePass(): {
-      setPipeline(pipeline: unknown): void;
-      setBindGroup(index: number, bindGroup: unknown): void;
-      dispatchWorkgroups(x: number, y?: number, z?: number): void;
-      end(): void;
-    };
-    copyBufferToBuffer(
-      src: WebGpuBufferLike,
-      srcOffset: number,
-      dst: WebGpuBufferLike,
-      dstOffset: number,
-      size: number,
-    ): void;
-    finish(): unknown;
-  };
-  queue: {
-    writeBuffer(buf: WebGpuBufferLike, offset: number, data: ArrayBufferView): void;
-    submit(commands: unknown[]): void;
-  };
-  destroy(): void;
-}
-
-const GPU_MAP_READ = 0x01;
-const GPU_COPY_SRC = 0x04;
-const GPU_COPY_DST = 0x08;
-const GPU_UNIFORM = 0x40;
-const GPU_STORAGE = 0x80;
-
 interface GpuEsrgLayer {
   readonly inC: number;
   readonly outC: number;
@@ -436,17 +396,14 @@ interface GpuEsrgLayer {
  * and reads back only the final 4× RGBA8 output.
  */
 export class WebGpuRealEsrganEngine {
-  private readonly device: WebGpuDeviceLike;
-  private readonly ownsDevice: boolean;
-  private readonly ownedBuffers: WebGpuBufferLike[] = [];
+  private readonly runner: WebGpuRunner;
   private readonly dummyPreluBuf: WebGpuBufferLike;
   private readonly pipelines: {
-    rgbaToChw: { getBindGroupLayout(index: number): unknown };
-    conv3x3: { getBindGroupLayout(index: number): unknown };
-    pixelShuffle: { getBindGroupLayout(index: number): unknown };
+    rgbaToChw: WebGpuComputePipelineLike;
+    conv3x3: WebGpuComputePipelineLike;
+    pixelShuffle: WebGpuComputePipelineLike;
   };
   private readonly layers: GpuEsrgLayer[];
-  private disposed = false;
 
   public readonly scale: number;
   public readonly numFeat: number;
@@ -458,33 +415,29 @@ export class WebGpuRealEsrganEngine {
     parsed: ParsedEsrgWeights,
     ownsDevice: boolean,
   ) {
-    this.device = device;
-    this.ownsDevice = ownsDevice;
+    this.runner = new WebGpuRunner(device, ownsDevice);
     this.scale = parsed.upscale;
     this.numFeat = parsed.numFeat;
     this.numConv = parsed.numConv;
     this.precision = parsed.precision;
 
-    const makePipe = (code: string) =>
-      device.createComputePipeline({
-        layout: "auto",
-        compute: { module: device.createShaderModule({ code }), entryPoint: "main" },
-      });
-
     this.pipelines = {
-      rgbaToChw: makePipe(WGSL_RGBA_TO_CHW_F32),
-      conv3x3: makePipe(WGSL_CONV2D_3X3_PRELU),
-      pixelShuffle: makePipe(WGSL_PIXEL_SHUFFLE_4X_RESIDUAL_RGBA),
+      rgbaToChw: this.runner.createComputePipeline(WGSL_RGBA_TO_CHW_F32, "esrg-rgba-to-chw"),
+      conv3x3: this.runner.createComputePipeline(WGSL_CONV2D_3X3_PRELU, "esrg-conv3x3-prelu"),
+      pixelShuffle: this.runner.createComputePipeline(
+        WGSL_PIXEL_SHUFFLE_4X_RESIDUAL_RGBA,
+        "esrg-pixel-shuffle",
+      ),
     };
 
-    this.dummyPreluBuf = this.uploadF32(new Float32Array(4));
+    this.dummyPreluBuf = this.runner.uploadStorageBuffer(new Float32Array(4));
     this.layers = parsed.layers.map((layer) => ({
       inC: layer.inC,
       outC: layer.outC,
       hasPrelu: layer.prelu !== null,
-      weight: this.uploadF32(layer.weight),
-      bias: this.uploadF32(layer.bias),
-      prelu: layer.prelu ? this.uploadF32(layer.prelu) : this.dummyPreluBuf,
+      weight: this.runner.uploadStorageBuffer(layer.weight),
+      bias: this.runner.uploadStorageBuffer(layer.bias),
+      prelu: layer.prelu ? this.runner.uploadStorageBuffer(layer.prelu) : this.dummyPreluBuf,
     }));
   }
 
@@ -503,19 +456,7 @@ export class WebGpuRealEsrganEngine {
   ): Promise<WebGpuRealEsrganEngine | null> {
     if (deviceOrBytes instanceof Uint8Array) {
       try {
-        const nav =
-          typeof navigator !== "undefined"
-            ? (navigator as unknown as {
-                gpu?: {
-                  requestAdapter(
-                    opts?: unknown,
-                  ): Promise<{ requestDevice(): Promise<WebGpuDeviceLike> } | null>;
-                };
-              })
-            : undefined;
-        const adapter = await nav?.gpu?.requestAdapter({ powerPreference: "high-performance" });
-        if (!adapter) return null;
-        const device = await adapter.requestDevice();
+        const device = await acquireWebGpuDevice({ powerPreference: "high-performance" });
         const parsed = parseEsrgBinary(deviceOrBytes);
         return new WebGpuRealEsrganEngine(device, parsed, true);
       } catch {
@@ -530,40 +471,6 @@ export class WebGpuRealEsrganEngine {
     return new WebGpuRealEsrganEngine(deviceOrBytes, parsed, false);
   }
 
-  private uploadF32(arr: Float32Array): WebGpuBufferLike {
-    const buf = this.device.createBuffer({
-      size: Math.max(16, arr.byteLength),
-      usage: GPU_STORAGE | GPU_COPY_DST,
-    });
-    this.device.queue.writeBuffer(buf, 0, arr);
-    this.ownedBuffers.push(buf);
-    return buf;
-  }
-
-  private makeUniform(words: Uint32Array, temps: WebGpuBufferLike[]): WebGpuBufferLike {
-    const buf = this.device.createBuffer({
-      size: Math.max(16, words.byteLength),
-      usage: GPU_UNIFORM | GPU_COPY_DST,
-    });
-    this.device.queue.writeBuffer(buf, 0, words);
-    temps.push(buf);
-    return buf;
-  }
-
-  private makeStorage(
-    bytes: number,
-    temps: WebGpuBufferLike[],
-    extraUsage = 0,
-  ): WebGpuBufferLike {
-    const aligned = Math.max(16, (bytes + 3) & ~3);
-    const buf = this.device.createBuffer({
-      size: aligned,
-      usage: GPU_STORAGE | extraUsage,
-    });
-    temps.push(buf);
-    return buf;
-  }
-
   /**
    * Upscales an RGBA8 image (`width × height × 4`) by `scale` (`4×`) entirely on the GPU in a
    * single command encoder submission with ping-pong buffers and zero intermediate readbacks.
@@ -573,7 +480,7 @@ export class WebGpuRealEsrganEngine {
     width: number,
     height: number,
   ): Promise<Uint8Array> {
-    if (this.disposed) {
+    if (this.runner.isDisposed) {
       throw new Error("esrg: WebGpuRealEsrganEngine has been disposed");
     }
     if (!Number.isInteger(width) || width <= 0 || !Number.isInteger(height) || height <= 0) {
@@ -602,57 +509,41 @@ export class WebGpuRealEsrganEngine {
     const temps: WebGpuBufferLike[] = [];
     try {
       // Upload input RGBA8 pixels once
-      const inRgbaBuf = this.makeStorage(inBytes, temps, GPU_COPY_DST);
-      this.device.queue.writeBuffer(inRgbaBuf, 0, view);
+      const inRgbaBuf = this.runner.uploadStorageBuffer(view, { temps });
 
       // Allocate planar RGB input + 2 ping-pong feature buffers + final HR RGBA output
-      const inChwBuf = this.makeStorage(3 * hw * 4, temps);
-      const pingBuf = this.makeStorage(maxC * hw * 4, temps);
-      const pongBuf = this.makeStorage(maxC * hw * 4, temps);
-      const outRgbaBuf = this.makeStorage(outBytes, temps, GPU_COPY_SRC);
-      const readbackBuf = this.device.createBuffer({
-        size: Math.max(16, outBytes),
-        usage: GPU_COPY_DST | GPU_MAP_READ,
-      });
-      temps.push(readbackBuf);
+      const inChwBuf = this.runner.createStorageBuffer(3 * hw * 4, { temps });
+      const pingBuf = this.runner.createStorageBuffer(maxC * hw * 4, { temps });
+      const pongBuf = this.runner.createStorageBuffer(maxC * hw * 4, { temps });
+      const outRgbaBuf = this.runner.createStorageBuffer(outBytes, { usage: GPU_COPY_SRC, temps });
+      const readbackBuf = this.runner.createReadbackBuffer(outBytes, { temps });
 
       // Uniform buffers (5 total for all 36 compute passes!)
-      const uRgba = this.makeUniform(new Uint32Array([width, height, 0, 0]), temps);
-      const uFirst = this.makeUniform(
+      const uRgba = this.runner.createUniformBuffer(new Uint32Array([width, height, 0, 0]), {
+        temps,
+      });
+      const uFirst = this.runner.createUniformBuffer(
         new Uint32Array([3, this.numFeat, height, width, 1, 0, 0, 0]),
-        temps,
+        { temps },
       );
-      const uBody = this.makeUniform(
+      const uBody = this.runner.createUniformBuffer(
         new Uint32Array([this.numFeat, this.numFeat, height, width, 1, 0, 0, 0]),
-        temps,
+        { temps },
       );
-      const uLast = this.makeUniform(
+      const uLast = this.runner.createUniformBuffer(
         new Uint32Array([this.numFeat, lastOutC, height, width, 0, 0, 0, 0]),
-        temps,
+        { temps },
       );
-      const uShuffle = this.makeUniform(new Uint32Array([height, width, r, 0]), temps);
+      const uShuffle = this.runner.createUniformBuffer(new Uint32Array([height, width, r, 0]), {
+        temps,
+      });
 
-      const enc = this.device.createCommandEncoder();
+      const enc = this.runner.createCommandEncoder();
       const wgX = Math.ceil(width / 16);
       const wgY = Math.ceil(height / 16);
 
       // Pass 0: RGBA8 u32 -> CHW f32 [0, 1]
-      {
-        const pipe = this.pipelines.rgbaToChw;
-        const bg = this.device.createBindGroup({
-          layout: pipe.getBindGroupLayout(0),
-          entries: [
-            { binding: 0, resource: { buffer: uRgba } },
-            { binding: 1, resource: { buffer: inRgbaBuf } },
-            { binding: 2, resource: { buffer: inChwBuf } },
-          ],
-        });
-        const pass = enc.beginComputePass();
-        pass.setPipeline(pipe);
-        pass.setBindGroup(0, bg);
-        pass.dispatchWorkgroups(wgX, wgY, 1);
-        pass.end();
-      }
+      this.runner.dispatch(enc, this.pipelines.rgbaToChw, [uRgba, inRgbaBuf, inChwBuf], wgX, wgY, 1);
 
       const dispatchConv = (
         layer: GpuEsrgLayer,
@@ -660,23 +551,14 @@ export class WebGpuRealEsrganEngine {
         srcBuf: WebGpuBufferLike,
         dstBuf: WebGpuBufferLike,
       ) => {
-        const pipe = this.pipelines.conv3x3;
-        const bg = this.device.createBindGroup({
-          layout: pipe.getBindGroupLayout(0),
-          entries: [
-            { binding: 0, resource: { buffer: uniformBuf } },
-            { binding: 1, resource: { buffer: srcBuf } },
-            { binding: 2, resource: { buffer: layer.weight } },
-            { binding: 3, resource: { buffer: layer.bias } },
-            { binding: 4, resource: { buffer: layer.prelu } },
-            { binding: 5, resource: { buffer: dstBuf } },
-          ],
-        });
-        const pass = enc.beginComputePass();
-        pass.setPipeline(pipe);
-        pass.setBindGroup(0, bg);
-        pass.dispatchWorkgroups(wgX, wgY, layer.outC);
-        pass.end();
+        this.runner.dispatch(
+          enc,
+          this.pipelines.conv3x3,
+          [uniformBuf, srcBuf, layer.weight, layer.bias, layer.prelu, dstBuf],
+          wgX,
+          wgY,
+          layer.outC,
+        );
       };
 
       // Pass 1: First conv (3 -> numFeat + PReLU) into pingBuf
@@ -696,32 +578,18 @@ export class WebGpuRealEsrganEngine {
       dispatchConv(this.layers[this.layers.length - 1]!, uLast, cur, nxt);
 
       // Final pass: PixelShuffle + nearest-neighbor residual + bilinear alpha -> packed RGBA8
-      {
-        const pipe = this.pipelines.pixelShuffle;
-        const bg = this.device.createBindGroup({
-          layout: pipe.getBindGroupLayout(0),
-          entries: [
-            { binding: 0, resource: { buffer: uShuffle } },
-            { binding: 1, resource: { buffer: nxt } },
-            { binding: 2, resource: { buffer: inRgbaBuf } },
-            { binding: 3, resource: { buffer: outRgbaBuf } },
-          ],
-        });
-        const pass = enc.beginComputePass();
-        pass.setPipeline(pipe);
-        pass.setBindGroup(0, bg);
-        pass.dispatchWorkgroups(Math.ceil(outW / 16), Math.ceil(outH / 16), 1);
-        pass.end();
-      }
+      this.runner.dispatch(
+        enc,
+        this.pipelines.pixelShuffle,
+        [uShuffle, nxt, inRgbaBuf, outRgbaBuf],
+        Math.ceil(outW / 16),
+        Math.ceil(outH / 16),
+        1,
+      );
 
       // Single copy + single submit + single readback
-      enc.copyBufferToBuffer(outRgbaBuf, 0, readbackBuf, 0, outBytes);
-      this.device.queue.submit([enc.finish()]);
-
-      await readbackBuf.mapAsync(GPU_MAP_READ);
-      const result = new Uint8Array(readbackBuf.getMappedRange().slice(0, outBytes));
-      readbackBuf.unmap();
-      return result;
+      const raw = await this.runner.submitAndReadback(enc, outRgbaBuf, readbackBuf, outBytes);
+      return new Uint8Array(raw);
     } finally {
       for (const buf of temps) {
         buf.destroy();
@@ -731,14 +599,6 @@ export class WebGpuRealEsrganEngine {
 
   /** Releases all GPU weight/bias/PReLU buffers (and destroys the device if owned). */
   dispose(): void {
-    if (this.disposed) return;
-    this.disposed = true;
-    for (const buf of this.ownedBuffers) {
-      buf.destroy();
-    }
-    this.ownedBuffers.length = 0;
-    if (this.ownsDevice) {
-      this.device.destroy();
-    }
+    this.runner.dispose();
   }
 }

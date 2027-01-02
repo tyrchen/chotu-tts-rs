@@ -48,8 +48,9 @@ ALL_WASM_TARGETS := $(foreach s,$(WASM_BUILD_SPECS),$(word 1,$(subst :, ,$(s))))
 	pack-lexicon fetch-weights fetch-all-weights publish-crate pack-npm-dry-run
 
 define build_wasm_single
+	CARGO_PROFILE_RELEASE_LTO=fat \
 	RUSTFLAGS="-C target-feature=+simd128 -C panic=abort -C opt-level=$(4)" \
-		cargo build --release --target wasm32-unknown-unknown -p $(1) --features wasm
+		cargo rustc --release --target wasm32-unknown-unknown -p $(1) --features wasm --lib --crate-type cdylib
 	mkdir -p models/$(2)/web/wasm $(STUDIO_VENDOR)
 	$(WASM_BINDGEN) $(TARGET_DIR)/wasm32-unknown-unknown/release/$(3).wasm \
 		--out-dir models/$(2)/web/wasm --target web --no-typescript
@@ -65,8 +66,9 @@ endef
 
 define build_wasm_dual
 	$(call build_wasm_single,$(1),$(2),$(3),$(4))
+	CARGO_PROFILE_RELEASE_LTO=fat \
 	RUSTFLAGS="-C target-feature=+simd128,+relaxed-simd -C panic=abort -C opt-level=$(4)" \
-		cargo build --release --target wasm32-unknown-unknown -p $(1) --features wasm
+		cargo rustc --release --target wasm32-unknown-unknown -p $(1) --features wasm --lib --crate-type cdylib
 	$(WASM_BINDGEN) $(TARGET_DIR)/wasm32-unknown-unknown/release/$(3).wasm \
 		--out-dir models/$(2)/web/wasm/relaxed --target web --no-typescript
 	@if command -v wasm-opt >/dev/null 2>&1; then \
