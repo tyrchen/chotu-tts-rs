@@ -1,4 +1,4 @@
-.PHONY: check check-chotu check-tinyasr check-vad check-train check-release pack-inspect test clippy fmt \
+.PHONY: check check-chotu check-tinyasr check-vad check-train check-native-ffi check-release pack-inspect test clippy fmt \
 	build-wasm build-asr-wasm build-vad-wasm build-bge-wasm build-modnet-wasm \
 	build-gtcrn-wasm build-smart-turn-wasm build-yolox-wasm build-depth-wasm \
 	build-tinyclip-wasm build-chronos-wasm build-mobilesam-wasm build-ppocr-wasm \
@@ -64,6 +64,7 @@ fmt:
 	cargo fmt --all -- --check
 	cargo fmt --manifest-path models/chotu-tts/train/Cargo.toml -- --check
 	cargo fmt --manifest-path models/tinyasr/train/Cargo.toml -- --check
+	cargo fmt --manifest-path sdk/native/Cargo.toml -- --check
 
 clippy:
 	cargo clippy --workspace --all-targets -- -D warnings
@@ -194,6 +195,24 @@ check-train:
 	cargo test --release --manifest-path models/chotu-tts/train/Cargo.toml
 	cargo clippy --manifest-path models/tinyasr/train/Cargo.toml --all-targets -- -D warnings
 	cargo test --release --manifest-path models/tinyasr/train/Cargo.toml
+
+check-native-ffi:
+	cargo clippy --manifest-path sdk/native/Cargo.toml --all-targets -- -D warnings
+	cargo test --release --manifest-path sdk/native/Cargo.toml
+	cargo build --release --manifest-path sdk/native/Cargo.toml
+	@set -e; \
+		FFI_TARGET=$$(cargo metadata --manifest-path sdk/native/Cargo.toml --format-version 1 --no-deps | bun -e 'const m = JSON.parse(await Bun.stdin.text()); console.log(m.target_directory);'); \
+		SMOKE_BIN="$$FFI_TARGET/release/c_api_smoke"; \
+		cc -std=c99 -Wall -Wextra -Werror -I sdk/native/include \
+			sdk/native/tests/c_api_smoke.c \
+			"$$FFI_TARGET/release/libtensa_zoo_ffi.a" \
+			-lpthread -ldl -lm -o "$$SMOKE_BIN"; \
+		"$$SMOKE_BIN" "$(STUDIO_MODELS)"; \
+		if command -v swiftc >/dev/null 2>&1; then \
+			swiftc -typecheck sdk/native/swift/Sources/TensaZoo/TensaZoo.swift \
+				-I sdk/native/swift/Sources/CTensaZoo -warnings-as-errors; \
+			echo "[Swift] swiftc -typecheck: PASS"; \
+		fi
 
 pack-lexicon:
 	bun models/chotu-tts/web/scripts/pack-lexicon.ts
