@@ -7,6 +7,8 @@ import {
   GPU_MAP_READ,
   REALESRGAN_WGSL_SHADERS,
   WEBGPU_Q4_WGSL_SHADERS,
+  WEBGPU_SMOLLM2_WGSL_SHADERS,
+  WEBGPU_TINYCLIP_WGSL_SHADERS,
   WEBGPU_VIT_WGSL_SHADERS,
   WGSL_GELU_F32,
   WGSL_MHA_SDPA_F32,
@@ -16,14 +18,20 @@ import {
   WebGpuDepthAnythingEngine,
   WebGpuLinearKernel,
   WebGpuQ4Linear,
+  WebGpuSmolLm2Engine,
+  WebGpuTinyClipVisionEngine,
   decodeF16ScalesToF32,
   evalQ4Group64Reference,
   evalQ8PerChannelReference,
   f16BitsToF32,
   packI8ToU32Words,
   parseDpt2Binary,
+  parseSllmBinary,
+  parseTclpVisionBinary,
+  preprocessRgbaToClipChw,
   quantizeGroupQ4,
   quantizePerChannelI8,
+  sampleTopKTopP,
   unpackQ4Group64ToU32Words,
   type WebGpuBufferLike,
   type WebGpuDeviceLike,
@@ -303,13 +311,17 @@ function buildSyntheticDpt2(opts: {
 }
 
 describe("WebGPU Q4 Group-64 & Transformer WGSL shaders", () => {
-  test("all Q4/Transformer and ViT WGSL shaders are valid, balanced, compact, and have @compute entrypoints", () => {
+  test("all Q4/Transformer, ViT, SmolLM2, and TinyCLIP WGSL shaders are valid, balanced, compact, and have @compute entrypoints", () => {
     const allShaders = [
       ...Object.entries(WEBGPU_Q4_WGSL_SHADERS),
       ...Object.entries(WEBGPU_VIT_WGSL_SHADERS),
+      ...Object.entries(WEBGPU_SMOLLM2_WGSL_SHADERS),
+      ...Object.entries(WEBGPU_TINYCLIP_WGSL_SHADERS),
     ];
     expect(Object.keys(WEBGPU_Q4_WGSL_SHADERS).length).toBe(8);
     expect(Object.keys(WEBGPU_VIT_WGSL_SHADERS).length).toBe(6);
+    expect(Object.keys(WEBGPU_SMOLLM2_WGSL_SHADERS).length).toBe(4);
+    expect(Object.keys(WEBGPU_TINYCLIP_WGSL_SHADERS).length).toBe(2);
 
     let totalBytes = 0;
     for (const [name, src] of allShaders) {
@@ -335,7 +347,7 @@ describe("WebGPU Q4 Group-64 & Transformer WGSL shaders", () => {
       totalBytes += src.length;
     }
 
-    expect(totalBytes).toBeLessThan(20 * 1024);
+    expect(totalBytes).toBeLessThan(30 * 1024);
     expect(WGSL_Q4_GROUP64_GEMV).toContain("var<workgroup> smem");
     expect(WGSL_Q4_GROUP64_GEMV).toContain("workgroupBarrier()");
     expect(WGSL_Q4_GROUP64_GEMV).toContain("i32(w & 0xfu) - 8");
@@ -373,16 +385,18 @@ describe("WebGPU Q4 Group-64 & Transformer WGSL shaders", () => {
       "wgsl", "where", "with", "writeonly", "yield",
     ]);
 
-    const all23Shaders: Array<[string, string]> = [
+    const all29Shaders: Array<[string, string]> = [
       ...Object.entries(ALL_WGSL_SHADERS).map(([k, v]): [string, string] => [`ALL.${k}`, v]),
       ...Object.entries(REALESRGAN_WGSL_SHADERS).map(([k, v]): [string, string] => [`ESRG.${k}`, v]),
       ...Object.entries(WEBGPU_Q4_WGSL_SHADERS).map(([k, v]): [string, string] => [`Q4.${k}`, v]),
       ...Object.entries(WEBGPU_VIT_WGSL_SHADERS).map(([k, v]): [string, string] => [`VIT.${k}`, v]),
+      ...Object.entries(WEBGPU_SMOLLM2_WGSL_SHADERS).map(([k, v]): [string, string] => [`SLLM.${k}`, v]),
+      ...Object.entries(WEBGPU_TINYCLIP_WGSL_SHADERS).map(([k, v]): [string, string] => [`TCLP.${k}`, v]),
     ];
-    expect(all23Shaders.length).toBe(23);
+    expect(all29Shaders.length).toBe(29);
 
     const declRe = /\b(?:let|var(?:\s*<[^>]+>)?|const)\s+([A-Za-z_][A-Za-z0-9_]*)\b/g;
-    for (const [label, src] of all23Shaders) {
+    for (const [label, src] of all29Shaders) {
       let m: RegExpExecArray | null;
       while ((m = declRe.exec(src)) !== null) {
         const ident = m[1]!;
@@ -736,6 +750,354 @@ describe("DPT2 binary parser & WebGPU ViT/Q4 engines", () => {
     expect(mock.copyCount).toBe(1);
     expect(mock.activeBuffers.size).toBe(persistentCount);
 
+    engine.dispose();
+    expect(mock.activeBuffers.size).toBe(0);
+    expect(mock.totalDestroyed).toBe(mock.totalCreated);
+  });
+});
+
+/** Builds a valid synthetic `SLLM` v1 checkpoint for deterministic unit & mock-GPU testing. */
+function buildSyntheticSllm(opts: {
+  vocabSize?: number;
+  maxPos?: number;
+  hidden?: number;
+  numLayers?: number;
+  numHeads?: number;
+  numKvHeads?: number;
+  intermediate?: number;
+} = {}): Uint8Array {
+  const vocabSize = opts.vocabSize ?? 16;
+  const maxPos = opts.maxPos ?? 32;
+  const hidden = opts.hidden ?? 16;
+  const numLayers = opts.numLayers ?? 2;
+  const numHeads = opts.numHeads ?? 2;
+  const numKvHeads = opts.numKvHeads ?? 1;
+  const intermediate = opts.intermediate ?? 32;
+  const headDim = hidden / numHeads;
+  const kvDim = numKvHeads * headDim;
+
+  const w = new BinaryWriter(128 * 1024);
+  w.writeMagic("SLLM")
+    .writeU16(1)
+    .writeU16(3)
+    .writeU32(vocabSize)
+    .writeU16(maxPos)
+    .writeU16(hidden)
+    .writeU16(numLayers)
+    .writeU16(numHeads)
+    .writeU16(numKvHeads)
+    .writeU16(intermediate)
+    .writeU32(1) // bos
+    .writeU32(2) // eos
+    .writeU32(0) // eot
+    .writeF32(100000.0)
+    .writeF32(1e-5);
+
+  // Embedded ByteBPE vocab: 0=<|endoftext|>, 1=<|im_start|>, 2=<|im_end|>, 3..=vocabSize-1 ASCII chars
+  const enc = new TextEncoder();
+  const pieces = ["<|endoftext|>", "<|im_start|>", "<|im_end|>", "h", "i", " ", "P", "a", "r", "s", "0", "1", "2", "3", "4", "5"];
+  w.writeU32(vocabSize);
+  for (let i = 0; i < vocabSize; i++) {
+    const raw = enc.encode(pieces[i] ?? `t${i}`);
+    w.writeU16(raw.byteLength);
+    w.writeBytes(raw);
+  }
+  w.writeU32(0); // 0 merges
+
+  let seed = 101;
+  const vec = (n: number) => deterministicFloatArray(n, seed++);
+  w.writeGroupQ4(vec(vocabSize * hidden), vocabSize, hidden, 64);
+  for (let l = 0; l < numLayers; l++) {
+    w.writeF32Array(vec(hidden));
+    w.writeGroupQ4(vec(hidden * hidden), hidden, hidden, 64);
+    w.writeGroupQ4(vec(kvDim * hidden), kvDim, hidden, 64);
+    w.writeGroupQ4(vec(kvDim * hidden), kvDim, hidden, 64);
+    w.writeGroupQ4(vec(hidden * hidden), hidden, hidden, 64);
+    w.writeF32Array(vec(hidden));
+    w.writeGroupQ4(vec(intermediate * hidden), intermediate, hidden, 64);
+    w.writeGroupQ4(vec(intermediate * hidden), intermediate, hidden, 64);
+    w.writeGroupQ4(vec(hidden * intermediate), hidden, intermediate, 64);
+  }
+  w.writeF32Array(vec(hidden));
+  return w.toUint8Array();
+}
+
+/** Builds a valid synthetic `TCLP` v1 checkpoint (vision tower + minimal text trailer). */
+function buildSyntheticTclp(opts: {
+  precCode: 3 | 4;
+  actCode: 0 | 1;
+  imageSize?: number;
+  patchSize?: number;
+  visionHidden?: number;
+  visionLayers?: number;
+  visionHeads?: number;
+  visionIntermediate?: number;
+  projectionDim?: number;
+}): Uint8Array {
+  const imageSize = opts.imageSize ?? 8;
+  const patchSize = opts.patchSize ?? 4;
+  const grid = imageSize / patchSize;
+  const visTokens = grid * grid + 1;
+  const visionHidden = opts.visionHidden ?? 16;
+  const visionLayers = opts.visionLayers ?? 2;
+  const visionHeads = opts.visionHeads ?? 2;
+  const visionIntermediate = opts.visionIntermediate ?? 32;
+  const projectionDim = opts.projectionDim ?? 12;
+
+  const w = new BinaryWriter(128 * 1024);
+  w.writeMagic("TCLP")
+    .writeU16(1)
+    .writeU16(opts.precCode)
+    .writeU32(8) // vocab_size
+    .writeU16(8) // context_len
+    .writeU16(imageSize)
+    .writeU16(patchSize)
+    .writeU16(visionHidden)
+    .writeU16(visionLayers)
+    .writeU16(visionHeads)
+    .writeU16(visionIntermediate)
+    .writeU16(16) // text_hidden
+    .writeU16(1) // text_layers
+    .writeU16(2) // text_heads
+    .writeU16(32) // text_intermediate
+    .writeU16(projectionDim)
+    .writeU16(opts.actCode)
+    .writeF32(Math.log(50.0));
+
+  // Minimal empty CLIP BPE table
+  w.writeU32(0); // vocab_len
+  w.writeU32(0); // merge_len
+
+  let seed = 201;
+  const vec = (n: number) => deterministicFloatArray(n, seed++);
+  w.writeF32Array(vec(visionHidden)); // vision_cls_emb
+  w.writeF16Array(vec(visTokens * visionHidden)); // vision_pos_emb
+  w.writeF16Array(vec(visionHidden * 3 * patchSize * patchSize)); // vision_patch_w
+  w.writeF32Array(vec(visionHidden)); // pre_ln_w
+  w.writeF32Array(vec(visionHidden)); // pre_ln_b
+
+  const mlpI8 = opts.precCode === 4;
+  for (let i = 0; i < visionLayers; i++) {
+    w.writeF32Array(vec(visionHidden));
+    w.writeF32Array(vec(visionHidden));
+    w.writeGroupQ4(vec(visionHidden * visionHidden), visionHidden, visionHidden, 64);
+    w.writeF32Array(vec(visionHidden));
+    w.writeGroupQ4(vec(visionHidden * visionHidden), visionHidden, visionHidden, 64);
+    w.writeF32Array(vec(visionHidden));
+    w.writeGroupQ4(vec(visionHidden * visionHidden), visionHidden, visionHidden, 64);
+    w.writeF32Array(vec(visionHidden));
+    w.writeGroupQ4(vec(visionHidden * visionHidden), visionHidden, visionHidden, 64);
+    w.writeF32Array(vec(visionHidden));
+    w.writeF32Array(vec(visionHidden));
+    w.writeF32Array(vec(visionHidden));
+    if (mlpI8) {
+      w.writePerChannelI8(vec(visionIntermediate * visionHidden), visionIntermediate, visionHidden, "f16");
+    } else {
+      w.writeGroupQ4(vec(visionIntermediate * visionHidden), visionIntermediate, visionHidden, 64);
+    }
+    w.writeF32Array(vec(visionIntermediate));
+    if (mlpI8) {
+      w.writePerChannelI8(vec(visionHidden * visionIntermediate), visionHidden, visionIntermediate, "f16");
+    } else {
+      w.writeGroupQ4(vec(visionHidden * visionIntermediate), visionHidden, visionIntermediate, 64);
+    }
+    w.writeF32Array(vec(visionHidden));
+  }
+
+  w.writeF32Array(vec(visionHidden)); // post_ln_w
+  w.writeF32Array(vec(visionHidden)); // post_ln_b
+  w.writeF16Array(vec(projectionDim * visionHidden)); // visual_proj_w
+  return w.toUint8Array();
+}
+
+describe("SLLM v1 parser & WebGpuSmolLm2Engine lifecycle", () => {
+  test("parseSllmBinary decodes synthetic SLLM v1 checkpoints, rejects corrupt data, and sampleTopKTopP matches greedy/nucleus", () => {
+    const bytes = buildSyntheticSllm();
+    const parsed = parseSllmBinary(bytes);
+    expect(parsed.version).toBe(1);
+    expect(parsed.vocabSize).toBe(16);
+    expect(parsed.maxPos).toBe(32);
+    expect(parsed.hidden).toBe(16);
+    expect(parsed.numLayers).toBe(2);
+    expect(parsed.numHeads).toBe(2);
+    expect(parsed.numKvHeads).toBe(1);
+    expect(parsed.headDim).toBe(8);
+    expect(parsed.kvDim).toBe(8);
+    expect(parsed.intermediate).toBe(32);
+    expect(parsed.layers.length).toBe(2);
+    expect(parsed.tokenizer.vocabSize).toBe(16);
+
+    const encIds = parsed.tokenizer.encode("<|im_start|>hi<|im_end|>");
+    expect(Array.from(encIds)).toEqual([1, 3, 4, 2]);
+    expect(parsed.tokenizer.decodeIds(encIds)).toBe("hi");
+
+    expect(() => parseSllmBinary(new Uint8Array([0, 1, 2, 3]))).toThrow(/truncated/i);
+    expect(() => parseSllmBinary(new Uint8Array(64))).toThrow(/invalid magic/i);
+    const trailing = new Uint8Array(bytes.byteLength + 1);
+    trailing.set(bytes);
+    expect(() => parseSllmBinary(trailing)).toThrow(/trailing/i);
+
+    const logits = new Float32Array([0.1, 4.2, -1.0, 2.5]);
+    expect(sampleTopKTopP(logits, 0, 1, 1, 0.5)).toBe(1);
+    const sampled = sampleTopKTopP(logits, 0.8, 2, 0.9, 0.01);
+    expect(sampled === 1 || sampled === 3).toBe(true);
+  });
+
+  test("WebGpuSmolLm2Engine runs single-submit decode with zero per-token allocs, zero-realloc reset(), and zero leaks on dispose()", async () => {
+    const mock = createMockGpuDevice();
+    const engine = await WebGpuSmolLm2Engine.create(mock.device, buildSyntheticSllm(), {
+      maxSeqLen: 16,
+    });
+    expect(engine.numLayers).toBe(2);
+    expect(engine.maxSeqLen).toBe(16);
+    expect(engine.cachedLen).toBe(0);
+
+    const persistentCount = mock.activeBuffers.size;
+    expect(persistentCount).toBeGreaterThan(40);
+    const createdAfterInit = mock.totalCreated;
+
+    // 1. Batched prefill (3 tokens) -> 1 submit, temp buffers all cleaned up
+    await engine.prefillTokens([1, 3, 4]);
+    expect(engine.cachedLen).toBe(3);
+    expect(mock.submitCount).toBe(1);
+    expect(mock.activeBuffers.size).toBe(persistentCount);
+
+    // 2. Autoregressive single-token decode -> 1 submit AND ZERO new GPU buffers created!
+    const createdBeforeDecode = mock.totalCreated;
+    const logits = await engine.forwardTokenLogits(4);
+    expect(logits.length).toBe(16);
+    expect(engine.cachedLen).toBe(4);
+    expect(mock.submitCount).toBe(2);
+    expect(mock.totalCreated).toBe(createdBeforeDecode);
+    expect(mock.activeBuffers.size).toBe(persistentCount);
+
+    // 3. reset() sets cachedLen = 0 with ZERO buffer allocations or destructions
+    engine.reset();
+    expect(engine.cachedLen).toBe(0);
+    expect(mock.totalCreated).toBe(createdBeforeDecode);
+    expect(mock.activeBuffers.size).toBe(persistentCount);
+
+    // 4. dispose() releases every GPU buffer (zero leaks)
+    engine.dispose();
+    expect(mock.activeBuffers.size).toBe(0);
+    expect(mock.totalDestroyed).toBe(mock.totalCreated);
+    expect(createdAfterInit).toBeGreaterThan(0);
+    await expect(engine.forwardTokenLogits(1)).rejects.toThrow(/disposed/i);
+  });
+
+  test("parseSllmBinary decodes real SmolLM2-135M-Instruct Q4 checkpoint when present", () => {
+    const candidates = [
+      resolve(import.meta.dir, "../../../../studio/public/models/smollm2_135m_instruct_q4.sllm"),
+      "/Users/tchen/projects/mycode/rust/tensa-zoo/studio/public/models/smollm2_135m_instruct_q4.sllm",
+    ];
+    const modelPath = candidates.find((p) => existsSync(p));
+    if (!modelPath) return;
+
+    const bytes = new Uint8Array(readFileSync(modelPath));
+    const parsed = parseSllmBinary(bytes);
+    expect(parsed.version).toBe(1);
+    expect(parsed.vocabSize).toBe(49152);
+    expect(parsed.hidden).toBe(576);
+    expect(parsed.numLayers).toBe(30);
+    expect(parsed.numHeads).toBe(9);
+    expect(parsed.numKvHeads).toBe(3);
+    expect(parsed.headDim).toBe(64);
+    expect(parsed.intermediate).toBe(1536);
+    expect(parsed.bosTokenId).toBe(1);
+    expect(parsed.eosTokenId).toBe(2);
+    expect(parsed.layers.length).toBe(30);
+
+    const chatIds = parsed.tokenizer.buildChatTurnIds("", "What is the capital of France?");
+    expect(chatIds.length).toBeGreaterThan(20);
+    expect(chatIds[0]).toBe(1);
+    expect(parsed.tokenizer.decodeIds(chatIds)).toContain("What is the capital of France?");
+  });
+});
+
+describe("TCLP v1 vision parser & WebGpuTinyClipVisionEngine lifecycle", () => {
+  test("parseTclpVisionBinary decodes Q4Group64 + Q4Hybrid checkpoints and preprocessRgbaToClipChw handles resize", () => {
+    const q4Parsed = parseTclpVisionBinary(buildSyntheticTclp({ precCode: 3, actCode: 0 }));
+    expect(q4Parsed.precision).toBe("q4-group64");
+    expect(q4Parsed.activation).toBe("gelu");
+    expect(q4Parsed.imageSize).toBe(8);
+    expect(q4Parsed.patchSize).toBe(4);
+    expect(q4Parsed.visionHidden).toBe(16);
+    expect(q4Parsed.visionNumLayers).toBe(2);
+    expect(q4Parsed.projectionDim).toBe(12);
+    expect(q4Parsed.layers[0]!.fc1W.kind).toBe("q4");
+
+    const hybParsed = parseTclpVisionBinary(buildSyntheticTclp({ precCode: 4, actCode: 1 }));
+    expect(hybParsed.precision).toBe("q4-hybrid");
+    expect(hybParsed.activation).toBe("quick-gelu");
+    expect(hybParsed.layers[0]!.fc1W.kind).toBe("q8");
+    expect(hybParsed.layers[0]!.qW.kind).toBe("q4");
+
+    expect(() => parseTclpVisionBinary(new Uint8Array([0, 1, 2, 3]))).toThrow(/truncated/i);
+    expect(() => parseTclpVisionBinary(new Uint8Array(64))).toThrow(/invalid magic/i);
+
+    const rgba = new Uint8Array(4 * 4 * 4).fill(128);
+    const chw = preprocessRgbaToClipChw(rgba, 4, 4, 8);
+    expect(chw.length).toBe(3 * 8 * 8);
+    for (let i = 0; i < chw.length; i++) {
+      expect(Number.isFinite(chw[i])).toBe(true);
+    }
+  });
+
+  test("WebGpuTinyClipVisionEngine runs single-submit vision pass with zero leaks on mock GPUDevice", async () => {
+    const mock = createMockGpuDevice();
+    const engine = await WebGpuTinyClipVisionEngine.create(
+      mock.device,
+      buildSyntheticTclp({ precCode: 4, actCode: 0 }),
+    );
+    expect(engine.imageSize).toBe(8);
+    expect(engine.embeddingDim).toBe(12);
+    expect(engine.precision).toBe("q4-hybrid");
+
+    const persistentCount = mock.activeBuffers.size;
+    expect(persistentCount).toBeGreaterThan(50);
+
+    const rgba = new Uint8Array(8 * 8 * 4).fill(200);
+    const emb = await engine.encodeImageRgba(rgba, 8, 8);
+    expect(emb.length).toBe(12);
+    expect(mock.submitCount).toBe(1);
+    expect(mock.copyCount).toBe(1);
+    expect(mock.activeBuffers.size).toBe(persistentCount);
+
+    // Non-native resolution triggers bilinear resize seamlessly
+    const smallRgba = new Uint8Array(6 * 4 * 4).fill(90);
+    const emb2 = await engine.encodeImageRgba(smallRgba, 6, 4);
+    expect(emb2.length).toBe(12);
+    expect(mock.submitCount).toBe(2);
+    expect(mock.activeBuffers.size).toBe(persistentCount);
+
+    engine.dispose();
+    expect(mock.activeBuffers.size).toBe(0);
+    expect(mock.totalDestroyed).toBe(mock.totalCreated);
+    await expect(engine.encodeImageRgba(rgba, 8, 8)).rejects.toThrow(/disposed/i);
+  });
+
+  test("parseTclpVisionBinary & WebGpuTinyClipVisionEngine handle real TinyCLIP checkpoint on mock GPUDevice", async () => {
+    const candidates = [
+      resolve(import.meta.dir, "../../../../studio/public/models/tinyclip_vit8m_q4.tclip"),
+      "/Users/tchen/projects/mycode/rust/tensa-zoo/studio/public/models/tinyclip_vit8m_q4.tclip",
+    ];
+    const modelPath = candidates.find((p) => existsSync(p));
+    if (!modelPath) return;
+
+    const bytes = new Uint8Array(readFileSync(modelPath));
+    const parsed = parseTclpVisionBinary(bytes);
+    expect(parsed.imageSize).toBe(224);
+    expect(parsed.patchSize).toBe(16);
+    expect(parsed.projectionDim).toBe(512);
+    expect(parsed.visionNumLayers).toBeGreaterThan(0);
+
+    const mock = createMockGpuDevice();
+    const engine = await WebGpuTinyClipVisionEngine.create(mock.device, bytes);
+    const persistentCount = mock.activeBuffers.size;
+    const emb = await engine.encodeImageRgba(new Uint8Array(224 * 224 * 4), 224, 224);
+    expect(emb.length).toBe(512);
+    expect(mock.submitCount).toBe(1);
+    expect(mock.activeBuffers.size).toBe(persistentCount);
     engine.dispose();
     expect(mock.activeBuffers.size).toBe(0);
     expect(mock.totalDestroyed).toBe(mock.totalCreated);

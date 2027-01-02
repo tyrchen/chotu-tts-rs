@@ -25,6 +25,8 @@ const REQUIRED_CHECKPOINTS = [
   "modnet_i8.mnet",
   "realesrgan_general_x4v3_i8.esr",
   "depth_anything_v2_small_q4.dpt",
+  "tinyclip_vit8m_q4.tclip",
+  "smollm2_135m_instruct_q4.sllm",
 ] as const;
 
 const MIME_TYPES: Record<string, string> = {
@@ -40,6 +42,8 @@ const MIME_TYPES: Record<string, string> = {
   ".mnet": "application/octet-stream",
   ".esr": "application/octet-stream",
   ".dpt": "application/octet-stream",
+  ".tclip": "application/octet-stream",
+  ".sllm": "application/octet-stream",
   ".bin": "application/octet-stream",
 };
 
@@ -348,6 +352,8 @@ import * as rt from "/__rt__/index.js";
 import { ModnetMatter } from "/__models__/modnet/dist/index.js";
 import { RealEsrganUpscaler } from "/__models__/realesrgan/dist/index.js";
 import { DepthAnythingEstimator } from "/__models__/depth-anything/dist/index.js";
+import { TinyClip } from "/__models__/tinyclip/dist/index.js";
+import { SmolLm2 } from "/__models__/smollm2/dist/index.js";
 
 function logLine(msg) {
   console.log("[e2e]", msg);
@@ -626,6 +632,8 @@ window.__runAllE2E = async () => {
     ["REALESRGAN_WGSL_SHADERS", rt.REALESRGAN_WGSL_SHADERS],
     ["WEBGPU_Q4_WGSL_SHADERS", rt.WEBGPU_Q4_WGSL_SHADERS],
     ["WEBGPU_VIT_WGSL_SHADERS", rt.WEBGPU_VIT_WGSL_SHADERS],
+    ["WEBGPU_SMOLLM2_WGSL_SHADERS", rt.WEBGPU_SMOLLM2_WGSL_SHADERS],
+    ["WEBGPU_TINYCLIP_WGSL_SHADERS", rt.WEBGPU_TINYCLIP_WGSL_SHADERS],
   ];
 
   const shaderResults = [];
@@ -1153,6 +1161,194 @@ window.__runAllE2E = async () => {
     logLine("Depth Anything done: " + JSON.stringify(report.models.depthAnything));
   }
 
+  // 3d. TinyCLIP Vision Encoder (tinyclip_vit8m_q4.tclip, 224x224)
+  {
+    logLine("Running TinyCLIP Vision 224x224...");
+    const bytes = new Uint8Array(
+      await (await fetch("/__weights__/tinyclip_vit8m_q4.tclip")).arrayBuffer(),
+    );
+    const rgba = new Uint8Array(224 * 224 * 4);
+    for (let y = 0; y < 224; y++) {
+      for (let x = 0; x < 224; x++) {
+        const i = (y * 224 + x) * 4;
+        let r = 240, g = 240, b = 235;
+        if ((x - 112) * (x - 112) + (y - 122) * (y - 122) < 58 * 58) {
+          r = 205; g = 28; b = 28;
+        }
+        const ldx = (x - 128) / 22;
+        const ldy = (y - 56) / 10;
+        if (ldx * ldx + ldy * ldy < 1.0) {
+          r = 45; g = 155; b = 55;
+        }
+        rgba[i] = r; rgba[i + 1] = g; rgba[i + 2] = b; rgba[i + 3] = 255;
+      }
+    }
+
+    const wasmClip = await TinyClip.create({
+      backend: "wasm",
+      modelBytes: bytes,
+      wasmUrl: "/__models__/tinyclip/wasm/tinyclip_core_bg.wasm",
+      relaxedWasmUrl: "/__models__/tinyclip/wasm/tinyclip_core_relaxed_bg.wasm",
+    });
+    wasmClip.encodeImageRgba(rgba, 224, 224);
+    const wasmRes = wasmClip.encodeImageRgba(rgba, 224, 224);
+    const wasmBackend = wasmClip.backend;
+    wasmClip.dispose();
+
+    const { result: gpuData, errors } = await withErrorScopes(device, async () => {
+      const gpuVision = await rt.WebGpuTinyClipVisionEngine.create(device, bytes);
+      try {
+        const tCold0 = performance.now();
+        await gpuVision.encodeImageRgba(rgba, 224, 224);
+        const coldMs = performance.now() - tCold0;
+        const tWarm0 = performance.now();
+        const emb = await gpuVision.encodeImageRgba(rgba, 224, 224);
+        const warmMs = performance.now() - tWarm0;
+        return { emb, coldMs, warmMs };
+      } finally {
+        gpuVision.dispose();
+      }
+    });
+
+    const stats = compareFloatArrays(gpuData.emb, wasmRes.embedding);
+    let normSq = 0;
+    for (let i = 0; i < gpuData.emb.length; i++) normSq += gpuData.emb[i] * gpuData.emb[i];
+
+    // Verify high-level TinyClip SDK auto-selects WebGPU and encodeImageRgbaAsync matches
+    const autoClip = await TinyClip.create({
+      backend: "auto",
+      modelBytes: bytes,
+      wasmUrl: "/__models__/tinyclip/wasm/tinyclip_core_bg.wasm",
+      relaxedWasmUrl: "/__models__/tinyclip/wasm/tinyclip_core_relaxed_bg.wasm",
+    });
+    const sdkAutoBackend = autoClip.backend;
+    const sdkRes = await autoClip.encodeImageRgbaAsync(rgba, 224, 224);
+    autoClip.dispose();
+    const sdkStats = compareFloatArrays(sdkRes.embedding, gpuData.emb);
+
+    report.models.tinyclip = {
+      shape: "224x224->512d",
+      wasmBackend,
+      sdkAutoBackend,
+      sdkMatchCos: sdkStats.cosine,
+      wasmMs: Number(wasmRes.elapsedMs.toFixed(2)),
+      webgpuColdMs: Number(gpuData.coldMs.toFixed(2)),
+      webgpuMs: Number(gpuData.warmMs.toFixed(2)),
+      speedup: Number((wasmRes.elapsedMs / gpuData.warmMs).toFixed(2)),
+      l2Norm: Number(Math.sqrt(normSq).toFixed(5)),
+      ...stats,
+      gpuErrors: errors,
+    };
+    logLine("TinyCLIP done: " + JSON.stringify(report.models.tinyclip));
+  }
+
+  // 3e. SmolLM2-135M-Instruct Full WebGPU Decode vs WASM (smollm2_135m_instruct_q4.sllm)
+  {
+    logLine("Running SmolLM2-135M-Instruct WebGPU vs WASM...");
+    const bytes = new Uint8Array(
+      await (await fetch("/__weights__/smollm2_135m_instruct_q4.sllm")).arrayBuffer(),
+    );
+    const prompt = "What is the capital of France?";
+    const system = rt.DEFAULT_SMOLLM2_SYSTEM_PROMPT;
+
+    // WASM baseline
+    const wasmLlm = await SmolLm2.create({
+      backend: "wasm",
+      modelBytes: bytes,
+      wasmUrl: "/__models__/smollm2/wasm/smollm2_core_bg.wasm",
+      relaxedWasmUrl: "/__models__/smollm2/wasm/smollm2_core_relaxed_bg.wasm",
+    });
+    // Short warmup
+    await wasmLlm.chatStream("Hi", { maxNewTokens: 4, temperature: 0, topK: 1, seed: 42 });
+    const wasmChat = await wasmLlm.chatStream(prompt, {
+      system,
+      maxNewTokens: 32,
+      temperature: 0,
+      topK: 1,
+      seed: 42,
+    });
+    const wasmBackend = wasmLlm.backend;
+    wasmLlm.dispose();
+
+    // Real Metal-3 WebGPU decode engine under strict GPU error scopes
+    const { result: gpuData, errors } = await withErrorScopes(device, async () => {
+      const gpuLlm = await rt.WebGpuSmolLm2Engine.create(device, bytes, { maxSeqLen: 512 });
+      try {
+        // Warmup 4 tokens + reset (zero realloc)
+        await gpuLlm.chatStart(system, "Hi");
+        for (let i = 0; i < 4; i++) {
+          const t = await gpuLlm.generateNextToken(0, 1, 1, 0.5);
+          if (t === gpuLlm.eosTokenId || t === 0) break;
+        }
+        gpuLlm.reset();
+
+        const tPrefill0 = performance.now();
+        const promptIds = await gpuLlm.chatStart(system, prompt);
+        const prefillMs = performance.now() - tPrefill0;
+
+        const genIds = [];
+        const tDecode0 = performance.now();
+        for (let step = 0; step < 32; step++) {
+          const tok = await gpuLlm.generateNextToken(0, 1, 1, 0.5);
+          if (tok === gpuLlm.eosTokenId || tok === 0) break;
+          genIds.push(tok);
+        }
+        const decodeMs = performance.now() - tDecode0;
+        const reply = gpuLlm.decodeIds(genIds);
+        const tokPerSec = decodeMs > 0 ? (genIds.length * 1000) / decodeMs : 0;
+        return {
+          promptIdsCount: promptIds.length,
+          promptIdsMatchWasm:
+            promptIds.length === wasmChat.promptIds.length &&
+            Array.from(promptIds).every((v, idx) => v === wasmChat.promptIds[idx]),
+          generatedCount: genIds.length,
+          prefillMs,
+          decodeMs,
+          tokPerSec,
+          reply,
+        };
+      } finally {
+        gpuLlm.dispose();
+      }
+    });
+
+    // Also verify high-level SmolLm2 SDK auto-selects WebGPU and streams cleanly
+    const autoLlm = await SmolLm2.create({
+      backend: "auto",
+      modelBytes: bytes,
+      maxSeqLen: 512,
+    });
+    const sdkAutoBackend = autoLlm.backend;
+    const sdkChat = await autoLlm.chatStream(prompt, {
+      system,
+      maxNewTokens: 16,
+      temperature: 0,
+      topK: 1,
+      seed: 42,
+    });
+    autoLlm.dispose();
+
+    report.models.smollm2 = {
+      wasmBackend,
+      sdkAutoBackend,
+      sdkReply: sdkChat.reply,
+      wasmPrefillMs: Number(wasmChat.prefillMs.toFixed(2)),
+      wasmDecodeMs: Number(wasmChat.decodeMs.toFixed(2)),
+      wasmTokPerSec: Number(wasmChat.tokensPerSec.toFixed(2)),
+      wasmTokens: wasmChat.generatedIds.length,
+      wasmReply: wasmChat.reply,
+      webgpuPrefillMs: Number(gpuData.prefillMs.toFixed(2)),
+      webgpuDecodeMs: Number(gpuData.decodeMs.toFixed(2)),
+      webgpuTokPerSec: Number(gpuData.tokPerSec.toFixed(2)),
+      webgpuTokens: gpuData.generatedCount,
+      webgpuReply: gpuData.reply,
+      promptIdsMatchWasm: gpuData.promptIdsMatchWasm,
+      speedup: Number((gpuData.tokPerSec / Math.max(0.01, wasmChat.tokensPerSec)).toFixed(2)),
+      gpuErrors: errors,
+    };
+    logLine("SmolLM2 done: " + JSON.stringify(report.models.smollm2));
+  }
+
   report.uncapturedErrors = uncaptured;
   device.destroy();
   return report;
@@ -1238,6 +1434,41 @@ interface E2EReport {
       nonFinite: number;
       gpuErrors: string[];
     };
+    tinyclip?: {
+      shape: string;
+      wasmBackend: string;
+      sdkAutoBackend: string;
+      sdkMatchCos: number;
+      wasmMs: number;
+      webgpuColdMs: number;
+      webgpuMs: number;
+      speedup: number;
+      l2Norm: number;
+      nonFinite: number;
+      maxAbsErr: number;
+      mae: number;
+      cosine: number;
+      pearson: number;
+      gpuErrors: string[];
+    };
+    smollm2?: {
+      wasmBackend: string;
+      sdkAutoBackend: string;
+      sdkReply: string;
+      wasmPrefillMs: number;
+      wasmDecodeMs: number;
+      wasmTokPerSec: number;
+      wasmTokens: number;
+      wasmReply: string;
+      webgpuPrefillMs: number;
+      webgpuDecodeMs: number;
+      webgpuTokPerSec: number;
+      webgpuTokens: number;
+      webgpuReply: string;
+      promptIdsMatchWasm: boolean;
+      speedup: number;
+      gpuErrors: string[];
+    };
   };
   uncapturedErrors?: string[];
 }
@@ -1260,6 +1491,10 @@ async function main() {
     join(MODELS_ROOT, "realesrgan/web/wasm/realesrgan_core_bg.wasm"),
     join(MODELS_ROOT, "depth-anything/web/dist/index.js"),
     join(MODELS_ROOT, "depth-anything/web/wasm/depth_anything_core_bg.wasm"),
+    join(MODELS_ROOT, "tinyclip/web/dist/index.js"),
+    join(MODELS_ROOT, "tinyclip/web/wasm/tinyclip_core_bg.wasm"),
+    join(MODELS_ROOT, "smollm2/web/dist/index.js"),
+    join(MODELS_ROOT, "smollm2/web/wasm/smollm2_core_bg.wasm"),
     join(STUDIO_DIST, "index.html"),
   ]) {
     if (!existsSync(required)) {
@@ -1400,8 +1635,8 @@ async function main() {
       }
     }
     assert(
-      report.wgslAudit.totalShaders === 23,
-      `Expected 23 WGSL shaders audited, got ${report.wgslAudit.totalShaders}`,
+      report.wgslAudit.totalShaders === 29,
+      `Expected 29 WGSL shaders audited, got ${report.wgslAudit.totalShaders}`,
     );
     assert(
       report.wgslAudit.totalErrors === 0 && report.wgslAudit.failed.length === 0,
@@ -1453,6 +1688,35 @@ async function main() {
     assert(d!.nonFinite === 0, `DepthAnything non-finite values: ${d!.nonFinite}`);
     assert(d!.normPearson > 0.995, `DepthAnything normalized pearson ${d!.normPearson} <= 0.995`);
     assert(d!.normMae < 0.02, `DepthAnything normalized MAE ${d!.normMae} >= 0.02`);
+
+    const tc = report.models.tinyclip;
+    assert(Boolean(tc), "Missing TinyCLIP result");
+    console.log(
+      `  TinyCLIP (${tc!.shape}):  WASM(${tc!.wasmBackend})=${tc!.wasmMs}ms vs WebGPU=${tc!.webgpuMs}ms (cold=${tc!.webgpuColdMs}ms, ${tc!.speedup}x) | cos=${tc!.cosine.toFixed(6)} mae=${tc!.mae.toFixed(5)} l2Norm=${tc!.l2Norm} gpuErrors=${tc!.gpuErrors.length}`,
+    );
+    assert(tc!.gpuErrors.length === 0, `TinyCLIP GPU errors: ${tc!.gpuErrors.join("; ")}`);
+    assert(tc!.nonFinite === 0, `TinyCLIP non-finite values: ${tc!.nonFinite}`);
+    assert(Math.abs(tc!.l2Norm - 1.0) < 1e-3, `TinyCLIP L2 norm ${tc!.l2Norm} not unit`);
+    assert(tc!.cosine > 0.99, `TinyCLIP cosine ${tc!.cosine} <= 0.99`);
+    assert(tc!.sdkAutoBackend === "webgpu", `TinyClip auto backend expected 'webgpu', got ${tc!.sdkAutoBackend}`);
+    assert(tc!.sdkMatchCos > 0.9999, `TinyClip SDK WebGPU mismatch: cos=${tc!.sdkMatchCos}`);
+
+    const sm = report.models.smollm2;
+    assert(Boolean(sm), "Missing SmolLM2 result");
+    console.log(
+      `  SmolLM2-135M (30L Q4):        WASM(${sm!.wasmBackend})=${sm!.wasmTokPerSec} tok/s (prefill=${sm!.wasmPrefillMs}ms) vs WebGPU=${sm!.webgpuTokPerSec} tok/s (prefill=${sm!.webgpuPrefillMs}ms, ${sm!.speedup}x) | promptMatch=${sm!.promptIdsMatchWasm} sdk=${sm!.sdkAutoBackend} gpuErrors=${sm!.gpuErrors.length}`,
+    );
+    console.log(`    WebGPU reply: ${JSON.stringify(sm!.webgpuReply)}`);
+    console.log(`    WASM reply:   ${JSON.stringify(sm!.wasmReply)}`);
+    assert(sm!.gpuErrors.length === 0, `SmolLM2 GPU errors: ${sm!.gpuErrors.join("; ")}`);
+    assert(sm!.promptIdsMatchWasm, "SmolLM2 TS tokenizer promptIds diverged from WASM tokenizer");
+    assert(sm!.sdkAutoBackend === "webgpu", `SmolLm2 auto backend expected 'webgpu', got ${sm!.sdkAutoBackend}`);
+    assert(sm!.sdkReply.includes("Paris"), `SmolLm2 SDK WebGPU reply missing 'Paris': ${JSON.stringify(sm!.sdkReply)}`);
+    assert(sm!.webgpuTokens > 0, "SmolLM2 WebGPU generated 0 tokens");
+    assert(
+      sm!.webgpuReply.includes("Paris"),
+      `SmolLM2 WebGPU reply did not contain 'Paris': ${JSON.stringify(sm!.webgpuReply)}`,
+    );
 
     assert(
       !report.uncapturedErrors || report.uncapturedErrors.length === 0,

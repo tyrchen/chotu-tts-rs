@@ -1,20 +1,31 @@
 import {
+  WebGpuTinyClipVisionEngine,
   assertNotDisposed,
   initZooWasm,
   isRelaxedSimdEnabled,
   isSimdEnabled,
+  resolveModelBytes,
   resolveOptimalWasmUrl,
   selectWasmVariant,
   toUint8Array,
   type WasmSource,
 } from "tensa-zoo-rt-web";
 
-export { isRelaxedSimdEnabled, isSimdEnabled, resolveOptimalWasmUrl, selectWasmVariant };
+export {
+  WebGpuTinyClipVisionEngine,
+  isRelaxedSimdEnabled,
+  isSimdEnabled,
+  resolveOptimalWasmUrl,
+  selectWasmVariant,
+};
 
-export type ActiveTinyClipBackend = "wasm-relaxed-simd" | "wasm-simd128";
+export type TinyClipBackendPreference = "auto" | "webgpu" | "wasm";
+export type ActiveTinyClipBackend = "webgpu" | "wasm-relaxed-simd" | "wasm-simd128";
 export type WasmInput = WasmSource;
 
 export interface TinyClipOptions {
+  /** Vision encoder backend preference (`"auto"` tries WebGPU -> Relaxed-SIMD -> SIMD128). */
+  backend?: TinyClipBackendPreference;
   /** Pre-loaded `.tclip` (`TCLP` v1) binary blob (skips `fetch`). */
   modelBytes?: Uint8Array | ArrayBuffer;
   /** Explicit URL to a `.tclip` checkpoint. */
@@ -91,10 +102,16 @@ interface WasmTinyClipModule {
 /**
  * High-level browser/Bun SDK for `wkcn/TinyCLIP-ViT-8M-16-Text-3M-YFCC15M`
  * vision-language zero-shot image classification and text-image retrieval.
+ *
+ * Supports tiered vision acceleration: WebGPU Compute (`WebGpuTinyClipVisionEngine` via
+ * `encodeImageRgbaAsync` / `zeroShotClassifyRgbaAsync`) -> WASM Relaxed-SIMD -> WASM SIMD128,
+ * with ultra-fast sub-millisecond WASM text encoding.
  */
 export class TinyClip {
   private handle: WasmTinyClipHandle;
   private mod: WasmTinyClipModule;
+  private webgpuVision: WebGpuTinyClipVisionEngine | null;
+  private readonly wasmBackend: "wasm-relaxed-simd" | "wasm-simd128";
   private disposed = false;
   public readonly embeddingDim: number;
   public readonly imageSize: number;
@@ -105,20 +122,34 @@ export class TinyClip {
   private constructor(
     handle: WasmTinyClipHandle,
     mod: WasmTinyClipModule,
-    backend: ActiveTinyClipBackend,
+    webgpuVision: WebGpuTinyClipVisionEngine | null,
+    wasmBackend: "wasm-relaxed-simd" | "wasm-simd128",
     capabilities: Record<string, unknown>,
   ) {
     this.handle = handle;
     this.mod = mod;
+    this.webgpuVision = webgpuVision;
+    this.wasmBackend = wasmBackend;
     this.embeddingDim = handle.embedding_dim;
     this.imageSize = handle.image_size;
     this.logitScale = handle.logit_scale;
-    this.backend = backend;
+    this.backend = webgpuVision ? "webgpu" : wasmBackend;
     this.capabilities = capabilities;
   }
 
-  /** Initializes WASM (auto-selecting `+relaxed-simd` when supported) and loads `.tclip` weights. */
+  /**
+   * Initializes WASM (auto-selecting `+relaxed-simd` when supported) and optionally
+   * `WebGpuTinyClipVisionEngine` when `backend` is `"auto"` or `"webgpu"` and `navigator.gpu`
+   * is available, loading `.tclip` weights once.
+   */
   static async create(options: TinyClipOptions = {}): Promise<TinyClip> {
+    const bytes = await resolveModelBytes({
+      modelBytes: options.modelBytes,
+      modelUrl: options.modelUrl,
+      assetBaseUrl: options.assetBaseUrl,
+      defaultModelFile: "tinyclip_vit8m_q4.tclip",
+    });
+
     const { handle, mod, backend, capabilities } = await initZooWasm<
       WasmTinyClipModule,
       WasmTinyClipHandle
@@ -127,15 +158,26 @@ export class TinyClip {
         import("../wasm/tinyclip_core.js" as string) as Promise<WasmTinyClipModule>,
       wasmUrl: options.wasmUrl,
       relaxedWasmUrl: options.relaxedWasmUrl,
-      modelBytes: options.modelBytes,
-      modelUrl: options.modelUrl,
-      assetBaseUrl: options.assetBaseUrl,
-      defaultModelFile: "tinyclip_vit8m_q4.tclip",
-      instantiate: (m, bytes) => new m.WasmTinyClip(bytes),
+      modelBytes: bytes,
+      instantiate: (m, b) => new m.WasmTinyClip(b),
     });
-    const activeBackend: ActiveTinyClipBackend =
+    const wasmTier: "wasm-relaxed-simd" | "wasm-simd128" =
       backend === "wasm-relaxed-simd" ? "wasm-relaxed-simd" : "wasm-simd128";
-    return new TinyClip(handle, mod, activeBackend, capabilities);
+
+    const pref = options.backend ?? "auto";
+    let webgpuVision: WebGpuTinyClipVisionEngine | null = null;
+    if (pref === "auto" || pref === "webgpu") {
+      webgpuVision = await WebGpuTinyClipVisionEngine.create(bytes);
+      if (!webgpuVision && pref === "webgpu") {
+        handle.free();
+        throw new Error("WebGPU backend requested, but navigator.gpu is unavailable");
+      }
+    }
+
+    return new TinyClip(handle, mod, webgpuVision, wasmTier, {
+      ...capabilities,
+      webgpu: webgpuVision !== null,
+    });
   }
 
   /** Tokenizes UTF-8 text into CLIP BPE token IDs (`[SOT] ... [EOT]`). */
@@ -144,7 +186,10 @@ export class TinyClip {
     return this.handle.tokenize(text);
   }
 
-  /** Encodes an RGBA image (`width * height * 4` bytes) into a 512-dim L2-normalized embedding. */
+  /**
+   * Synchronously encodes an RGBA image (`width * height * 4` bytes) into a 512-dim
+   * L2-normalized embedding on WASM CPU. Use {@link encodeImageRgbaAsync} for WebGPU acceleration.
+   */
   encodeImageRgba(
     rgba: Uint8Array | Uint8ClampedArray,
     width: number,
@@ -154,7 +199,26 @@ export class TinyClip {
     const t0 = performance.now();
     const embedding = this.handle.encode_image_rgba(toUint8Array(rgba), width, height);
     const elapsedMs = performance.now() - t0;
-    return { embedding, elapsedMs, backend: this.backend };
+    return { embedding, elapsedMs, backend: this.wasmBackend };
+  }
+
+  /**
+   * Unified async image encoder running on WebGPU (`WebGpuTinyClipVisionEngine`) when active
+   * and transparently falling back to WASM SIMD128 / Relaxed-SIMD otherwise.
+   */
+  async encodeImageRgbaAsync(
+    rgba: Uint8Array | Uint8ClampedArray,
+    width: number,
+    height: number,
+  ): Promise<ImageEncodeResult> {
+    assertNotDisposed(this.disposed, "TinyClip");
+    if (this.webgpuVision) {
+      const t0 = performance.now();
+      const embedding = await this.webgpuVision.encodeImageRgba(rgba, width, height);
+      const elapsedMs = performance.now() - t0;
+      return { embedding, elapsedMs, backend: "webgpu" };
+    }
+    return this.encodeImageRgba(rgba, width, height);
   }
 
   /** Encodes UTF-8 text into a 512-dim L2-normalized joint embedding. */
@@ -164,7 +228,7 @@ export class TinyClip {
     const t0 = performance.now();
     const embedding = this.handle.encode_text(text);
     const elapsedMs = performance.now() - t0;
-    return { embedding, tokenCount, elapsedMs, backend: this.backend };
+    return { embedding, tokenCount, elapsedMs, backend: this.wasmBackend };
   }
 
   /** Computes cosine similarity between two L2-normalized embeddings. */
@@ -172,19 +236,11 @@ export class TinyClip {
     return this.mod.WasmTinyClip.cosine_similarity(a, b);
   }
 
-  /**
-   * Performs zero-shot image classification over `labels` using the learned CLIP temperature.
-   * Returns both original-order softmax probabilities and descending-probability ranked entries.
-   */
-  zeroShotClassifyRgba(
-    rgba: Uint8Array | Uint8ClampedArray,
-    width: number,
-    height: number,
+  private rankLabelsFromImageEmbedding(
+    imgRes: ImageEncodeResult,
     labels: readonly string[],
   ): ZeroShotResult {
-    assertNotDisposed(this.disposed, "TinyClip");
     const cleanLabels = labels.map((l) => l.trim()).filter((l) => l.length > 0);
-    const imgRes = this.encodeImageRgba(rgba, width, height);
     const t0 = performance.now();
     const textEmbeddings = cleanLabels.map((l) => this.handle.encode_text(l));
     const similarities = textEmbeddings.map((te) =>
@@ -211,8 +267,37 @@ export class TinyClip {
       imageElapsedMs: imgRes.elapsedMs,
       textElapsedMs,
       totalElapsedMs: imgRes.elapsedMs + textElapsedMs,
-      backend: this.backend,
+      backend: imgRes.backend,
     };
+  }
+
+  /**
+   * Synchronously performs zero-shot image classification on WASM CPU over `labels`.
+   */
+  zeroShotClassifyRgba(
+    rgba: Uint8Array | Uint8ClampedArray,
+    width: number,
+    height: number,
+    labels: readonly string[],
+  ): ZeroShotResult {
+    assertNotDisposed(this.disposed, "TinyClip");
+    const imgRes = this.encodeImageRgba(rgba, width, height);
+    return this.rankLabelsFromImageEmbedding(imgRes, labels);
+  }
+
+  /**
+   * Performs zero-shot image classification using WebGPU vision encoding when available
+   * (transparently falling back to WASM otherwise).
+   */
+  async zeroShotClassifyRgbaAsync(
+    rgba: Uint8Array | Uint8ClampedArray,
+    width: number,
+    height: number,
+    labels: readonly string[],
+  ): Promise<ZeroShotResult> {
+    assertNotDisposed(this.disposed, "TinyClip");
+    const imgRes = await this.encodeImageRgbaAsync(rgba, width, height);
+    return this.rankLabelsFromImageEmbedding(imgRes, labels);
   }
 
   /**
@@ -244,10 +329,11 @@ export class TinyClip {
     return { ranked, probabilities, elapsedMs };
   }
 
-  /** Releases underlying WASM memory. */
+  /** Releases underlying GPU and WASM memory. */
   dispose(): void {
     if (this.disposed) return;
     this.disposed = true;
+    this.webgpuVision?.dispose();
     this.handle.free();
   }
 }

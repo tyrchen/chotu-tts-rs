@@ -33,7 +33,17 @@ describe("SmolLM2-135M-Instruct WASM Chat LLM (Q4 4-Row Packed SDOT + GQA)", () 
       ? new Uint8Array(readFileSync(RELAXED_WASM))
       : undefined;
 
+    await expect(
+      SmolLm2.create({
+        backend: "webgpu",
+        wasmUrl: simdBytes,
+        relaxedWasmUrl: relaxedBytes,
+        modelBytes,
+      }),
+    ).rejects.toThrow(/WebGPU/i);
+
     const llm = await SmolLm2.create({
+      backend: "auto",
       wasmUrl: simdBytes,
       relaxedWasmUrl: relaxedBytes,
       modelBytes,

@@ -135,6 +135,35 @@ export {
   type ParsedDptResUnit,
 } from "./webgpu-vit";
 export {
+  DEFAULT_SMOLLM2_SYSTEM_PROMPT,
+  SllmByteBpeTokenizer,
+  WEBGPU_SMOLLM2_WGSL_SHADERS,
+  WGSL_ADD_INPLACE_F32,
+  WGSL_GQA_DECODE_F32,
+  WGSL_Q4_EMBED_LOOKUP_F32,
+  WGSL_ROPE_KV_WRITE_F32,
+  WebGpuSmolLm2Engine,
+  parseSllmBinary,
+  sampleTopKTopP,
+  type ParsedSllmLayer,
+  type ParsedSllmQ4Matrix,
+  type ParsedSllmWeights,
+  type WebGpuSmolLm2Options,
+} from "./webgpu-smollm2";
+export {
+  WEBGPU_TINYCLIP_WGSL_SHADERS,
+  WGSL_L2_NORMALIZE_F32,
+  WGSL_QUICK_GELU_F32,
+  WebGpuTinyClipVisionEngine,
+  parseTclpVisionBinary,
+  preprocessRgbaToClipChw,
+  type ParsedTclpQuantMatrix,
+  type ParsedTclpVisionLayer,
+  type ParsedTclpVisionWeights,
+  type TinyClipActivation,
+  type TinyClipPrecision,
+} from "./webgpu-tinyclip";
+export {
   ShardedWasmExecutor,
   isCrossOriginIsolated,
   registerCoiServiceWorker,
