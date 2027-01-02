@@ -6,11 +6,9 @@
 
 use tensa_zoo_rt::BinaryReader;
 use tensa_zoo_rt::attn::{MhaSdpaParams, fill_t5_rel_pos_bias_f32, sdpa_mha_strided_f32};
+use tensa_zoo_rt::nn::Q4Linear;
 use tensa_zoo_rt::norm::{rms_norm_inplace, rms_norm_into};
-use tensa_zoo_rt::quant::{
-    QuantizedActivationsI8, linear_q4_group_batch, linear_q4_group_batch_prequant,
-    linear_q4_group_vec, prepare_q4_activations_i8,
-};
+use tensa_zoo_rt::quant::{QuantizedActivationsI8, prepare_q4_activations_i8};
 use tensa_zoo_rt::simd::{add_slice_f32, linear_batch, linear_vec, relu_inplace};
 
 const MAGIC: &[u8; 4] = b"CBLT";
@@ -20,107 +18,13 @@ const INSTANCE_NORM_EPS: f32 = 1e-5;
 const MASK_NEG_INF: f32 = -1e9;
 
 #[derive(Debug, Clone)]
-struct Q4Matrix {
-    rows: usize,
-    cols: usize,
-    scales: Vec<f32>,
-    packed: Vec<u8>,
-}
-
-impl Q4Matrix {
-    fn from_reader(
-        r: &mut BinaryReader<'_>,
-        rows: usize,
-        cols: usize,
-    ) -> Result<Self, &'static str> {
-        if cols == 0 || !cols.is_multiple_of(2) {
-            return Err("cbolt: q4 cols must be positive even");
-        }
-        let groups_per_row = cols.div_ceil(Q4_GROUP_SIZE);
-        let scale_len = rows
-            .checked_mul(groups_per_row)
-            .ok_or("cbolt: q4 scale size overflow")?;
-        let scales = r.vec_f16_as_f32(scale_len)?;
-        let packed_len = rows
-            .checked_mul(cols / 2)
-            .ok_or("cbolt: q4 packed size overflow")?;
-        let packed = r.take(packed_len)?.to_vec();
-        Ok(Self {
-            rows,
-            cols,
-            scales,
-            packed,
-        })
-    }
-
-    fn linear_vec(&self, x: &[f32], bias: Option<&[f32]>, out: &mut [f32]) {
-        linear_q4_group_vec(
-            x,
-            self.cols,
-            &self.packed,
-            &self.scales,
-            Q4_GROUP_SIZE,
-            self.rows,
-            bias,
-            out,
-        );
-    }
-
-    fn linear_batch(
-        &self,
-        x: &[f32],
-        seq_len: usize,
-        bias: Option<&[f32]>,
-        out: &mut [f32],
-        scratch: &mut Vec<f32>,
-    ) {
-        linear_q4_group_batch(
-            x,
-            self.cols,
-            seq_len,
-            self.cols,
-            &self.packed,
-            &self.scales,
-            Q4_GROUP_SIZE,
-            self.rows,
-            bias,
-            out,
-            false,
-            scratch,
-        );
-    }
-
-    fn linear_batch_prequant(
-        &self,
-        x: &[f32],
-        xq: &QuantizedActivationsI8,
-        bias: Option<&[f32]>,
-        out: &mut [f32],
-        scratch: &mut Vec<f32>,
-    ) {
-        linear_q4_group_batch_prequant(
-            x,
-            self.cols,
-            xq,
-            &self.packed,
-            &self.scales,
-            self.rows,
-            bias,
-            out,
-            false,
-            scratch,
-        );
-    }
-}
-
-#[derive(Debug, Clone)]
 enum OutputWeight {
     F32 {
         rows: usize,
         cols: usize,
         data: Vec<f32>,
     },
-    Q4(Q4Matrix),
+    Q4(Q4Linear),
 }
 
 impl OutputWeight {
@@ -131,7 +35,13 @@ impl OutputWeight {
         cols: usize,
     ) -> Result<Self, &'static str> {
         if is_q4 {
-            Ok(Self::Q4(Q4Matrix::from_reader(r, rows, cols)?))
+            Ok(Self::Q4(Q4Linear::from_reader(
+                r,
+                rows,
+                cols,
+                Q4_GROUP_SIZE,
+                false,
+            )?))
         } else {
             let n = rows.checked_mul(cols).ok_or("cbolt: f16 matrix overflow")?;
             let data = r.vec_f16_as_f32(n)?;
@@ -154,30 +64,30 @@ impl OutputWeight {
 #[derive(Debug, Clone)]
 struct EncoderBlock {
     self_attn_ln: Vec<f32>,
-    q: Q4Matrix,
-    k: Q4Matrix,
-    v: Q4Matrix,
-    o: Q4Matrix,
+    q: Q4Linear,
+    k: Q4Linear,
+    v: Q4Linear,
+    o: Q4Linear,
     ff_ln: Vec<f32>,
-    wi: Q4Matrix,
-    wo: Q4Matrix,
+    wi: Q4Linear,
+    wo: Q4Linear,
 }
 
 #[derive(Debug, Clone)]
 struct DecoderBlock {
     self_attn_ln: Vec<f32>,
-    self_q: Q4Matrix,
-    self_k: Q4Matrix,
-    self_v: Q4Matrix,
-    self_o: Q4Matrix,
+    self_q: Q4Linear,
+    self_k: Q4Linear,
+    self_v: Q4Linear,
+    self_o: Q4Linear,
     cross_attn_ln: Vec<f32>,
-    cross_q: Q4Matrix,
-    cross_k: Q4Matrix,
-    cross_v: Q4Matrix,
-    cross_o: Q4Matrix,
+    cross_q: Q4Linear,
+    cross_k: Q4Linear,
+    cross_v: Q4Linear,
+    cross_o: Q4Linear,
     ff_ln: Vec<f32>,
-    wi: Q4Matrix,
-    wo: Q4Matrix,
+    wi: Q4Linear,
+    wo: Q4Linear,
 }
 
 /// Pure-Rust `amazon/chronos-bolt-tiny` zero-shot probabilistic time-series forecasting engine.
@@ -201,7 +111,7 @@ pub struct ChronosBoltEngine {
     // Input patch embedding ResidualBlock
     in_hidden_w: Vec<f32>,
     in_hidden_b: Vec<f32>,
-    in_output_w: Q4Matrix,
+    in_output_w: Q4Linear,
     in_output_b: Vec<f32>,
     in_residual_w: Vec<f32>,
     in_residual_b: Vec<f32>,
@@ -282,7 +192,7 @@ impl ChronosBoltEngine {
         let patch_in_dim = patch_size * 2;
         let in_hidden_w = r.vec_f16_as_f32(d_ff * patch_in_dim)?;
         let in_hidden_b = r.vec_f32(d_ff)?;
-        let in_output_w = Q4Matrix::from_reader(&mut r, d_model, d_ff)?;
+        let in_output_w = Q4Linear::from_reader(&mut r, d_model, d_ff, Q4_GROUP_SIZE, false)?;
         let in_output_b = r.vec_f32(d_model)?;
         let in_residual_w = r.vec_f16_as_f32(d_model * patch_in_dim)?;
         let in_residual_b = r.vec_f32(d_model)?;
@@ -291,13 +201,13 @@ impl ChronosBoltEngine {
         let mut enc_blocks = Vec::with_capacity(num_enc_layers);
         for _ in 0..num_enc_layers {
             let self_attn_ln = r.vec_f32(d_model)?;
-            let q = Q4Matrix::from_reader(&mut r, d_model, d_model)?;
-            let k = Q4Matrix::from_reader(&mut r, d_model, d_model)?;
-            let v = Q4Matrix::from_reader(&mut r, d_model, d_model)?;
-            let o = Q4Matrix::from_reader(&mut r, d_model, d_model)?;
+            let q = Q4Linear::from_reader(&mut r, d_model, d_model, Q4_GROUP_SIZE, false)?;
+            let k = Q4Linear::from_reader(&mut r, d_model, d_model, Q4_GROUP_SIZE, false)?;
+            let v = Q4Linear::from_reader(&mut r, d_model, d_model, Q4_GROUP_SIZE, false)?;
+            let o = Q4Linear::from_reader(&mut r, d_model, d_model, Q4_GROUP_SIZE, false)?;
             let ff_ln = r.vec_f32(d_model)?;
-            let wi = Q4Matrix::from_reader(&mut r, d_ff, d_model)?;
-            let wo = Q4Matrix::from_reader(&mut r, d_model, d_ff)?;
+            let wi = Q4Linear::from_reader(&mut r, d_ff, d_model, Q4_GROUP_SIZE, false)?;
+            let wo = Q4Linear::from_reader(&mut r, d_model, d_ff, Q4_GROUP_SIZE, false)?;
             enc_blocks.push(EncoderBlock {
                 self_attn_ln,
                 q,
@@ -315,18 +225,18 @@ impl ChronosBoltEngine {
         let mut dec_blocks = Vec::with_capacity(num_dec_layers);
         for _ in 0..num_dec_layers {
             let self_attn_ln = r.vec_f32(d_model)?;
-            let self_q = Q4Matrix::from_reader(&mut r, d_model, d_model)?;
-            let self_k = Q4Matrix::from_reader(&mut r, d_model, d_model)?;
-            let self_v = Q4Matrix::from_reader(&mut r, d_model, d_model)?;
-            let self_o = Q4Matrix::from_reader(&mut r, d_model, d_model)?;
+            let self_q = Q4Linear::from_reader(&mut r, d_model, d_model, Q4_GROUP_SIZE, false)?;
+            let self_k = Q4Linear::from_reader(&mut r, d_model, d_model, Q4_GROUP_SIZE, false)?;
+            let self_v = Q4Linear::from_reader(&mut r, d_model, d_model, Q4_GROUP_SIZE, false)?;
+            let self_o = Q4Linear::from_reader(&mut r, d_model, d_model, Q4_GROUP_SIZE, false)?;
             let cross_attn_ln = r.vec_f32(d_model)?;
-            let cross_q = Q4Matrix::from_reader(&mut r, d_model, d_model)?;
-            let cross_k = Q4Matrix::from_reader(&mut r, d_model, d_model)?;
-            let cross_v = Q4Matrix::from_reader(&mut r, d_model, d_model)?;
-            let cross_o = Q4Matrix::from_reader(&mut r, d_model, d_model)?;
+            let cross_q = Q4Linear::from_reader(&mut r, d_model, d_model, Q4_GROUP_SIZE, false)?;
+            let cross_k = Q4Linear::from_reader(&mut r, d_model, d_model, Q4_GROUP_SIZE, false)?;
+            let cross_v = Q4Linear::from_reader(&mut r, d_model, d_model, Q4_GROUP_SIZE, false)?;
+            let cross_o = Q4Linear::from_reader(&mut r, d_model, d_model, Q4_GROUP_SIZE, false)?;
             let ff_ln = r.vec_f32(d_model)?;
-            let wi = Q4Matrix::from_reader(&mut r, d_ff, d_model)?;
-            let wo = Q4Matrix::from_reader(&mut r, d_model, d_ff)?;
+            let wi = Q4Linear::from_reader(&mut r, d_ff, d_model, Q4_GROUP_SIZE, false)?;
+            let wo = Q4Linear::from_reader(&mut r, d_model, d_ff, Q4_GROUP_SIZE, false)?;
             dec_blocks.push(DecoderBlock {
                 self_attn_ln,
                 self_q,

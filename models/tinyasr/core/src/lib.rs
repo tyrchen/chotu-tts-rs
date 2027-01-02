@@ -1874,4 +1874,93 @@ mod tests {
         assert!(stream.tokens().is_empty());
         Ok(())
     }
+
+    #[test]
+    fn real_checkpoints_parity() -> Result<(), String> {
+        if cfg!(debug_assertions) {
+            return Ok(());
+        }
+        let manifest_dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
+        let wav_candidates = [
+            manifest_dir.join("../../../studio/public/samples/zh_demo.wav"),
+            manifest_dir.join("../../../../tensa-zoo/studio/public/samples/zh_demo.wav"),
+        ];
+        let Some(wav_path) = wav_candidates.into_iter().find(|p| p.exists()) else {
+            return Ok(());
+        };
+        let wav = std::fs::read(&wav_path).map_err(|e| e.to_string())?;
+        let pcm: Vec<f32> = wav[44..]
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .map(|&c| f32::from(i16::from_le_bytes(c)) / 32768.0)
+            .collect();
+
+        let expected_ids = vec![
+            3u32, 140, 419, 873, 129, 389, 42, 64, 261, 398, 449, 1673, 1262, 716, 463, 43,
+        ];
+        let cases: [(&str, [u32; 16], f64, f64); 2] = [
+            (
+                "tinyasr_zh_mixed23b.tzf",
+                [
+                    8, 12, 24, 32, 36, 48, 56, 64, 72, 84, 88, 92, 100, 104, 108, 111,
+                ],
+                -0.137_753,
+                -1.473_143,
+            ),
+            (
+                "tinyasr_zh_rvq3b.tzf",
+                [
+                    8, 12, 24, 32, 40, 48, 56, 64, 72, 84, 88, 92, 100, 104, 108, 111,
+                ],
+                -0.127_764,
+                -0.493_925,
+            ),
+        ];
+
+        for (name, exp_frames, exp_g_logp, exp_b_logp) in cases {
+            let ckpt_candidates = [
+                manifest_dir.join(format!("../../../studio/public/models/{name}")),
+                manifest_dir.join(format!("../../../../tensa-zoo/studio/public/models/{name}")),
+            ];
+            let Some(ckpt_path) = ckpt_candidates.into_iter().find(|p| p.exists()) else {
+                continue;
+            };
+            let bytes = std::fs::read(&ckpt_path).map_err(|e| e.to_string())?;
+            let engine = TinyAsrEngine::from_bytes(&bytes)?;
+            let greedy = engine.transcribe(&pcm, &AsrDecodeOptions::default());
+            assert_eq!(greedy.num_encoder_frames, 112);
+            assert_eq!(greedy.text, "今天天气非常好，我们一起去公园散步吧。");
+            let ids_g: Vec<u32> = greedy.tokens.iter().map(|t| t.id).collect();
+            let frames_g: Vec<u32> = greedy.tokens.iter().map(|t| t.frame).collect();
+            let logp_g: f64 = greedy.tokens.iter().map(|t| f64::from(t.logp)).sum();
+            assert_eq!(ids_g, expected_ids, "{name} greedy token ids mismatch");
+            assert_eq!(
+                frames_g,
+                exp_frames.as_slice(),
+                "{name} greedy frames mismatch"
+            );
+            assert!(
+                (logp_g - exp_g_logp).abs() < 1e-3,
+                "{name} greedy logp drift: got {logp_g:.6} vs {exp_g_logp:.6}"
+            );
+
+            let beam = engine.transcribe(
+                &pcm,
+                &AsrDecodeOptions {
+                    beam_size: 4,
+                    ..AsrDecodeOptions::default()
+                },
+            );
+            assert_eq!(beam.text, "今天天气非常好，我们一起去公园散步吧。");
+            let ids_b: Vec<u32> = beam.tokens.iter().map(|t| t.id).collect();
+            let logp_b: f64 = beam.tokens.iter().map(|t| f64::from(t.logp)).sum();
+            assert_eq!(ids_b, expected_ids, "{name} beam token ids mismatch");
+            assert!(
+                (logp_b - exp_b_logp).abs() < 1e-3,
+                "{name} beam logp drift: got {logp_b:.6} vs {exp_b_logp:.6}"
+            );
+        }
+        Ok(())
+    }
 }

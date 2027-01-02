@@ -7,10 +7,9 @@
 use tensa_zoo_rt::BinaryReader;
 use tensa_zoo_rt::attn::{MhaSdpaParams, sdpa_mha_strided_f32};
 use tensa_zoo_rt::conv::{Conv2dParams, conv2d_f32};
+use tensa_zoo_rt::nn::Q4Linear;
 use tensa_zoo_rt::quant::{
-    QuantizedActivationsI8, dequant_row_q4_group, linear_q4_group_batch,
-    linear_q4_group_batch_prequant, linear_q8_per_channel_batch_with_scratch,
-    prepare_q4_activations_i8,
+    QuantizedActivationsI8, linear_q8_per_channel_batch_with_scratch, prepare_q4_activations_i8,
 };
 use tensa_zoo_rt::simd::{
     add_slice_f32, dot_f32, gelu_exact_inplace, l2_normalize_inplace, layer_norm_inplace,
@@ -38,99 +37,6 @@ pub enum ClipActivation {
     QuickGelu = 1,
 }
 
-#[derive(Debug, Clone)]
-struct Q4Matrix {
-    rows: usize,
-    cols: usize,
-    scales: Vec<f32>,
-    packed: Vec<u8>,
-}
-
-impl Q4Matrix {
-    fn from_reader(
-        r: &mut BinaryReader<'_>,
-        rows: usize,
-        cols: usize,
-    ) -> Result<Self, &'static str> {
-        if !cols.is_multiple_of(2) {
-            return Err("tclip: q4 cols must be even");
-        }
-        let groups_per_row = cols.div_ceil(Q4_GROUP_SIZE);
-        let scale_len = rows
-            .checked_mul(groups_per_row)
-            .ok_or("tclip: q4 scale overflow")?;
-        let scales = r.vec_f16_as_f32(scale_len)?;
-        let byte_len = rows
-            .checked_mul(cols / 2)
-            .ok_or("tclip: q4 byte overflow")?;
-        let packed = r.take(byte_len)?.to_vec();
-        Ok(Self {
-            rows,
-            cols,
-            scales,
-            packed,
-        })
-    }
-
-    fn dequant_row_into(&self, row: usize, dst: &mut [f32]) {
-        let groups_per_row = self.cols.div_ceil(Q4_GROUP_SIZE);
-        let half_cols = self.cols / 2;
-        dequant_row_q4_group(
-            &self.packed[row * half_cols..(row + 1) * half_cols],
-            &self.scales[row * groups_per_row..(row + 1) * groups_per_row],
-            self.cols,
-            Q4_GROUP_SIZE,
-            dst,
-        );
-    }
-
-    fn linear_batch(
-        &self,
-        x: &[f32],
-        seq_len: usize,
-        bias: &[f32],
-        out: &mut [f32],
-        scratch: &mut Vec<f32>,
-    ) {
-        linear_q4_group_batch(
-            x,
-            self.cols,
-            seq_len,
-            self.cols,
-            &self.packed,
-            &self.scales,
-            Q4_GROUP_SIZE,
-            self.rows,
-            Some(bias),
-            out,
-            false,
-            scratch,
-        );
-    }
-
-    fn linear_batch_prequant(
-        &self,
-        x: &[f32],
-        xq: &QuantizedActivationsI8,
-        bias: &[f32],
-        out: &mut [f32],
-        scratch: &mut Vec<f32>,
-    ) {
-        linear_q4_group_batch_prequant(
-            x,
-            self.cols,
-            xq,
-            &self.packed,
-            &self.scales,
-            self.rows,
-            Some(bias),
-            out,
-            false,
-            scratch,
-        );
-    }
-}
-
 /// Quantization precision layout stored in `.tclip` (`TCLP` v1) checkpoints.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ClipPrecision {
@@ -143,7 +49,7 @@ pub enum ClipPrecision {
 
 #[derive(Debug, Clone)]
 enum LinearMatrix {
-    Q4(Q4Matrix),
+    Q4(Q4Linear),
     Int8 {
         rows: usize,
         cols: usize,
@@ -158,7 +64,13 @@ impl LinearMatrix {
         rows: usize,
         cols: usize,
     ) -> Result<Self, &'static str> {
-        Ok(Self::Q4(Q4Matrix::from_reader(r, rows, cols)?))
+        Ok(Self::Q4(Q4Linear::from_reader(
+            r,
+            rows,
+            cols,
+            Q4_GROUP_SIZE,
+            false,
+        )?))
     }
 
     fn from_reader_i8(
@@ -186,7 +98,7 @@ impl LinearMatrix {
         scratch: &mut Vec<f32>,
     ) {
         match self {
-            Self::Q4(m) => m.linear_batch(x, seq_len, bias, out, scratch),
+            Self::Q4(m) => m.linear_batch(x, seq_len, Some(bias), out, scratch),
             Self::Int8 {
                 rows,
                 cols,
@@ -215,13 +127,13 @@ impl LinearMatrix {
 struct ClipEncoderLayer {
     ln1_w: Vec<f32>,
     ln1_b: Vec<f32>,
-    q_w: Q4Matrix,
+    q_w: Q4Linear,
     q_b: Vec<f32>,
-    k_w: Q4Matrix,
+    k_w: Q4Linear,
     k_b: Vec<f32>,
-    v_w: Q4Matrix,
+    v_w: Q4Linear,
     v_b: Vec<f32>,
-    o_w: Q4Matrix,
+    o_w: Q4Linear,
     o_b: Vec<f32>,
     ln2_w: Vec<f32>,
     ln2_b: Vec<f32>,
@@ -240,13 +152,13 @@ impl ClipEncoderLayer {
     ) -> Result<Self, &'static str> {
         let ln1_w = r.vec_f32(hidden)?;
         let ln1_b = r.vec_f32(hidden)?;
-        let q_w = Q4Matrix::from_reader(r, hidden, hidden)?;
+        let q_w = Q4Linear::from_reader(r, hidden, hidden, Q4_GROUP_SIZE, false)?;
         let q_b = r.vec_f32(hidden)?;
-        let k_w = Q4Matrix::from_reader(r, hidden, hidden)?;
+        let k_w = Q4Linear::from_reader(r, hidden, hidden, Q4_GROUP_SIZE, false)?;
         let k_b = r.vec_f32(hidden)?;
-        let v_w = Q4Matrix::from_reader(r, hidden, hidden)?;
+        let v_w = Q4Linear::from_reader(r, hidden, hidden, Q4_GROUP_SIZE, false)?;
         let v_b = r.vec_f32(hidden)?;
-        let o_w = Q4Matrix::from_reader(r, hidden, hidden)?;
+        let o_w = Q4Linear::from_reader(r, hidden, hidden, Q4_GROUP_SIZE, false)?;
         let o_b = r.vec_f32(hidden)?;
         let ln2_w = r.vec_f32(hidden)?;
         let ln2_b = r.vec_f32(hidden)?;
@@ -312,7 +224,7 @@ pub struct TinyClipEngine {
     vision_post_ln_b: Vec<f32>,
     visual_proj_w: Vec<f32>,
     // Text encoder weights
-    text_token_emb: Q4Matrix,
+    text_token_emb: Q4Linear,
     text_pos_emb: Vec<f32>,
     text_layers: Vec<ClipEncoderLayer>,
     text_final_ln_w: Vec<f32>,
@@ -416,7 +328,8 @@ impl TinyClipEngine {
         )?;
 
         // Text weights
-        let text_token_emb = Q4Matrix::from_reader(&mut r, vocab_size, text_hidden)?;
+        let text_token_emb =
+            Q4Linear::from_reader(&mut r, vocab_size, text_hidden, Q4_GROUP_SIZE, false)?;
         let text_pos_emb = r.vec_f16_as_f32(
             context_len
                 .checked_mul(text_hidden)
@@ -645,7 +558,7 @@ impl TinyClipEngine {
                 eot_idx = t;
             }
             let dst = &mut tokens[t * d..(t + 1) * d];
-            self.text_token_emb.dequant_row_into(id, dst);
+            self.text_token_emb.dequant_row(id, dst);
             add_slice_f32(dst, &self.text_pos_emb[t * d..(t + 1) * d]);
         }
 
@@ -823,13 +736,13 @@ fn run_transformer_layers(
         );
         layer
             .q_w
-            .linear_batch_prequant(&norm_buf, &xq_buf, &layer.q_b, &mut q, scratch);
+            .linear_batch_prequant(&norm_buf, &xq_buf, Some(&layer.q_b), &mut q, scratch);
         layer
             .k_w
-            .linear_batch_prequant(&norm_buf, &xq_buf, &layer.k_b, &mut k, scratch);
+            .linear_batch_prequant(&norm_buf, &xq_buf, Some(&layer.k_b), &mut k, scratch);
         layer
             .v_w
-            .linear_batch_prequant(&norm_buf, &xq_buf, &layer.v_b, &mut v, scratch);
+            .linear_batch_prequant(&norm_buf, &xq_buf, Some(&layer.v_b), &mut v, scratch);
 
         sdpa_mha_strided_f32(
             &q,
@@ -852,7 +765,7 @@ fn run_transformer_layers(
 
         layer
             .o_w
-            .linear_batch(&ctx, seq_len, &layer.o_b, &mut proj, scratch);
+            .linear_batch(&ctx, seq_len, Some(&layer.o_b), &mut proj, scratch);
         add_slice_f32(tokens, &proj);
 
         // Pre-LN Feed-Forward block

@@ -7,10 +7,8 @@
 use tensa_zoo_rt::BinaryReader;
 use tensa_zoo_rt::attn::{MhaSdpaParams, sdpa_mha_strided_f32};
 use tensa_zoo_rt::math::{sigmoid, tanh_fast};
-use tensa_zoo_rt::quant::{
-    QuantizedActivationsI8, dequant_row_q4_group, linear_q4_group_batch_prequant,
-    prepare_q4_activations_i8,
-};
+use tensa_zoo_rt::nn::Q4Linear;
+use tensa_zoo_rt::quant::{QuantizedActivationsI8, prepare_q4_activations_i8};
 use tensa_zoo_rt::simd::{add_slice_f32, gelu_exact_inplace, layer_norm_inplace, linear_vec};
 use tensa_zoo_rt::tokenizer::WordPieceTokenizer;
 
@@ -27,90 +25,20 @@ pub enum MiniLmPrecision {
 }
 
 #[derive(Debug, Clone)]
-struct Q4Matrix {
-    rows: usize,
-    cols: usize,
-    scales: Vec<f32>,
-    packed: Vec<u8>,
-}
-
-impl Q4Matrix {
-    fn from_reader(
-        r: &mut BinaryReader<'_>,
-        rows: usize,
-        cols: usize,
-    ) -> Result<Self, &'static str> {
-        if !cols.is_multiple_of(2) {
-            return Err("rerank: q4 matrix cols must be even");
-        }
-        let groups_per_row = cols.div_ceil(Q4_GROUP_SIZE);
-        let scale_count = rows
-            .checked_mul(groups_per_row)
-            .ok_or("rerank: scale overflow")?;
-        let scales = r.vec_f16_as_f32(scale_count)?;
-        let bytes_per_row = cols / 2;
-        let packed_len = rows
-            .checked_mul(bytes_per_row)
-            .ok_or("rerank: q4 packed overflow")?;
-        let packed = r.take(packed_len)?.to_vec();
-        Ok(Self {
-            rows,
-            cols,
-            scales,
-            packed,
-        })
-    }
-
-    fn dequant_row_into(&self, row: usize, dst: &mut [f32]) {
-        let groups_per_row = self.cols.div_ceil(Q4_GROUP_SIZE);
-        let half_cols = self.cols / 2;
-        dequant_row_q4_group(
-            &self.packed[row * half_cols..(row + 1) * half_cols],
-            &self.scales[row * groups_per_row..(row + 1) * groups_per_row],
-            self.cols,
-            Q4_GROUP_SIZE,
-            dst,
-        );
-    }
-
-    fn linear_batch_prequant(
-        &self,
-        x: &[f32],
-        xq: &QuantizedActivationsI8,
-        bias: &[f32],
-        out: &mut [f32],
-        scratch: &mut Vec<f32>,
-    ) {
-        linear_q4_group_batch_prequant(
-            x,
-            self.cols,
-            xq,
-            &self.packed,
-            &self.scales,
-            self.rows,
-            Some(bias),
-            out,
-            false,
-            scratch,
-        );
-    }
-}
-
-#[derive(Debug, Clone)]
 struct BertLayer {
-    q_w: Q4Matrix,
+    q_w: Q4Linear,
     q_b: Vec<f32>,
-    k_w: Q4Matrix,
+    k_w: Q4Linear,
     k_b: Vec<f32>,
-    v_w: Q4Matrix,
+    v_w: Q4Linear,
     v_b: Vec<f32>,
-    o_w: Q4Matrix,
+    o_w: Q4Linear,
     o_b: Vec<f32>,
     attn_ln_w: Vec<f32>,
     attn_ln_b: Vec<f32>,
-    ffn_up_w: Q4Matrix,
+    ffn_up_w: Q4Linear,
     ffn_up_b: Vec<f32>,
-    ffn_down_w: Q4Matrix,
+    ffn_down_w: Q4Linear,
     ffn_down_b: Vec<f32>,
     ffn_ln_w: Vec<f32>,
     ffn_ln_b: Vec<f32>,
@@ -176,7 +104,7 @@ pub struct MiniLmRerankerEngine {
     num_heads: usize,
     intermediate: usize,
     tokenizer: WordPieceTokenizer,
-    word_emb: Q4Matrix,
+    word_emb: Q4Linear,
     pos_emb: Vec<f32>,    // [max_pos, hidden]
     type_emb_0: Vec<f32>, // [hidden] for query segment (token_type_id == 0)
     type_emb_1: Vec<f32>, // [hidden] for passage segment (token_type_id == 1)
@@ -227,7 +155,7 @@ impl MiniLmRerankerEngine {
             core::str::from_utf8(vocab_bytes).map_err(|_| "rerank: invalid vocab utf8")?;
         let tokenizer = WordPieceTokenizer::from_vocab_str(vocab_str);
 
-        let word_emb = Q4Matrix::from_reader(&mut r, vocab_size, hidden)?;
+        let word_emb = Q4Linear::from_reader(&mut r, vocab_size, hidden, Q4_GROUP_SIZE, false)?;
         let pos_len = max_pos
             .checked_mul(hidden)
             .ok_or("rerank: pos_emb overflow")?;
@@ -239,19 +167,21 @@ impl MiniLmRerankerEngine {
 
         let mut layers = Vec::with_capacity(num_layers);
         for _ in 0..num_layers {
-            let q_w = Q4Matrix::from_reader(&mut r, hidden, hidden)?;
+            let q_w = Q4Linear::from_reader(&mut r, hidden, hidden, Q4_GROUP_SIZE, false)?;
             let q_b = r.vec_f32(hidden)?;
-            let k_w = Q4Matrix::from_reader(&mut r, hidden, hidden)?;
+            let k_w = Q4Linear::from_reader(&mut r, hidden, hidden, Q4_GROUP_SIZE, false)?;
             let k_b = r.vec_f32(hidden)?;
-            let v_w = Q4Matrix::from_reader(&mut r, hidden, hidden)?;
+            let v_w = Q4Linear::from_reader(&mut r, hidden, hidden, Q4_GROUP_SIZE, false)?;
             let v_b = r.vec_f32(hidden)?;
-            let o_w = Q4Matrix::from_reader(&mut r, hidden, hidden)?;
+            let o_w = Q4Linear::from_reader(&mut r, hidden, hidden, Q4_GROUP_SIZE, false)?;
             let o_b = r.vec_f32(hidden)?;
             let attn_ln_w = r.vec_f32(hidden)?;
             let attn_ln_b = r.vec_f32(hidden)?;
-            let ffn_up_w = Q4Matrix::from_reader(&mut r, intermediate, hidden)?;
+            let ffn_up_w =
+                Q4Linear::from_reader(&mut r, intermediate, hidden, Q4_GROUP_SIZE, false)?;
             let ffn_up_b = r.vec_f32(intermediate)?;
-            let ffn_down_w = Q4Matrix::from_reader(&mut r, hidden, intermediate)?;
+            let ffn_down_w =
+                Q4Linear::from_reader(&mut r, hidden, intermediate, Q4_GROUP_SIZE, false)?;
             let ffn_down_b = r.vec_f32(hidden)?;
             let ffn_ln_w = r.vec_f32(hidden)?;
             let ffn_ln_b = r.vec_f32(hidden)?;
@@ -433,7 +363,7 @@ impl MiniLmRerankerEngine {
                 &self.type_emb_1
             };
             let dst = &mut ws.h[t * d..(t + 1) * d];
-            self.word_emb.dequant_row_into(id, dst);
+            self.word_emb.dequant_row(id, dst);
             add_slice_f32(dst, &self.pos_emb[t * d..(t + 1) * d]);
             add_slice_f32(dst, type_emb);
             layer_norm_inplace(dst, &self.emb_ln_w, &self.emb_ln_b, LN_EPS);
@@ -445,21 +375,21 @@ impl MiniLmRerankerEngine {
             layer.q_w.linear_batch_prequant(
                 &ws.h[..sd],
                 &ws.xq_buf,
-                &layer.q_b,
+                Some(&layer.q_b),
                 &mut ws.q[..sd],
                 &mut ws.q_scratch,
             );
             layer.k_w.linear_batch_prequant(
                 &ws.h[..sd],
                 &ws.xq_buf,
-                &layer.k_b,
+                Some(&layer.k_b),
                 &mut ws.k[..sd],
                 &mut ws.q_scratch,
             );
             layer.v_w.linear_batch_prequant(
                 &ws.h[..sd],
                 &ws.xq_buf,
-                &layer.v_b,
+                Some(&layer.v_b),
                 &mut ws.v[..sd],
                 &mut ws.q_scratch,
             );
@@ -487,7 +417,7 @@ impl MiniLmRerankerEngine {
             layer.o_w.linear_batch_prequant(
                 &ws.ctx[..sd],
                 &ws.xq_buf,
-                &layer.o_b,
+                Some(&layer.o_b),
                 &mut ws.proj[..sd],
                 &mut ws.q_scratch,
             );
@@ -505,7 +435,7 @@ impl MiniLmRerankerEngine {
             layer.ffn_up_w.linear_batch_prequant(
                 &ws.h[..sd],
                 &ws.xq_buf,
-                &layer.ffn_up_b,
+                Some(&layer.ffn_up_b),
                 &mut ws.mid[..si],
                 &mut ws.q_scratch,
             );
@@ -522,7 +452,7 @@ impl MiniLmRerankerEngine {
             layer.ffn_down_w.linear_batch_prequant(
                 &ws.mid[..si],
                 &ws.xq_buf,
-                &layer.ffn_down_b,
+                Some(&layer.ffn_down_b),
                 &mut ws.proj[..sd],
                 &mut ws.q_scratch,
             );

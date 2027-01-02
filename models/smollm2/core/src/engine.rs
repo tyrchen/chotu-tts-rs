@@ -10,12 +10,9 @@ use tensa_zoo_rt::attn::{
     MhaSdpaParams, rope_apply_cos_sin_half_split_f32, sdpa_mha_kv_cache_f32, sdpa_mha_strided_f32,
 };
 use tensa_zoo_rt::math::{powf_fast, sin_cos_fast};
+use tensa_zoo_rt::nn::{Q4Linear, SampleParams, SplitMix64, sample_logits};
 use tensa_zoo_rt::norm::{rms_norm_inplace, rms_norm_into};
-use tensa_zoo_rt::quant::{
-    PackedQ4Rhs, QuantizedActivationsI8, dequant_row_q4_group, linear_q4_group_batch,
-    linear_q4_group_batch_prequant, linear_q4_group_vec_prequant, linear_q4_packed_vec_prequant,
-    pack_q4_rhs_4row, prepare_q4_activations_i8,
-};
+use tensa_zoo_rt::quant::{QuantizedActivationsI8, prepare_q4_activations_i8};
 use tensa_zoo_rt::simd::{add_slice_f32, sample_top_k_top_p, swiglu_f32};
 use tensa_zoo_rt::tokenizer::ByteBpeTokenizer;
 
@@ -29,117 +26,16 @@ pub const DEFAULT_SYSTEM_PROMPT: &str =
     "You are a helpful AI assistant named SmolLM, trained by Hugging Face";
 
 #[derive(Debug, Clone)]
-struct Q4Matrix {
-    rows: usize,
-    cols: usize,
-    scales: Vec<f32>,
-    packed: Vec<u8>,
-    packed_4row: PackedQ4Rhs,
-}
-
-impl Q4Matrix {
-    fn from_reader(
-        r: &mut BinaryReader<'_>,
-        rows: usize,
-        cols: usize,
-    ) -> Result<Self, &'static str> {
-        if cols == 0 || !cols.is_multiple_of(2) {
-            return Err("sllm: q4 cols must be positive and even");
-        }
-        let groups_per_row = cols.div_ceil(Q4_GROUP_SIZE);
-        let scale_count = rows
-            .checked_mul(groups_per_row)
-            .ok_or("sllm: q4 scale count overflow")?;
-        let scales = r.vec_f16_as_f32(scale_count)?;
-        let bytes_per_row = cols / 2;
-        let packed_len = rows
-            .checked_mul(bytes_per_row)
-            .ok_or("sllm: q4 packed length overflow")?;
-        let packed = r.take(packed_len)?.to_vec();
-        let packed_4row = pack_q4_rhs_4row(&packed, &scales, rows, cols, Q4_GROUP_SIZE);
-        Ok(Self {
-            rows,
-            cols,
-            scales,
-            packed,
-            packed_4row,
-        })
-    }
-
-    #[inline]
-    fn dequant_row_into(&self, row: usize, dst: &mut [f32]) {
-        let groups_per_row = self.cols.div_ceil(Q4_GROUP_SIZE);
-        let bytes_per_row = self.cols / 2;
-        dequant_row_q4_group(
-            &self.packed[row * bytes_per_row..(row + 1) * bytes_per_row],
-            &self.scales[row * groups_per_row..(row + 1) * groups_per_row],
-            self.cols,
-            Q4_GROUP_SIZE,
-            dst,
-        );
-    }
-
-    #[inline]
-    fn linear_vec_prequant(&self, x: &[f32], xq: &QuantizedActivationsI8, out: &mut [f32]) {
-        if self.packed_4row.out_dim == self.rows {
-            linear_q4_packed_vec_prequant(x, xq, &self.packed_4row, None, out);
-        } else {
-            linear_q4_group_vec_prequant(x, xq, &self.packed, &self.scales, self.rows, None, out);
-        }
-    }
-
-    #[inline]
-    fn linear_batch(&self, x: &[f32], seq_len: usize, out: &mut [f32], scratch: &mut Vec<f32>) {
-        linear_q4_group_batch(
-            x,
-            self.cols,
-            seq_len,
-            self.cols,
-            &self.packed,
-            &self.scales,
-            Q4_GROUP_SIZE,
-            self.rows,
-            None,
-            out,
-            false,
-            scratch,
-        );
-    }
-
-    #[inline]
-    fn linear_batch_prequant(
-        &self,
-        x: &[f32],
-        xq: &QuantizedActivationsI8,
-        out: &mut [f32],
-        scratch: &mut Vec<f32>,
-    ) {
-        linear_q4_group_batch_prequant(
-            x,
-            self.cols,
-            xq,
-            &self.packed,
-            &self.scales,
-            self.rows,
-            None,
-            out,
-            false,
-            scratch,
-        );
-    }
-}
-
-#[derive(Debug, Clone)]
 struct LlamaLayer {
     in_norm_w: Vec<f32>,
-    q_w: Q4Matrix,
-    k_w: Q4Matrix,
-    v_w: Q4Matrix,
-    o_w: Q4Matrix,
+    q_w: Q4Linear,
+    k_w: Q4Linear,
+    v_w: Q4Linear,
+    o_w: Q4Linear,
     post_norm_w: Vec<f32>,
-    gate_w: Q4Matrix,
-    up_w: Q4Matrix,
-    down_w: Q4Matrix,
+    gate_w: Q4Linear,
+    up_w: Q4Linear,
+    down_w: Q4Linear,
 }
 
 #[derive(Debug, Clone)]
@@ -181,31 +77,6 @@ impl DecodeScratch {
     }
 }
 
-/// Deterministic SplitMix64 PRNG producing uniform `f32` values in `[0.0, 1.0)`.
-#[derive(Debug, Clone, Copy)]
-struct SplitMix64 {
-    state: u64,
-}
-
-impl SplitMix64 {
-    #[inline]
-    const fn new(seed: u64) -> Self {
-        Self {
-            state: seed ^ 0x9e37_79b9_7f4a_7c15,
-        }
-    }
-
-    #[inline]
-    fn next_u01(&mut self) -> f32 {
-        self.state = self.state.wrapping_add(0x9e37_79b9_7f4a_7c15);
-        let mut z = self.state;
-        z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
-        z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
-        z ^= z >> 31;
-        ((z >> 40) as u32) as f32 * (1.0 / 16_777_216.0)
-    }
-}
-
 /// Pure-Rust `HuggingFaceTB/SmolLM2-135M-Instruct` 30-layer Llama GQA causal instruction LM
 /// with RoPE, RMSNorm, SwiGLU, KV-cache, Group-64 Q4 4-row packed SDOT, and ChatML formatting.
 #[derive(Debug, Clone)]
@@ -228,7 +99,7 @@ pub struct SmolLm2Engine {
     rope_sin: Vec<f32>,
     rope_len: usize,
     tokenizer: ByteBpeTokenizer,
-    embed_tokens: Q4Matrix,
+    embed_tokens: Q4Linear,
     layers: Vec<LlamaLayer>,
     final_norm_w: Vec<f32>,
     kv_k: Vec<Vec<f32>>,
@@ -285,19 +156,19 @@ impl SmolLm2Engine {
         let attn_scale = 1.0 / (head_dim as f32).sqrt();
 
         let tokenizer = ByteBpeTokenizer::from_reader(&mut r)?;
-        let embed_tokens = Q4Matrix::from_reader(&mut r, vocab_size, hidden)?;
+        let embed_tokens = Q4Linear::from_reader(&mut r, vocab_size, hidden, Q4_GROUP_SIZE, true)?;
 
         let mut layers = Vec::with_capacity(num_layers);
         for _ in 0..num_layers {
             let in_norm_w = r.vec_f32(hidden)?;
-            let q_w = Q4Matrix::from_reader(&mut r, hidden, hidden)?;
-            let k_w = Q4Matrix::from_reader(&mut r, kv_dim, hidden)?;
-            let v_w = Q4Matrix::from_reader(&mut r, kv_dim, hidden)?;
-            let o_w = Q4Matrix::from_reader(&mut r, hidden, hidden)?;
+            let q_w = Q4Linear::from_reader(&mut r, hidden, hidden, Q4_GROUP_SIZE, true)?;
+            let k_w = Q4Linear::from_reader(&mut r, kv_dim, hidden, Q4_GROUP_SIZE, true)?;
+            let v_w = Q4Linear::from_reader(&mut r, kv_dim, hidden, Q4_GROUP_SIZE, true)?;
+            let o_w = Q4Linear::from_reader(&mut r, hidden, hidden, Q4_GROUP_SIZE, true)?;
             let post_norm_w = r.vec_f32(hidden)?;
-            let gate_w = Q4Matrix::from_reader(&mut r, intermediate, hidden)?;
-            let up_w = Q4Matrix::from_reader(&mut r, intermediate, hidden)?;
-            let down_w = Q4Matrix::from_reader(&mut r, hidden, intermediate)?;
+            let gate_w = Q4Linear::from_reader(&mut r, intermediate, hidden, Q4_GROUP_SIZE, true)?;
+            let up_w = Q4Linear::from_reader(&mut r, intermediate, hidden, Q4_GROUP_SIZE, true)?;
+            let down_w = Q4Linear::from_reader(&mut r, hidden, intermediate, Q4_GROUP_SIZE, true)?;
             layers.push(LlamaLayer {
                 in_norm_w,
                 q_w,
@@ -612,7 +483,7 @@ impl SmolLm2Engine {
         for (t, &raw_id) in new_ids[..seq_len].iter().enumerate() {
             let id = (raw_id as usize).min(self.vocab_size - 1);
             self.embed_tokens
-                .dequant_row_into(id, &mut h[t * d..(t + 1) * d]);
+                .dequant_row(id, &mut h[t * d..(t + 1) * d]);
         }
 
         let mut x_norm = vec![0.0f32; seq_len * d];
@@ -642,13 +513,13 @@ impl SmolLm2Engine {
             prepare_q4_activations_i8(&x_norm, d, seq_len, d, Q4_GROUP_SIZE, &mut xq_buf);
             layer
                 .q_w
-                .linear_batch_prequant(&x_norm, &xq_buf, &mut q, &mut q_scratch);
+                .linear_batch_prequant(&x_norm, &xq_buf, None, &mut q, &mut q_scratch);
             layer
                 .k_w
-                .linear_batch_prequant(&x_norm, &xq_buf, &mut k_new, &mut q_scratch);
+                .linear_batch_prequant(&x_norm, &xq_buf, None, &mut k_new, &mut q_scratch);
             layer
                 .v_w
-                .linear_batch_prequant(&x_norm, &xq_buf, &mut v_new, &mut q_scratch);
+                .linear_batch_prequant(&x_norm, &xq_buf, None, &mut v_new, &mut q_scratch);
 
             // Half-split RoPE on Q (9 heads) and K (3 KV heads)
             for t in 0..seq_len {
@@ -693,7 +564,7 @@ impl SmolLm2Engine {
 
             layer
                 .o_w
-                .linear_batch(&ctx, seq_len, &mut proj, &mut q_scratch);
+                .linear_batch(&ctx, seq_len, None, &mut proj, &mut q_scratch);
             add_slice_f32(&mut h, &proj);
 
             // Pre-RMSNorm 2 + SwiGLU MLP
@@ -708,14 +579,14 @@ impl SmolLm2Engine {
             prepare_q4_activations_i8(&x_norm, d, seq_len, d, Q4_GROUP_SIZE, &mut xq_buf);
             layer
                 .gate_w
-                .linear_batch_prequant(&x_norm, &xq_buf, &mut gate, &mut q_scratch);
+                .linear_batch_prequant(&x_norm, &xq_buf, None, &mut gate, &mut q_scratch);
             layer
                 .up_w
-                .linear_batch_prequant(&x_norm, &xq_buf, &mut up, &mut q_scratch);
+                .linear_batch_prequant(&x_norm, &xq_buf, None, &mut up, &mut q_scratch);
             swiglu_f32(&gate, &up, &mut mid);
             layer
                 .down_w
-                .linear_batch(&mid, seq_len, &mut proj, &mut q_scratch);
+                .linear_batch(&mid, seq_len, None, &mut proj, &mut q_scratch);
             add_slice_f32(&mut h, &proj);
         }
 
@@ -741,7 +612,7 @@ impl SmolLm2Engine {
         let sin = &self.rope_sin[pos * half..(pos + 1) * half];
 
         let sc = &mut self.scratch;
-        self.embed_tokens.dequant_row_into(id, &mut sc.h);
+        self.embed_tokens.dequant_row(id, &mut sc.h);
 
         let new_kv_len = self.kv_len + 1;
         let append_kv = self.kv_len < self.max_pos;
@@ -755,9 +626,15 @@ impl SmolLm2Engine {
             );
 
             prepare_q4_activations_i8(&sc.x_norm, d, 1, d, Q4_GROUP_SIZE, &mut sc.xq);
-            layer.q_w.linear_vec_prequant(&sc.x_norm, &sc.xq, &mut sc.q);
-            layer.k_w.linear_vec_prequant(&sc.x_norm, &sc.xq, &mut sc.k);
-            layer.v_w.linear_vec_prequant(&sc.x_norm, &sc.xq, &mut sc.v);
+            layer
+                .q_w
+                .linear_vec_prequant(&sc.x_norm, &sc.xq, None, &mut sc.q);
+            layer
+                .k_w
+                .linear_vec_prequant(&sc.x_norm, &sc.xq, None, &mut sc.k);
+            layer
+                .v_w
+                .linear_vec_prequant(&sc.x_norm, &sc.xq, None, &mut sc.v);
 
             for head in 0..heads {
                 let off = head * hd;
@@ -796,7 +673,9 @@ impl SmolLm2Engine {
             );
 
             prepare_q4_activations_i8(&sc.ctx, d, 1, d, Q4_GROUP_SIZE, &mut sc.xq);
-            layer.o_w.linear_vec_prequant(&sc.ctx, &sc.xq, &mut sc.proj);
+            layer
+                .o_w
+                .linear_vec_prequant(&sc.ctx, &sc.xq, None, &mut sc.proj);
             add_slice_f32(&mut sc.h, &sc.proj);
 
             // SwiGLU FFN
@@ -809,15 +688,15 @@ impl SmolLm2Engine {
             prepare_q4_activations_i8(&sc.x_norm, d, 1, d, Q4_GROUP_SIZE, &mut sc.xq);
             layer
                 .gate_w
-                .linear_vec_prequant(&sc.x_norm, &sc.xq, &mut sc.gate);
+                .linear_vec_prequant(&sc.x_norm, &sc.xq, None, &mut sc.gate);
             layer
                 .up_w
-                .linear_vec_prequant(&sc.x_norm, &sc.xq, &mut sc.up);
+                .linear_vec_prequant(&sc.x_norm, &sc.xq, None, &mut sc.up);
             swiglu_f32(&sc.gate, &sc.up, &mut sc.mid);
             prepare_q4_activations_i8(&sc.mid, inter, 1, inter, Q4_GROUP_SIZE, &mut sc.xq_mid);
             layer
                 .down_w
-                .linear_vec_prequant(&sc.mid, &sc.xq_mid, &mut sc.proj);
+                .linear_vec_prequant(&sc.mid, &sc.xq_mid, None, &mut sc.proj);
             add_slice_f32(&mut sc.h, &sc.proj);
         }
 
@@ -828,7 +707,7 @@ impl SmolLm2Engine {
         rms_norm_inplace(&mut sc.h, Some(&self.final_norm_w), self.rms_norm_eps);
         prepare_q4_activations_i8(&sc.h, d, 1, d, Q4_GROUP_SIZE, &mut sc.xq);
         self.embed_tokens
-            .linear_vec_prequant(&sc.h, &sc.xq, &mut sc.logits);
+            .linear_vec_prequant(&sc.h, &sc.xq, None, &mut sc.logits);
         &sc.logits
     }
 
@@ -879,12 +758,20 @@ impl SmolLm2Engine {
         let _ = self.chat_start(system, user);
         let mut gen_ids = Vec::with_capacity(max_new_tokens.min(256));
         let mut rng = SplitMix64::new(seed);
+        let sample = SampleParams {
+            temperature,
+            top_k,
+            top_p,
+        };
 
         for _ in 0..max_new_tokens {
             if self.kv_len >= self.max_pos {
                 break;
             }
-            let next_id = self.generate_next_token(temperature, top_k, top_p, rng.next_u01());
+            let cur = self.pending_token.unwrap_or(self.bos_token_id);
+            let logits = self.forward_token_logits(cur);
+            let next_id = sample_logits(logits, &sample, &mut rng) as u32;
+            self.pending_token = Some(next_id);
             if next_id == self.eos_token_id || next_id == self.eot_token_id {
                 break;
             }
@@ -907,12 +794,20 @@ impl SmolLm2Engine {
         let _ = self.prefill(prompt);
         let mut gen_ids = Vec::with_capacity(max_new_tokens.min(256));
         let mut rng = SplitMix64::new(seed);
+        let sample = SampleParams {
+            temperature,
+            top_k,
+            top_p,
+        };
 
         for _ in 0..max_new_tokens {
             if self.kv_len >= self.max_pos {
                 break;
             }
-            let next_id = self.generate_next_token(temperature, top_k, top_p, rng.next_u01());
+            let cur = self.pending_token.unwrap_or(self.bos_token_id);
+            let logits = self.forward_token_logits(cur);
+            let next_id = sample_logits(logits, &sample, &mut rng) as u32;
+            self.pending_token = Some(next_id);
             if next_id == self.eos_token_id || next_id == self.eot_token_id {
                 break;
             }

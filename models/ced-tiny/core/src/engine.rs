@@ -8,6 +8,7 @@ use tensa_zoo_rt::BinaryReader;
 use tensa_zoo_rt::attn::{MhaSdpaParams, sdpa_mha_strided_f32};
 use tensa_zoo_rt::audio::{LogMel512, LogMel512Config};
 use tensa_zoo_rt::conv::{Conv2dParams, conv2d_f32};
+use tensa_zoo_rt::nn::push_json_escaped;
 use tensa_zoo_rt::quant::{
     QuantizedActivationsI8, linear_q4_group_batch, linear_q4_group_batch_prequant,
     linear_q8_per_channel_batch_with_scratch, prepare_q4_activations_i8,
@@ -813,22 +814,6 @@ pub fn predictions_to_json(preds: &[CedPrediction]) -> String {
     }
     out.push(']');
     out
-}
-
-fn push_json_escaped(dst: &mut String, s: &str) {
-    for ch in s.chars() {
-        match ch {
-            '"' => dst.push_str("\\\""),
-            '\\' => dst.push_str("\\\\"),
-            '\n' => dst.push_str("\\n"),
-            '\r' => dst.push_str("\\r"),
-            '\t' => dst.push_str("\\t"),
-            c if (c as u32) < 0x20 => {
-                let _ = write!(dst, "\\u{:04x}", c as u32);
-            }
-            c => dst.push(c),
-        }
-    }
 }
 
 #[cfg(test)]

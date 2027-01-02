@@ -3,12 +3,9 @@
 //! heads + anchor-free decoding + class-wise Greedy NMS) built on `tensa-cpu-kernels`.
 
 use tensa_zoo_rt::BinaryReader;
-use tensa_zoo_rt::conv::{
-    Conv2dParams, conv2d_1x1_prepacked_fused, conv2d_f32_fused, conv2d_winograd_3x3_prepacked,
-    prepack_conv2d_1x1_weight, prepack_winograd_3x3_filter, winograd_3x3_packed_filter_len,
-};
 use tensa_zoo_rt::math::{exp_fast, sigmoid};
-use tensa_zoo_rt::simd::{EpilogueAct, add_slice_f32, packed_rhs_len};
+use tensa_zoo_rt::nn::Conv2dLayer;
+use tensa_zoo_rt::simd::{EpilogueAct, add_slice_f32};
 use tensa_zoo_rt::vision::{
     Box2d, concat_channels_f32, focus_2x2_f32, max_pool_2d_f32, nearest_resize_2d_f32, nms_boxes,
 };
@@ -65,23 +62,7 @@ impl Detection {
 }
 
 #[derive(Debug, Clone)]
-enum ConvWeight {
-    Unpacked(Vec<f32>),
-    Pointwise1x1(Vec<f32>),
-    Winograd3x3(Vec<f32>),
-}
-
-#[derive(Debug, Clone)]
-struct ConvLayer {
-    in_c: usize,
-    out_c: usize,
-    k: usize,
-    stride: usize,
-    pad: usize,
-    groups: usize,
-    weight: ConvWeight,
-    bias: Vec<f32>,
-}
+struct ConvLayer(Conv2dLayer);
 
 impl ConvLayer {
     #[allow(clippy::too_many_arguments)]
@@ -98,97 +79,16 @@ impl ConvLayer {
         let cols = (in_c / groups) * k * k;
         let raw = read_matrix(r, prec, out_c, cols)?;
         let bias = r.vec_f32(out_c)?;
-        let weight = if groups == 1 && k == 1 && stride == 1 && pad == 0 {
-            let mut packed = vec![0.0f32; packed_rhs_len(out_c, in_c)];
-            prepack_conv2d_1x1_weight(&raw, out_c, in_c, &mut packed);
-            ConvWeight::Pointwise1x1(packed)
-        } else if groups == 1 && k == 3 && stride == 1 && pad == 1 && in_c >= 8 && out_c >= 8 {
-            let mut packed = vec![0.0f32; winograd_3x3_packed_filter_len(out_c, in_c)];
-            prepack_winograd_3x3_filter(&raw, out_c, in_c, &mut packed);
-            ConvWeight::Winograd3x3(packed)
-        } else {
-            ConvWeight::Unpacked(raw)
-        };
-        Ok(Self {
+        Ok(Self(Conv2dLayer::from_square(
+            raw,
+            Some(bias),
             in_c,
             out_c,
             k,
             stride,
             pad,
             groups,
-            weight,
-            bias,
-        })
-    }
-
-    fn forward_into(
-        &self,
-        input: &[f32],
-        in_h: usize,
-        in_w: usize,
-        act: EpilogueAct,
-        out: &mut Vec<f32>,
-        scratch: &mut Vec<f32>,
-    ) -> (usize, usize) {
-        let p = Conv2dParams {
-            in_channels: self.in_c,
-            out_channels: self.out_c,
-            in_h,
-            in_w,
-            kernel_h: self.k,
-            kernel_w: self.k,
-            stride_h: self.stride,
-            stride_w: self.stride,
-            pad_h: self.pad,
-            pad_w: self.pad,
-            dilation_h: 1,
-            dilation_w: 1,
-            groups: self.groups,
-        };
-        let (oh, ow) = p.out_hw();
-        let need = self.out_c * oh * ow;
-        out.resize(need, 0.0);
-        match &self.weight {
-            ConvWeight::Pointwise1x1(pw) => {
-                conv2d_1x1_prepacked_fused(
-                    input,
-                    pw,
-                    Some(&self.bias),
-                    self.in_c,
-                    self.out_c,
-                    oh * ow,
-                    act,
-                    &mut out[..need],
-                    scratch,
-                );
-            }
-            ConvWeight::Winograd3x3(pw) => {
-                conv2d_winograd_3x3_prepacked(
-                    input,
-                    pw,
-                    Some(&self.bias),
-                    self.in_c,
-                    self.out_c,
-                    in_h,
-                    in_w,
-                    act,
-                    &mut out[..need],
-                    scratch,
-                );
-            }
-            ConvWeight::Unpacked(w) => {
-                conv2d_f32_fused(
-                    input,
-                    w,
-                    Some(&self.bias),
-                    p,
-                    act,
-                    &mut out[..need],
-                    scratch,
-                );
-            }
-        }
-        (oh, ow)
+        )))
     }
 
     fn forward_raw_into(
@@ -199,7 +99,8 @@ impl ConvLayer {
         out: &mut Vec<f32>,
         scratch: &mut Vec<f32>,
     ) -> (usize, usize) {
-        self.forward_into(input, in_h, in_w, EpilogueAct::None, out, scratch)
+        self.0
+            .forward_into(input, in_h, in_w, EpilogueAct::None, out, scratch)
     }
 
     fn forward_silu_into(
@@ -210,7 +111,8 @@ impl ConvLayer {
         out: &mut Vec<f32>,
         scratch: &mut Vec<f32>,
     ) -> (usize, usize) {
-        self.forward_into(input, in_h, in_w, EpilogueAct::Silu, out, scratch)
+        self.0
+            .forward_into(input, in_h, in_w, EpilogueAct::Silu, out, scratch)
     }
 
     fn forward_silu(
@@ -220,9 +122,8 @@ impl ConvLayer {
         in_w: usize,
         scratch: &mut Vec<f32>,
     ) -> (Vec<f32>, usize, usize) {
-        let mut out = Vec::new();
-        let (oh, ow) = self.forward_silu_into(input, in_h, in_w, &mut out, scratch);
-        (out, oh, ow)
+        self.0
+            .forward(input, in_h, in_w, EpilogueAct::Silu, scratch)
     }
 
     fn forward_raw(
@@ -323,7 +224,7 @@ impl Bottleneck {
         self.conv1.forward_silu_into(input, h, w, mid_a, scratch);
         self.conv2.forward_into(mid_a, h, w, mid_b, out, scratch);
         if self.shortcut {
-            let need = self.conv1.out_c * h * w;
+            let need = self.conv1.0.out_channels() * h * w;
             add_slice_f32(&mut out[..need], input);
         }
     }
@@ -403,7 +304,7 @@ impl SppBottleneck {
 
     fn forward(&self, input: &[f32], h: usize, w: usize, scratch: &mut Vec<f32>) -> Vec<f32> {
         let (x, _, _) = self.conv1.forward_silu(input, h, w, scratch);
-        let c = self.conv1.out_c;
+        let c = self.conv1.0.out_channels();
         let len = c * h * w;
         let mut p5 = vec![0.0f32; len];
         let mut p9 = vec![0.0f32; len];

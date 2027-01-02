@@ -9,11 +9,8 @@ use std::collections::HashMap;
 
 use tensa_zoo_rt::BinaryReader;
 use tensa_zoo_rt::attn::{MhaSdpaParams, sdpa_mha_kv_cache_f32, sdpa_mha_strided_f32};
-use tensa_zoo_rt::quant::{
-    PackedQ4Rhs, QuantizedActivationsI8, dequant_row_q4_group, linear_q4_group_batch,
-    linear_q4_group_batch_prequant, linear_q4_group_vec_prequant, linear_q4_packed_vec_prequant,
-    pack_q4_rhs_4row, prepare_q4_activations_i8,
-};
+use tensa_zoo_rt::nn::{Q4Linear, push_json_escaped};
+use tensa_zoo_rt::quant::{QuantizedActivationsI8, prepare_q4_activations_i8};
 use tensa_zoo_rt::simd::{
     add_slice_f32, gelu_exact_inplace, layer_norm_inplace, log_sum_exp, scale_slice_f32,
     silu_inplace,
@@ -37,129 +34,8 @@ pub struct TranslationOutput {
 }
 
 #[derive(Debug, Clone)]
-struct Q4Matrix {
-    rows: usize,
-    cols: usize,
-    scales: Vec<f32>,
-    packed: Vec<u8>,
-    packed_4row: Option<PackedQ4Rhs>,
-}
-
-impl Q4Matrix {
-    fn from_reader(
-        r: &mut BinaryReader<'_>,
-        rows: usize,
-        cols: usize,
-        prepack_4row: bool,
-    ) -> Result<Self, &'static str> {
-        if cols == 0 || !cols.is_multiple_of(2) {
-            return Err("omt1: q4 cols must be positive and even");
-        }
-        let groups_per_row = cols.div_ceil(Q4_GROUP_SIZE);
-        let scale_count = rows
-            .checked_mul(groups_per_row)
-            .ok_or("omt1: q4 scale count overflow")?;
-        let scales = r.vec_f16_as_f32(scale_count)?;
-        let bytes_per_row = cols / 2;
-        let packed_len = rows
-            .checked_mul(bytes_per_row)
-            .ok_or("omt1: q4 packed length overflow")?;
-        let packed = r.take(packed_len)?.to_vec();
-        let packed_4row = if prepack_4row {
-            let p = pack_q4_rhs_4row(&packed, &scales, rows, cols, Q4_GROUP_SIZE);
-            (p.out_dim == rows).then_some(p)
-        } else {
-            None
-        };
-        Ok(Self {
-            rows,
-            cols,
-            scales,
-            packed,
-            packed_4row,
-        })
-    }
-
-    #[inline]
-    fn dequant_row_into(&self, row: usize, dst: &mut [f32]) {
-        let groups_per_row = self.cols.div_ceil(Q4_GROUP_SIZE);
-        let bytes_per_row = self.cols / 2;
-        dequant_row_q4_group(
-            &self.packed[row * bytes_per_row..(row + 1) * bytes_per_row],
-            &self.scales[row * groups_per_row..(row + 1) * groups_per_row],
-            self.cols,
-            Q4_GROUP_SIZE,
-            dst,
-        );
-    }
-
-    #[inline]
-    fn linear_vec_prequant(
-        &self,
-        x: &[f32],
-        xq: &QuantizedActivationsI8,
-        bias: Option<&[f32]>,
-        out: &mut [f32],
-    ) {
-        if let Some(ref p4) = self.packed_4row {
-            linear_q4_packed_vec_prequant(x, xq, p4, bias, out);
-        } else {
-            linear_q4_group_vec_prequant(x, xq, &self.packed, &self.scales, self.rows, bias, out);
-        }
-    }
-
-    #[inline]
-    fn linear_batch(
-        &self,
-        x: &[f32],
-        seq_len: usize,
-        bias: Option<&[f32]>,
-        out: &mut [f32],
-        scratch: &mut Vec<f32>,
-    ) {
-        linear_q4_group_batch(
-            x,
-            self.cols,
-            seq_len,
-            self.cols,
-            &self.packed,
-            &self.scales,
-            Q4_GROUP_SIZE,
-            self.rows,
-            bias,
-            out,
-            false,
-            scratch,
-        );
-    }
-
-    #[inline]
-    fn linear_batch_prequant(
-        &self,
-        x: &[f32],
-        xq: &QuantizedActivationsI8,
-        bias: Option<&[f32]>,
-        out: &mut [f32],
-        scratch: &mut Vec<f32>,
-    ) {
-        linear_q4_group_batch_prequant(
-            x,
-            self.cols,
-            xq,
-            &self.packed,
-            &self.scales,
-            self.rows,
-            bias,
-            out,
-            false,
-            scratch,
-        );
-    }
-}
-
-#[derive(Debug, Clone)]
 struct MarianLinear {
-    w: Q4Matrix,
+    w: Q4Linear,
     b: Vec<f32>,
 }
 
@@ -170,7 +46,7 @@ impl MarianLinear {
         cols: usize,
         prepack_4row: bool,
     ) -> Result<Self, &'static str> {
-        let w = Q4Matrix::from_reader(r, rows, cols, prepack_4row)?;
+        let w = Q4Linear::from_reader(r, rows, cols, Q4_GROUP_SIZE, prepack_4row)?;
         let b = r.vec_f32(rows)?;
         Ok(Self { w, b })
     }
@@ -440,7 +316,7 @@ pub struct OpusMtEngine {
     ln_eps: f32,
     attn_scale: f32,
     tokenizer: MarianSpmTokenizer,
-    shared: Q4Matrix,
+    shared: Q4Linear,
     embed_positions: Vec<f32>,
     final_logits_bias: Vec<f32>,
     enc_layers: Vec<EncoderLayer>,
@@ -501,7 +377,7 @@ impl OpusMtEngine {
             MarianSpmTokenizer::from_reader(&mut r, eos_token_id, unk_token_id, pad_token_id)?;
 
         // Pre-pack shared embedding for fast lm_head decode MatVec
-        let shared = Q4Matrix::from_reader(&mut r, vocab_size, d_model, true)?;
+        let shared = Q4Linear::from_reader(&mut r, vocab_size, d_model, Q4_GROUP_SIZE, true)?;
         let pos_len = max_pos
             .checked_mul(d_model)
             .ok_or("omt1: embed_positions overflow")?;
@@ -632,7 +508,7 @@ impl OpusMtEngine {
         for (t, &raw_id) in src_ids[..seq_len].iter().enumerate() {
             let id = (raw_id as usize).min(self.vocab_size - 1);
             let dst = &mut h[t * d..(t + 1) * d];
-            self.shared.dequant_row_into(id, dst);
+            self.shared.dequant_row(id, dst);
             if self.emb_scale != 1.0 {
                 scale_slice_f32(dst, self.emb_scale);
             }
@@ -781,7 +657,7 @@ impl OpusMtEngine {
         let id = (tok_id as usize).min(self.vocab_size - 1);
 
         let mut h = vec![0.0f32; d];
-        self.shared.dequant_row_into(id, &mut h);
+        self.shared.dequant_row(id, &mut h);
         if self.emb_scale != 1.0 {
             scale_slice_f32(&mut h, self.emb_scale);
         }
@@ -1121,26 +997,6 @@ impl OpusMtEngine {
         out.push_str(&res.target_token_ids.len().to_string());
         out.push('}');
         out
-    }
-}
-
-fn push_json_escaped(out: &mut String, s: &str) {
-    for ch in s.chars() {
-        match ch {
-            '"' => out.push_str("\\\""),
-            '\\' => out.push_str("\\\\"),
-            '\n' => out.push_str("\\n"),
-            '\r' => out.push_str("\\r"),
-            '\t' => out.push_str("\\t"),
-            c if (c as u32) < 0x20 => {
-                const HEX: &[u8; 16] = b"0123456789abcdef";
-                let code = c as usize;
-                out.push_str("\\u00");
-                out.push(HEX[(code >> 4) & 0xF] as char);
-                out.push(HEX[code & 0xF] as char);
-            }
-            c => out.push(c),
-        }
     }
 }
 

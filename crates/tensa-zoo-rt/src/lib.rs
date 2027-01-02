@@ -5,6 +5,7 @@
 
 pub use tensa_cpu_kernels::{attn, audio, binary, conv, math, norm, quant, rnn, vision};
 
+pub mod nn;
 pub mod simd;
 pub mod tokenizer;
 #[cfg(feature = "wasm")]

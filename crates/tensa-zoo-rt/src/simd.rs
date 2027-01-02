@@ -45,6 +45,26 @@ pub fn linear_batch(
     );
 }
 
+/// 4-frame × 4-row register-tiled SIMD batch GEMM with optional bias:
+/// `out[t, r] = dot(x[t], w[r]) + bias[r]` (or `+=` when `accumulate = true`).
+#[inline(always)]
+#[allow(clippy::too_many_arguments)]
+pub fn linear_batch_opt(
+    x: &[f32],
+    x_stride: usize,
+    t_len: usize,
+    in_dim: usize,
+    w: &[f32],
+    out_dim: usize,
+    bias: Option<&[f32]>,
+    out: &mut [f32],
+    accumulate: bool,
+) {
+    tensa_cpu_kernels::simd::linear_batch(
+        x, x_stride, t_len, in_dim, w, out_dim, bias, out, accumulate,
+    );
+}
+
 /// Single-vector linear layer: `out[r] = dot(w[r], x) + bias[r]`.
 #[inline(always)]
 pub fn linear_vec(
@@ -56,6 +76,19 @@ pub fn linear_vec(
     out: &mut [f32],
 ) {
     tensa_cpu_kernels::simd::linear_vec(x, in_dim, w, out_dim, Some(bias), out);
+}
+
+/// Single-vector linear layer with optional bias: `out[r] = dot(w[r], x) + bias.unwrap_or(0)`.
+#[inline(always)]
+pub fn linear_vec_opt(
+    x: &[f32],
+    in_dim: usize,
+    w: &[f32],
+    out_dim: usize,
+    bias: Option<&[f32]>,
+    out: &mut [f32],
+) {
+    tensa_cpu_kernels::simd::linear_vec(x, in_dim, w, out_dim, bias, out);
 }
 
 /// Vector fused multiply-add: `dst[i] += alpha * src[i]`.

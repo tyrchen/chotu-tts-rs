@@ -5,9 +5,9 @@
 
 use tensa_zoo_rt::BinaryReader;
 use tensa_zoo_rt::attn::{MhaSdpaParams, sdpa_mha_strided_f32};
+use tensa_zoo_rt::nn::Q4Linear;
 use tensa_zoo_rt::quant::{
-    QuantizedActivationsI8, dequant_row_q4_group, dequant_row_q8, linear_q4_group_batch,
-    linear_q4_group_batch_prequant, linear_q8_per_channel_batch_with_scratch,
+    QuantizedActivationsI8, dequant_row_q8, linear_q8_per_channel_batch_with_scratch,
     prepare_q4_activations_i8,
 };
 use tensa_zoo_rt::simd::{
@@ -38,12 +38,7 @@ enum QuantMatrix {
         scales: Vec<f32>,
         data: Vec<i8>,
     },
-    Q4 {
-        rows: usize,
-        cols: usize,
-        scales: Vec<f32>,
-        packed: Vec<u8>,
-    },
+    Q4(Q4Linear),
 }
 
 impl QuantMatrix {
@@ -65,23 +60,13 @@ impl QuantMatrix {
                     data,
                 })
             }
-            BgePrecision::Q4Group64 => {
-                let groups_per_row = cols.div_ceil(Q4_GROUP_SIZE);
-                let scales = r.vec_f16_as_f32(
-                    rows.checked_mul(groups_per_row)
-                        .ok_or("bge: scale overflow")?,
-                )?;
-                let bytes_per_row = cols / 2;
-                let packed = r
-                    .take(rows.checked_mul(bytes_per_row).ok_or("bge: q4 overflow")?)?
-                    .to_vec();
-                Ok(Self::Q4 {
-                    rows,
-                    cols,
-                    scales,
-                    packed,
-                })
-            }
+            BgePrecision::Q4Group64 => Ok(Self::Q4(Q4Linear::from_reader(
+                r,
+                rows,
+                cols,
+                Q4_GROUP_SIZE,
+                false,
+            )?)),
         }
     }
 
@@ -92,21 +77,7 @@ impl QuantMatrix {
             } => {
                 dequant_row_q8(&data[row * *cols..(row + 1) * *cols], scales[row], dst);
             }
-            Self::Q4 {
-                cols,
-                scales,
-                packed,
-                ..
-            } => {
-                let groups_per_row = cols.div_ceil(Q4_GROUP_SIZE);
-                dequant_row_q4_group(
-                    &packed[row * (*cols / 2)..(row + 1) * (*cols / 2)],
-                    &scales[row * groups_per_row..(row + 1) * groups_per_row],
-                    *cols,
-                    Q4_GROUP_SIZE,
-                    dst,
-                );
-            }
+            Self::Q4(q4) => q4.dequant_row(row, dst),
         }
     }
 
@@ -139,27 +110,7 @@ impl QuantMatrix {
                     scratch,
                 );
             }
-            Self::Q4 {
-                rows,
-                cols,
-                scales,
-                packed,
-            } => {
-                linear_q4_group_batch(
-                    x,
-                    *cols,
-                    seq_len,
-                    *cols,
-                    packed,
-                    scales,
-                    Q4_GROUP_SIZE,
-                    *rows,
-                    Some(bias),
-                    out,
-                    false,
-                    scratch,
-                );
-            }
+            Self::Q4(q4) => q4.linear_batch(x, seq_len, Some(bias), out, scratch),
         }
     }
 
@@ -193,25 +144,7 @@ impl QuantMatrix {
                     scratch,
                 );
             }
-            Self::Q4 {
-                rows,
-                cols,
-                scales,
-                packed,
-            } => {
-                linear_q4_group_batch_prequant(
-                    x,
-                    *cols,
-                    xq,
-                    packed,
-                    scales,
-                    *rows,
-                    Some(bias),
-                    out,
-                    false,
-                    scratch,
-                );
-            }
+            Self::Q4(q4) => q4.linear_batch_prequant(x, xq, Some(bias), out, scratch),
         }
     }
 }

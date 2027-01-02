@@ -7,11 +7,8 @@
 
 use tensa_zoo_rt::BinaryReader;
 use tensa_zoo_rt::attn::{MhaSdpaParams, sdpa_mha_kv_cache_f32, sdpa_mha_windowed_f32};
-use tensa_zoo_rt::quant::{
-    PackedQ4Rhs, QuantizedActivationsI8, dequant_row_q4_group, linear_q4_group_batch,
-    linear_q4_group_batch_prequant, linear_q4_group_vec_prequant, linear_q4_packed_vec_prequant,
-    pack_q4_rhs_4row, prepare_q4_activations_i8,
-};
+use tensa_zoo_rt::nn::{Q4Linear, SampleParams, SplitMix64, sample_logits};
+use tensa_zoo_rt::quant::{QuantizedActivationsI8, prepare_q4_activations_i8};
 use tensa_zoo_rt::simd::{
     add_slice_f32, gelu_tanh_inplace, layer_norm_inplace, sample_top_k_top_p,
 };
@@ -25,135 +22,20 @@ const Q4_GROUP_SIZE: usize = 64;
 const GPT_NEO_ATTN_SCALE: f32 = 1.0;
 
 #[derive(Debug, Clone)]
-struct Q4Matrix {
-    rows: usize,
-    cols: usize,
-    scales: Vec<f32>,
-    packed: Vec<u8>,
-    packed_4row: PackedQ4Rhs,
-}
-
-impl Q4Matrix {
-    fn from_reader(
-        r: &mut BinaryReader<'_>,
-        rows: usize,
-        cols: usize,
-    ) -> Result<Self, &'static str> {
-        if cols == 0 || !cols.is_multiple_of(2) {
-            return Err("tllm: q4 cols must be positive and even");
-        }
-        let groups_per_row = cols.div_ceil(Q4_GROUP_SIZE);
-        let scale_count = rows
-            .checked_mul(groups_per_row)
-            .ok_or("tllm: q4 scale count overflow")?;
-        let scales = r.vec_f16_as_f32(scale_count)?;
-        let bytes_per_row = cols / 2;
-        let packed_len = rows
-            .checked_mul(bytes_per_row)
-            .ok_or("tllm: q4 packed length overflow")?;
-        let packed = r.take(packed_len)?.to_vec();
-        let packed_4row = pack_q4_rhs_4row(&packed, &scales, rows, cols, Q4_GROUP_SIZE);
-        Ok(Self {
-            rows,
-            cols,
-            scales,
-            packed,
-            packed_4row,
-        })
-    }
-
-    #[inline]
-    fn dequant_row_into(&self, row: usize, dst: &mut [f32]) {
-        let groups_per_row = self.cols.div_ceil(Q4_GROUP_SIZE);
-        let bytes_per_row = self.cols / 2;
-        dequant_row_q4_group(
-            &self.packed[row * bytes_per_row..(row + 1) * bytes_per_row],
-            &self.scales[row * groups_per_row..(row + 1) * groups_per_row],
-            self.cols,
-            Q4_GROUP_SIZE,
-            dst,
-        );
-    }
-
-    #[inline]
-    fn linear_vec_prequant(
-        &self,
-        x: &[f32],
-        xq: &QuantizedActivationsI8,
-        bias: Option<&[f32]>,
-        out: &mut [f32],
-    ) {
-        if self.packed_4row.out_dim == self.rows {
-            linear_q4_packed_vec_prequant(x, xq, &self.packed_4row, bias, out);
-        } else {
-            linear_q4_group_vec_prequant(x, xq, &self.packed, &self.scales, self.rows, bias, out);
-        }
-    }
-
-    #[inline]
-    fn linear_batch(
-        &self,
-        x: &[f32],
-        seq_len: usize,
-        bias: Option<&[f32]>,
-        out: &mut [f32],
-        scratch: &mut Vec<f32>,
-    ) {
-        linear_q4_group_batch(
-            x,
-            self.cols,
-            seq_len,
-            self.cols,
-            &self.packed,
-            &self.scales,
-            Q4_GROUP_SIZE,
-            self.rows,
-            bias,
-            out,
-            false,
-            scratch,
-        );
-    }
-
-    #[inline]
-    fn linear_batch_prequant(
-        &self,
-        x: &[f32],
-        xq: &QuantizedActivationsI8,
-        bias: Option<&[f32]>,
-        out: &mut [f32],
-        scratch: &mut Vec<f32>,
-    ) {
-        linear_q4_group_batch_prequant(
-            x,
-            self.cols,
-            xq,
-            &self.packed,
-            &self.scales,
-            self.rows,
-            bias,
-            out,
-            false,
-            scratch,
-        );
-    }
-}
-
-#[derive(Debug, Clone)]
 struct GptNeoLayer {
     is_local: bool,
     ln1_w: Vec<f32>,
     ln1_b: Vec<f32>,
-    q_w: Q4Matrix,
-    k_w: Q4Matrix,
-    v_w: Q4Matrix,
-    o_w: Q4Matrix,
+    q_w: Q4Linear,
+    k_w: Q4Linear,
+    v_w: Q4Linear,
+    o_w: Q4Linear,
     o_b: Vec<f32>,
     ln2_w: Vec<f32>,
     ln2_b: Vec<f32>,
-    fc_w: Q4Matrix,
+    fc_w: Q4Linear,
     fc_b: Vec<f32>,
-    proj_w: Q4Matrix,
+    proj_w: Q4Linear,
     proj_b: Vec<f32>,
 }
 
@@ -192,32 +74,6 @@ impl DecodeScratch {
     }
 }
 
-/// Deterministic SplitMix64 PRNG producing uniform `f32` values in `[0.0, 1.0)`.
-#[derive(Debug, Clone, Copy)]
-struct SplitMix64 {
-    state: u64,
-}
-
-impl SplitMix64 {
-    #[inline]
-    const fn new(seed: u64) -> Self {
-        Self {
-            state: seed ^ 0x9e37_79b9_7f4a_7c15,
-        }
-    }
-
-    #[inline]
-    fn next_u01(&mut self) -> f32 {
-        self.state = self.state.wrapping_add(0x9e37_79b9_7f4a_7c15);
-        let mut z = self.state;
-        z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
-        z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
-        z ^= z >> 31;
-        // 24-bit mantissa precision in [0, 1)
-        ((z >> 40) as u32) as f32 * (1.0 / 16_777_216.0)
-    }
-}
-
 /// Pure-Rust `roneneldan/TinyStories-33M` GPT-Neo causal LM engine with KV-cache,
 /// alternating global/local (`window = 256`) attention, Group-64 Q4 SDOT weights,
 /// embedded GPT-2 `ByteBpeTokenizer`, and Top-K / Top-P streaming generation.
@@ -232,7 +88,7 @@ pub struct TinyStoriesEngine {
     eos_token_id: u32,
     ln_eps: f32,
     tokenizer: ByteBpeTokenizer,
-    wte: Q4Matrix,
+    wte: Q4Linear,
     wpe: Vec<f32>,
     layers: Vec<GptNeoLayer>,
     ln_f_w: Vec<f32>,
@@ -280,7 +136,7 @@ impl TinyStoriesEngine {
         let attn_flags = r.take(num_layers)?.to_vec();
         let tokenizer = ByteBpeTokenizer::from_reader(&mut r)?;
 
-        let wte = Q4Matrix::from_reader(&mut r, vocab_size, hidden)?;
+        let wte = Q4Linear::from_reader(&mut r, vocab_size, hidden, Q4_GROUP_SIZE, true)?;
         let wpe_len = max_pos.checked_mul(hidden).ok_or("tllm: wpe overflow")?;
         let wpe = r.vec_f16_as_f32(wpe_len)?;
 
@@ -288,16 +144,16 @@ impl TinyStoriesEngine {
         for &flag in &attn_flags {
             let ln1_w = r.vec_f32(hidden)?;
             let ln1_b = r.vec_f32(hidden)?;
-            let q_w = Q4Matrix::from_reader(&mut r, hidden, hidden)?;
-            let k_w = Q4Matrix::from_reader(&mut r, hidden, hidden)?;
-            let v_w = Q4Matrix::from_reader(&mut r, hidden, hidden)?;
-            let o_w = Q4Matrix::from_reader(&mut r, hidden, hidden)?;
+            let q_w = Q4Linear::from_reader(&mut r, hidden, hidden, Q4_GROUP_SIZE, true)?;
+            let k_w = Q4Linear::from_reader(&mut r, hidden, hidden, Q4_GROUP_SIZE, true)?;
+            let v_w = Q4Linear::from_reader(&mut r, hidden, hidden, Q4_GROUP_SIZE, true)?;
+            let o_w = Q4Linear::from_reader(&mut r, hidden, hidden, Q4_GROUP_SIZE, true)?;
             let o_b = r.vec_f32(hidden)?;
             let ln2_w = r.vec_f32(hidden)?;
             let ln2_b = r.vec_f32(hidden)?;
-            let fc_w = Q4Matrix::from_reader(&mut r, intermediate, hidden)?;
+            let fc_w = Q4Linear::from_reader(&mut r, intermediate, hidden, Q4_GROUP_SIZE, true)?;
             let fc_b = r.vec_f32(intermediate)?;
-            let proj_w = Q4Matrix::from_reader(&mut r, hidden, intermediate)?;
+            let proj_w = Q4Linear::from_reader(&mut r, hidden, intermediate, Q4_GROUP_SIZE, true)?;
             let proj_b = r.vec_f32(hidden)?;
             layers.push(GptNeoLayer {
                 is_local: flag != 0,
@@ -434,7 +290,7 @@ impl TinyStoriesEngine {
         for (t, &raw_id) in prefix_ids[..seq_len].iter().enumerate() {
             let id = (raw_id as usize).min(self.vocab_size - 1);
             let dst = &mut h[t * d..(t + 1) * d];
-            self.wte.dequant_row_into(id, dst);
+            self.wte.dequant_row(id, dst);
             add_slice_f32(dst, &self.wpe[t * d..(t + 1) * d]);
         }
 
@@ -544,7 +400,7 @@ impl TinyStoriesEngine {
         let id = (token_id as usize).min(self.vocab_size - 1);
 
         let sc = &mut self.scratch;
-        self.wte.dequant_row_into(id, &mut sc.h);
+        self.wte.dequant_row(id, &mut sc.h);
         add_slice_f32(&mut sc.h, &self.wpe[pos * d..(pos + 1) * d]);
 
         let new_kv_len = self.kv_len + 1;
@@ -662,12 +518,18 @@ impl TinyStoriesEngine {
         let mut all_ids = prompt_ids.clone();
         let mut cur_token = prompt_ids.last().copied().unwrap_or(self.eos_token_id);
         let mut rng = SplitMix64::new(seed);
+        let sample = SampleParams {
+            temperature,
+            top_k,
+            top_p,
+        };
 
         for _ in 0..max_new_tokens {
             if self.kv_len >= self.max_pos {
                 break;
             }
-            let next_id = self.step_token(cur_token, temperature, top_k, top_p, rng.next_u01());
+            let logits = self.forward_token_logits(cur_token);
+            let next_id = sample_logits(logits, &sample, &mut rng) as u32;
             if next_id == self.eos_token_id {
                 break;
             }

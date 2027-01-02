@@ -7,10 +7,10 @@
 
 use tensa_zoo_rt::BinaryReader;
 use tensa_zoo_rt::attn::{MhaSdpaParams, RopeMode, rope_inplace_f32, sdpa_mha_windowed_f32};
+use tensa_zoo_rt::nn::{Q4Linear, push_json_escaped};
 use tensa_zoo_rt::norm::layer_norm_inplace;
 use tensa_zoo_rt::quant::{
-    QuantizedActivationsI8, dequant_row_q4_group, dequant_row_q8, linear_q4_group_batch,
-    linear_q4_group_batch_prequant, linear_q4_group_vec, linear_q8_per_channel_batch_with_scratch,
+    QuantizedActivationsI8, dequant_row_q8, linear_q8_per_channel_batch_with_scratch,
     prepare_q4_activations_i8,
 };
 use tensa_zoo_rt::simd::{
@@ -46,12 +46,7 @@ enum QuantMatrix {
         scales: Vec<f32>,
         data: Vec<i8>,
     },
-    Q4 {
-        rows: usize,
-        cols: usize,
-        scales: Vec<f32>,
-        packed: Vec<u8>,
-    },
+    Q4(Q4Linear),
 }
 
 impl QuantMatrix {
@@ -76,34 +71,20 @@ impl QuantMatrix {
                     data,
                 })
             }
-            MATRIX_Q4_GROUP64 => {
-                if cols == 0 || !cols.is_multiple_of(2) {
-                    return Err("etin: q4 cols must be positive and even");
-                }
-                let groups_per_row = cols.div_ceil(Q4_GROUP_SIZE);
-                let scale_count = rows
-                    .checked_mul(groups_per_row)
-                    .ok_or("etin: q4 scale count overflow")?;
-                let scales = r.vec_f16_as_f32(scale_count)?;
-                let bytes_per_row = cols / 2;
-                let packed_len = rows
-                    .checked_mul(bytes_per_row)
-                    .ok_or("etin: q4 packed length overflow")?;
-                let packed = r.take(packed_len)?.to_vec();
-                Ok(Self::Q4 {
-                    rows,
-                    cols,
-                    scales,
-                    packed,
-                })
-            }
+            MATRIX_Q4_GROUP64 => Ok(Self::Q4(Q4Linear::from_reader(
+                r,
+                rows,
+                cols,
+                Q4_GROUP_SIZE,
+                false,
+            )?)),
             _ => Err("etin: unknown matrix quantization tag"),
         }
     }
 
     #[inline]
     const fn is_q4(&self) -> bool {
-        matches!(self, Self::Q4 { .. })
+        matches!(self, Self::Q4(_))
     }
 
     #[inline]
@@ -114,36 +95,14 @@ impl QuantMatrix {
             } => {
                 dequant_row_q8(&data[row * *cols..(row + 1) * *cols], scales[row], dst);
             }
-            Self::Q4 {
-                cols,
-                scales,
-                packed,
-                ..
-            } => {
-                let groups_per_row = cols.div_ceil(Q4_GROUP_SIZE);
-                let bytes_per_row = *cols / 2;
-                dequant_row_q4_group(
-                    &packed[row * bytes_per_row..(row + 1) * bytes_per_row],
-                    &scales[row * groups_per_row..(row + 1) * groups_per_row],
-                    *cols,
-                    Q4_GROUP_SIZE,
-                    dst,
-                );
-            }
+            Self::Q4(q4) => q4.dequant_row(row, dst),
         }
     }
 
     #[inline]
     fn linear_vec(&self, x: &[f32], bias: Option<&[f32]>, out: &mut [f32], scratch: &mut Vec<f32>) {
         match self {
-            Self::Q4 {
-                rows,
-                cols,
-                scales,
-                packed,
-            } => {
-                linear_q4_group_vec(x, *cols, packed, scales, Q4_GROUP_SIZE, *rows, bias, out);
-            }
+            Self::Q4(q4) => q4.linear_vec(x, bias, out),
             Self::Int8 {
                 rows,
                 cols,
@@ -170,27 +129,7 @@ impl QuantMatrix {
                     x, *cols, seq_len, *cols, data, scales, *rows, None, out, false, scratch,
                 );
             }
-            Self::Q4 {
-                rows,
-                cols,
-                scales,
-                packed,
-            } => {
-                linear_q4_group_batch(
-                    x,
-                    *cols,
-                    seq_len,
-                    *cols,
-                    packed,
-                    scales,
-                    Q4_GROUP_SIZE,
-                    *rows,
-                    None,
-                    out,
-                    false,
-                    scratch,
-                );
-            }
+            Self::Q4(q4) => q4.linear_batch(x, seq_len, None, out, scratch),
         }
     }
 
@@ -214,16 +153,7 @@ impl QuantMatrix {
                     x, *cols, seq_len, *cols, data, scales, *rows, None, out, false, scratch,
                 );
             }
-            Self::Q4 {
-                rows,
-                cols,
-                scales,
-                packed,
-            } => {
-                linear_q4_group_batch_prequant(
-                    x, *cols, xq, packed, scales, *rows, None, out, false, scratch,
-                );
-            }
+            Self::Q4(q4) => q4.linear_batch_prequant(x, xq, None, out, scratch),
         }
     }
 }
@@ -743,26 +673,6 @@ fn build_filled_sentence(text: &str, mask_byte_pos: Option<usize>, token: &str) 
     out.push_str(piece);
     out.push_str(suffix);
     out
-}
-
-fn push_json_escaped(out: &mut String, s: &str) {
-    for ch in s.chars() {
-        match ch {
-            '"' => out.push_str("\\\""),
-            '\\' => out.push_str("\\\\"),
-            '\n' => out.push_str("\\n"),
-            '\r' => out.push_str("\\r"),
-            '\t' => out.push_str("\\t"),
-            c if (c as u32) < 0x20 => {
-                const HEX: &[u8; 16] = b"0123456789abcdef";
-                let code = c as usize;
-                out.push_str("\\u00");
-                out.push(HEX[(code >> 4) & 0xF] as char);
-                out.push(HEX[code & 0xF] as char);
-            }
-            c => out.push(c),
-        }
-    }
 }
 
 fn push_f32_compact(out: &mut String, val: f32) {

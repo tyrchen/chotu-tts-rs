@@ -4,18 +4,15 @@
 
 use tensa_zoo_rt::BinaryReader;
 use tensa_zoo_rt::attn::{MhaSdpaParams, sdpa_mha_strided_f32};
-use tensa_zoo_rt::conv::{
-    Conv2dParams, ConvTranspose2dParams, conv_transpose_2d_f32, conv2d_1x1_prepacked_fused,
-    conv2d_f32_fused, conv2d_winograd_3x3_prepacked, prepack_conv2d_1x1_weight,
-    prepack_winograd_3x3_filter, winograd_3x3_packed_filter_len,
-};
+use tensa_zoo_rt::conv::{ConvTranspose2dParams, conv_transpose_2d_f32};
+use tensa_zoo_rt::nn::Conv2dLayer;
 use tensa_zoo_rt::quant::{
     QuantizedActivationsI8, linear_q4_group_batch, linear_q4_group_batch_prequant,
     linear_q8_per_channel_batch_with_scratch, prepare_q4_activations_i8,
 };
 use tensa_zoo_rt::simd::{
     EpilogueAct, add_slice_f32, gelu_exact_inplace, layer_norm_inplace,
-    layer_scale_add_residual_f32, packed_rhs_len, relu_inplace,
+    layer_scale_add_residual_f32, relu_inplace,
 };
 use tensa_zoo_rt::vision::{ResizeMode, bicubic_resize_2d_f32, bilinear_resize_2d_f32};
 
@@ -212,22 +209,7 @@ impl QuantMatrix {
 }
 
 #[derive(Debug, Clone)]
-enum ConvWeight {
-    Unpacked(Vec<f32>),
-    Pointwise1x1(Vec<f32>),
-    Winograd3x3(Vec<f32>),
-}
-
-#[derive(Debug, Clone)]
-struct ConvLayer {
-    in_c: usize,
-    out_c: usize,
-    k: usize,
-    stride: usize,
-    pad: usize,
-    weight: ConvWeight,
-    bias: Option<Vec<f32>>,
-}
+struct ConvLayer(Conv2dLayer);
 
 impl ConvLayer {
     #[allow(clippy::too_many_arguments)]
@@ -251,96 +233,9 @@ impl ConvLayer {
         } else {
             None
         };
-        let weight = if k == 1 && stride == 1 && pad == 0 {
-            let mut packed = vec![0.0f32; packed_rhs_len(out_c, in_c)];
-            prepack_conv2d_1x1_weight(&raw, out_c, in_c, &mut packed);
-            ConvWeight::Pointwise1x1(packed)
-        } else if k == 3 && stride == 1 && pad == 1 && in_c >= 8 && out_c >= 8 {
-            let mut packed = vec![0.0f32; winograd_3x3_packed_filter_len(out_c, in_c)];
-            prepack_winograd_3x3_filter(&raw, out_c, in_c, &mut packed);
-            ConvWeight::Winograd3x3(packed)
-        } else {
-            ConvWeight::Unpacked(raw)
-        };
-        Ok(Self {
-            in_c,
-            out_c,
-            k,
-            stride,
-            pad,
-            weight,
-            bias,
-        })
-    }
-
-    fn forward_into(
-        &self,
-        input: &[f32],
-        in_h: usize,
-        in_w: usize,
-        act: EpilogueAct,
-        out: &mut Vec<f32>,
-        scratch: &mut Vec<f32>,
-    ) -> (usize, usize) {
-        let p = Conv2dParams {
-            in_channels: self.in_c,
-            out_channels: self.out_c,
-            in_h,
-            in_w,
-            kernel_h: self.k,
-            kernel_w: self.k,
-            stride_h: self.stride,
-            stride_w: self.stride,
-            pad_h: self.pad,
-            pad_w: self.pad,
-            dilation_h: 1,
-            dilation_w: 1,
-            groups: 1,
-        };
-        let (oh, ow) = p.out_hw();
-        let need = self.out_c * oh * ow;
-        out.resize(need, 0.0);
-        match &self.weight {
-            ConvWeight::Pointwise1x1(pw) => {
-                conv2d_1x1_prepacked_fused(
-                    input,
-                    pw,
-                    self.bias.as_deref(),
-                    self.in_c,
-                    self.out_c,
-                    oh * ow,
-                    act,
-                    &mut out[..need],
-                    scratch,
-                );
-            }
-            ConvWeight::Winograd3x3(pw) => {
-                conv2d_winograd_3x3_prepacked(
-                    input,
-                    pw,
-                    self.bias.as_deref(),
-                    self.in_c,
-                    self.out_c,
-                    in_h,
-                    in_w,
-                    act,
-                    &mut out[..need],
-                    scratch,
-                );
-            }
-            ConvWeight::Unpacked(w) => {
-                conv2d_f32_fused(
-                    input,
-                    w,
-                    self.bias.as_deref(),
-                    p,
-                    act,
-                    &mut out[..need],
-                    scratch,
-                );
-            }
-        }
-        (oh, ow)
+        Ok(Self(Conv2dLayer::from_square(
+            raw, bias, in_c, out_c, k, stride, pad, 1,
+        )))
     }
 
     fn forward(
@@ -351,9 +246,7 @@ impl ConvLayer {
         act: EpilogueAct,
         scratch: &mut Vec<f32>,
     ) -> (Vec<f32>, usize, usize) {
-        let mut out = Vec::new();
-        let (oh, ow) = self.forward_into(input, in_h, in_w, act, &mut out, scratch);
-        (out, oh, ow)
+        self.0.forward(input, in_h, in_w, act, scratch)
     }
 }
 
@@ -513,7 +406,7 @@ impl FusionLayer {
         target_w: usize,
         scratch: &mut Vec<f32>,
     ) -> Vec<f32> {
-        let channels = self.projection.in_c;
+        let channels = self.projection.0.in_channels();
         if let (Some(res1), Some((res, rh, rw))) = (&self.res1, residual) {
             let res_processed = if rh != h || rw != w {
                 let aligned =
@@ -1160,7 +1053,7 @@ impl DepthAnythingEngine {
             .forward(&f3, h8, w8, EpilogueAct::None, &mut scratch);
         let head1_up = bilinear_resize_2d(
             &head1,
-            self.head_conv1.out_c,
+            self.head_conv1.0.out_channels(),
             h8,
             w8,
             height,
