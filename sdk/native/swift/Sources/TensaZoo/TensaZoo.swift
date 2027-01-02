@@ -78,6 +78,22 @@ private func createHandle(
     return handle
 }
 
+private func createOutHandle(
+    from modelData: Data,
+    ctor: (UnsafePointer<UInt8>?, Int, UnsafeMutablePointer<OpaquePointer?>?) -> TzStatus
+) throws -> OpaquePointer {
+    var outHandle: OpaquePointer? = nil
+    let status: TzStatus = modelData.withUnsafeBytes { raw in
+        let base = raw.bindMemory(to: UInt8.self).baseAddress
+        return ctor(base, modelData.count, &outHandle)
+    }
+    try checkStatus(status)
+    guard let handle = outHandle else {
+        throw TensaZooError.modelLoad(TensaZooError.lastErrorMessage())
+    }
+    return handle
+}
+
 /// Calls a UTF-8 buffer-writing FFI function with automatic resize-and-retry on
 /// `TZ_ERR_BUFFER_TOO_SMALL` (for idempotent calls).
 private func readUtf8WithRetry(
@@ -979,5 +995,110 @@ public final class MiniLmReranker {
         }
         try checkStatus(status)
         return RerankScore(logit: logit, score: prob)
+    }
+}
+
+// MARK: - 14. Moonshine-Tiny 27M English ASR
+
+/// `UsefulSensors/moonshine-tiny` (27.1M) English speech recognition engine.
+public final class MoonshineTranscriber {
+    private let handle: OpaquePointer
+
+    /// Loads a Moonshine-Tiny ASR engine from in-memory `.mshn` checkpoint bytes.
+    public init(modelData: Data) throws {
+        self.handle = try createOutHandle(from: modelData, ctor: tz_moonshine_create)
+    }
+
+    /// Loads a Moonshine-Tiny ASR engine from a `.mshn` file path.
+    public convenience init(modelPath: String) throws {
+        let data = try Data(contentsOf: URL(fileURLWithPath: modelPath))
+        try self.init(modelData: data)
+    }
+
+    deinit {
+        tz_moonshine_free(handle)
+    }
+
+    /// Transcribes mono 16 kHz `Float` PCM (`[-1.0, 1.0]`) into English UTF-8 text.
+    ///
+    /// Passing `maxTokens == 0` uses Moonshine's duration-adaptive token budget.
+    public func transcribe(
+        pcm16khz: [Float],
+        maxTokens: Int = 0,
+        initialBufferBytes: Int = 1024
+    ) throws -> String {
+        return try readUtf8WithRetry(initialCapacity: initialBufferBytes) { dst, cap, outLen in
+            pcm16khz.withUnsafeBufferPointer { inBuf in
+                tz_moonshine_transcribe(
+                    handle,
+                    inBuf.baseAddress,
+                    inBuf.count,
+                    maxTokens,
+                    dst,
+                    cap,
+                    outLen
+                )
+            }
+        }
+    }
+}
+
+// MARK: - 15. OpenMed-PII 33M 54-Class Privacy Redaction
+
+/// Redaction masking style for `OpenMedPii.redactJson(_:minScore:maskStyle:)`.
+public enum PiiMaskStyle: Int32, Equatable, Sendable {
+    /// Replaces each detected PII span with an uppercase bracketed entity tag (e.g. `[EMAIL]`, `[SSN]`).
+    case label = 0
+    /// Replaces each detected PII span with fixed asterisks (`***`).
+    case asterisks = 1
+}
+
+/// `OpenMed/OpenMed-PII-ClinicalE5-Small-33M-v1` 54-class privacy redaction and NER engine.
+public final class OpenMedPii {
+    private let handle: OpaquePointer
+
+    /// Loads an OpenMed-PII engine from in-memory `.pii` checkpoint bytes.
+    public init(modelData: Data) throws {
+        self.handle = try createOutHandle(from: modelData, ctor: tz_pii_create)
+    }
+
+    /// Loads an OpenMed-PII engine from a `.pii` file path.
+    public convenience init(modelPath: String) throws {
+        let data = try Data(contentsOf: URL(fileURLWithPath: modelPath))
+        try self.init(modelData: data)
+    }
+
+    deinit {
+        tz_pii_free(handle)
+    }
+
+    /// Detects PII entity spans with confidence `>= minScore` and returns a JSON array string.
+    public func detectJson(
+        _ text: String,
+        minScore: Float = 0.5,
+        initialBufferBytes: Int = 4096
+    ) throws -> String {
+        let initCap = max(initialBufferBytes, text.utf8.count * 4 + 256)
+        return try readUtf8WithRetry(initialCapacity: initCap) { dst, cap, outLen in
+            text.withCString { cText in
+                tz_pii_detect_json(handle, cText, minScore, dst, cap, outLen)
+            }
+        }
+    }
+
+    /// Redacts detected PII spans with confidence `>= minScore` and returns a JSON string
+    /// `{"redacted":"...","spans":[...]}`.
+    public func redactJson(
+        _ text: String,
+        minScore: Float = 0.5,
+        maskStyle: PiiMaskStyle = .label,
+        initialBufferBytes: Int = 4096
+    ) throws -> String {
+        let initCap = max(initialBufferBytes, text.utf8.count * 4 + 256)
+        return try readUtf8WithRetry(initialCapacity: initCap) { dst, cap, outLen in
+            text.withCString { cText in
+                tz_pii_redact_json(handle, cText, minScore, maskStyle.rawValue, dst, cap, outLen)
+            }
+        }
     }
 }

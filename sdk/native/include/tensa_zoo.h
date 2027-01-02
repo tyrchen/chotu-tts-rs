@@ -1,7 +1,7 @@
 /*
  * tensa_zoo.h — Unified C99/C++ FFI header for tensa-zoo native edge AI engines.
  *
- * Exposes 13 pure-Rust inference engines compiled into libtensa_zoo_ffi:
+ * Exposes 15 pure-Rust inference engines compiled into libtensa_zoo_ffi:
  *    1. Silero VAD v5          (tz_vad_*)
  *    2. GTCRN Speech Denoise   (tz_gtcrn_*)
  *    3. OpenWakeWord KWS       (tz_oww_*)
@@ -15,6 +15,8 @@
  *   11. TinyASR Bilingual ASR  (tz_tinyasr_*)
  *   12. Chotu-TTS v0.3 Speech  (tz_chotu_tts_*)
  *   13. MiniLM-L6-v2 Reranker  (tz_reranker_*)
+ *   14. Moonshine-Tiny 27M ASR (tz_moonshine_*)
+ *   15. OpenMed-PII 33M NER    (tz_pii_*)
  *
  * Thread safety:
  *   - Error strings returned by tz_last_error() are thread-local and remain
@@ -23,8 +25,9 @@
  *     ChotuTts; and Glossa during tz_glossa_load_lexicon) must not be mutated
  *     concurrently from multiple threads without external locking.
  *   - Immutable handles (BgeZh, YuNet, RealEsrgan, PpOcr, TinyAsr,
- *     MiniLmReranker, and Glossa during tz_glossa_translate) are safe for
- *     concurrent read-only inference calls across threads.
+ *     MiniLmReranker, MoonshineHandle, PiiHandle, and Glossa during
+ *     tz_glossa_translate) are safe for concurrent read-only inference calls
+ *     across threads.
  *   - Calling any tz_*_free(NULL) is a safe no-op.
  */
 
@@ -126,6 +129,12 @@ typedef struct TzChotuTts TzChotuTts;
 
 /** Opaque handle for MiniLM-L6-v2 cross-encoder semantic reranker. */
 typedef struct TzMiniLmReranker TzMiniLmReranker;
+
+/** Opaque handle for Moonshine-Tiny 27M English ASR encoder-decoder. */
+typedef struct TzMoonshineHandle TzMoonshineHandle;
+
+/** Opaque handle for OpenMed-PII 33M 54-class privacy redaction and NER. */
+typedef struct TzPiiHandle TzPiiHandle;
 
 /**
  * Returns the null-terminated library version string (e.g. "0.4.0").
@@ -618,6 +627,91 @@ TzStatus tz_reranker_score(
     size_t max_len,
     float *out_logit,
     float *out_score
+);
+
+/* ========================================================================= */
+/* 14. Moonshine-Tiny 27M English ASR (moonshine-tiny-core)                  */
+/* ========================================================================= */
+
+/**
+ * Creates a Moonshine-Tiny English ASR engine from an in-memory .mshn buffer.
+ * Writes the new handle to *out on TZ_OK, or sets *out = NULL on failure.
+ */
+TzStatus tz_moonshine_create(
+    const uint8_t *bytes,
+    size_t len,
+    TzMoonshineHandle **out
+);
+
+/** Frees a Moonshine-Tiny handle. Passing NULL is a safe no-op. */
+void tz_moonshine_free(TzMoonshineHandle *handle);
+
+/**
+ * Transcribes mono 16 kHz f32 PCM samples ([-1.0, 1.0]) into UTF-8 English
+ * text and writes the NUL-terminated transcript into out_utf8.
+ *
+ * Passing max_tokens == 0 selects Moonshine's duration-adaptive token cap.
+ * If out_len is non-NULL, receives the UTF-8 byte length excluding NUL.
+ */
+TzStatus tz_moonshine_transcribe(
+    const TzMoonshineHandle *handle,
+    const float *pcm_16khz,
+    size_t num_samples,
+    size_t max_tokens,
+    char *out_utf8,
+    size_t out_cap,
+    size_t *out_len
+);
+
+/* ========================================================================= */
+/* 15. OpenMed-PII 33M 54-Class Privacy Redaction (openmed-pii-core)         */
+/* ========================================================================= */
+
+/**
+ * Creates an OpenMed-PII 33M engine from an in-memory .pii checkpoint buffer.
+ * Writes the new handle to *out on TZ_OK, or sets *out = NULL on failure.
+ */
+TzStatus tz_pii_create(
+    const uint8_t *bytes,
+    size_t len,
+    TzPiiHandle **out
+);
+
+/** Frees an OpenMed-PII handle. Passing NULL is a safe no-op. */
+void tz_pii_free(TzPiiHandle *handle);
+
+/**
+ * Detects PII entity spans in NUL-terminated UTF-8 text_utf8 with confidence
+ * >= min_score and writes a NUL-terminated JSON array into out_json.
+ *
+ * If out_len is non-NULL, receives the UTF-8 byte length excluding NUL.
+ */
+TzStatus tz_pii_detect_json(
+    const TzPiiHandle *handle,
+    const char *text_utf8,
+    float min_score,
+    char *out_json,
+    size_t out_cap,
+    size_t *out_len
+);
+
+/**
+ * Redacts detected PII spans in NUL-terminated UTF-8 text_utf8 with confidence
+ * >= min_score and writes a NUL-terminated JSON object
+ * {"redacted":"...","spans":[...]} into out_json.
+ *
+ * mask_style: 0 = bracketed entity label tag (e.g. [EMAIL], [SSN]),
+ *             1 = fixed asterisks (***).
+ * If out_len is non-NULL, receives the UTF-8 byte length excluding NUL.
+ */
+TzStatus tz_pii_redact_json(
+    const TzPiiHandle *handle,
+    const char *text_utf8,
+    float min_score,
+    int32_t mask_style,
+    char *out_json,
+    size_t out_cap,
+    size_t *out_len
 );
 
 #ifdef __cplusplus

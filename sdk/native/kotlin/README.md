@@ -1,6 +1,6 @@
 # Tensa-Zoo Native FFI SDK — Kotlin / Android / JVM & Apple Build Guide
 
-`sdk/native` compiles 13 pure-Rust `tensa-zoo` engines (`Silero VAD v5`, `GTCRN`, `OpenWakeWord`, `BGE-small-zh-v1.5`, `YuNet`, `Real-ESRGAN x4v3`, `TinyStories-33M`, `SmolLM2-135M-Instruct`, `Glossa EN->ZH`, `PP-OCRv5 Mobile`, `TinyASR`, `Chotu-TTS v0.3`, and `MiniLM-L6-v2 Reranker`) into a single C ABI library (`libtensa_zoo_ffi.a` / `libtensa_zoo_ffi.so` / `libtensa_zoo_ffi.dylib`) with zero Python or C++ runtime dependencies.
+`sdk/native` compiles 15 pure-Rust `tensa-zoo` engines (`Silero VAD v5`, `GTCRN`, `OpenWakeWord`, `BGE-small-zh-v1.5`, `YuNet`, `Real-ESRGAN x4v3`, `TinyStories-33M`, `SmolLM2-135M-Instruct`, `Glossa EN->ZH`, `PP-OCRv5 Mobile`, `TinyASR`, `Chotu-TTS v0.3`, `MiniLM-L6-v2 Reranker`, `Moonshine-Tiny 27M`, and `OpenMed-PII 33M`) into a single C ABI library (`libtensa_zoo_ffi.a` / `libtensa_zoo_ffi.so` / `libtensa_zoo_ffi.dylib`) with zero Python or C++ runtime dependencies.
 
 ## 1. Android (`aarch64-linux-android` & `x86_64-linux-android`)
 
@@ -11,14 +11,14 @@ rustup target add aarch64-linux-android x86_64-linux-android
 cargo install cargo-ndk
 ```
 
-Build shared libraries directly into your Android app's `jniLibs/` directory:
+Build shared libraries directly into your Android app's `jniLibs/` directory (add `--features jni` to enable direct `TensaZooJni` zero-dependency JNI bindings without JNA):
 
 ```bash
 cargo ndk \
   -t arm64-v8a \
   -t x86_64 \
   -o app/src/main/jniLibs \
-  build --release --manifest-path sdk/native/Cargo.toml
+  build --release --features jni --manifest-path sdk/native/Cargo.toml
 ```
 
 Add JNA to your Android `build.gradle.kts`:

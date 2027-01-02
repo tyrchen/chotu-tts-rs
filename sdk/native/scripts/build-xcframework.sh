@@ -6,9 +6,12 @@
 #   sdk/native/scripts/build-xcframework.sh [options]
 #
 # Options:
-#   --output <path>     Output .xcframework path (default: <target_dir>/TensaZoo.xcframework)
-#   --targets <list>    Comma-separated Rust Apple targets
-#                       (default: aarch64-apple-darwin,aarch64-apple-ios,aarch64-apple-ios-sim)
+#   --output <path>     Output .xcframework path or parent directory
+#                       (default: <target_dir>/TensaZoo.xcframework; directory
+#                       paths without .xcframework suffix become <path>/TensaZoo.xcframework)
+#   --targets <list>    Comma-separated Rust Apple targets or aliases
+#                       (aliases: macos, macos-arm64, macos-x64, ios, ios-sim;
+#                       default: aarch64-apple-darwin,aarch64-apple-ios,aarch64-apple-ios-sim)
 #   --skip-build        Reuse existing release staticlibs instead of running cargo build
 #   -h, --help          Show this help text
 
@@ -24,7 +27,24 @@ OUTPUT_PATH=""
 SKIP_BUILD=0
 
 usage() {
-    sed -n '2,14p' "$0" | sed 's/^# \{0,1\}//'
+    sed -n '2,18p' "$0" | sed 's/^# \{0,1\}//'
+}
+
+resolve_rust_target() {
+    case "$1" in
+        macos)
+            case "$(uname -m)" in
+                arm64|aarch64) echo "aarch64-apple-darwin" ;;
+                x86_64)        echo "x86_64-apple-darwin" ;;
+                *)             echo "error: unsupported macOS host arch '$(uname -m)'" >&2; return 1 ;;
+            esac
+            ;;
+        macos-arm64)          echo "aarch64-apple-darwin" ;;
+        macos-x64|macos-x86_64) echo "x86_64-apple-darwin" ;;
+        ios)                  echo "aarch64-apple-ios" ;;
+        ios-sim)              echo "aarch64-apple-ios-sim" ;;
+        *)                    echo "$1" ;;
+    esac
 }
 
 while [ $# -gt 0 ]; do
@@ -89,6 +109,8 @@ fi
 
 if [ -z "${OUTPUT_PATH}" ]; then
     OUTPUT_PATH="${TARGET_DIR}/TensaZoo.xcframework"
+elif [[ "${OUTPUT_PATH}" != *.xcframework ]]; then
+    OUTPUT_PATH="${OUTPUT_PATH%/}/TensaZoo.xcframework"
 fi
 
 # Stage clean headers directory with tensa_zoo.h + module.modulemap for Swift/Clang import.
@@ -108,8 +130,9 @@ EOF
 IFS=',' read -r -a TARGETS <<< "${TARGETS_CSV}"
 XCFW_ARGS=()
 
-for target in "${TARGETS[@]}"; do
-    [ -n "${target}" ] || continue
+for raw_target in "${TARGETS[@]}"; do
+    [ -n "${raw_target}" ] || continue
+    target="$(resolve_rust_target "${raw_target}")"
     if [ "${SKIP_BUILD}" -eq 0 ]; then
         echo "[XCFramework] Building libtensa_zoo_ffi.a for ${target}..."
         cargo build --release --target "${target}" --manifest-path "${MANIFEST_PATH}"

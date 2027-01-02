@@ -6,7 +6,7 @@
 //! `extern "C"` entrypoint in [`std::panic::catch_unwind`], validates all raw pointers and buffer
 //! bounds, and exposes thread-local error messages via [`tz_last_error`].
 //!
-//! Exposes 13 pure-Rust edge AI engines:
+//! Exposes 15 pure-Rust edge AI engines:
 //! 1. Silero VAD v5 (`tz_vad_*`)
 //! 2. GTCRN Speech Enhancement (`tz_gtcrn_*`)
 //! 3. OpenWakeWord KWS (`tz_oww_*`)
@@ -20,11 +20,15 @@
 //! 11. TinyASR Bilingual ASR (`tz_tinyasr_*`)
 //! 12. Chotu-TTS Streaming Speech Synthesis (`tz_chotu_tts_*`)
 //! 13. MiniLM-L6-v2 Cross-Encoder Reranker (`tz_reranker_*`)
+//! 14. Moonshine-Tiny 27M English ASR (`tz_moonshine_*`)
+//! 15. OpenMed-PII 33M 54-Class Privacy Redaction (`tz_pii_*`)
 
 #![deny(clippy::undocumented_unsafe_blocks)]
 
 mod audio;
 mod ffi;
+#[cfg(feature = "jni")]
+pub mod jni;
 mod nlp;
 mod vision;
 
@@ -32,20 +36,22 @@ use std::ffi::c_char;
 use std::panic::catch_unwind;
 
 pub use audio::{
-    TzChotuTts, TzGtcrn, TzOpenWakeWord, TzSileroVad, TzTinyAsr, tz_chotu_tts_create,
-    tz_chotu_tts_free, tz_chotu_tts_reset, tz_chotu_tts_sample_rate, tz_chotu_tts_synthesize,
-    tz_gtcrn_create, tz_gtcrn_denoise_pcm, tz_gtcrn_free, tz_gtcrn_reset, tz_oww_create,
-    tz_oww_free, tz_oww_process_pcm, tz_oww_reset, tz_oww_wake_word_count, tz_oww_wake_word_name,
+    TzChotuTts, TzGtcrn, TzMoonshineHandle, TzOpenWakeWord, TzSileroVad, TzTinyAsr,
+    tz_chotu_tts_create, tz_chotu_tts_free, tz_chotu_tts_reset, tz_chotu_tts_sample_rate,
+    tz_chotu_tts_synthesize, tz_gtcrn_create, tz_gtcrn_denoise_pcm, tz_gtcrn_free, tz_gtcrn_reset,
+    tz_moonshine_create, tz_moonshine_free, tz_moonshine_transcribe, tz_oww_create, tz_oww_free,
+    tz_oww_process_pcm, tz_oww_reset, tz_oww_wake_word_count, tz_oww_wake_word_name,
     tz_tinyasr_create, tz_tinyasr_free, tz_tinyasr_transcribe, tz_vad_create, tz_vad_free,
     tz_vad_process_chunk, tz_vad_reset,
 };
 pub use ffi::TzStatus;
 pub use nlp::{
-    TzBgeZh, TzGlossa, TzMiniLmReranker, TzSmolLm2, TzTinyStories, TzTokenCallback, tz_bge_create,
-    tz_bge_dim, tz_bge_embed_text, tz_bge_free, tz_glossa_create, tz_glossa_free,
-    tz_glossa_load_lexicon, tz_glossa_translate, tz_reranker_create, tz_reranker_free,
-    tz_reranker_score, tz_smollm2_chat, tz_smollm2_chat_stream, tz_smollm2_create, tz_smollm2_free,
-    tz_smollm2_reset, tz_tinystories_create, tz_tinystories_free, tz_tinystories_generate,
+    TzBgeZh, TzGlossa, TzMiniLmReranker, TzPiiHandle, TzSmolLm2, TzTinyStories, TzTokenCallback,
+    tz_bge_create, tz_bge_dim, tz_bge_embed_text, tz_bge_free, tz_glossa_create, tz_glossa_free,
+    tz_glossa_load_lexicon, tz_glossa_translate, tz_pii_create, tz_pii_detect_json, tz_pii_free,
+    tz_pii_redact_json, tz_reranker_create, tz_reranker_free, tz_reranker_score, tz_smollm2_chat,
+    tz_smollm2_chat_stream, tz_smollm2_create, tz_smollm2_free, tz_smollm2_reset,
+    tz_tinystories_create, tz_tinystories_free, tz_tinystories_generate,
 };
 pub use vision::{
     TzFaceBox, TzPpOcr, TzRealEsrgan, TzYuNet, tz_esrgan_create, tz_esrgan_free, tz_esrgan_scale,
@@ -115,9 +121,11 @@ mod tests {
     }
 
     #[test]
-    fn null_and_invalid_headers_set_last_error_for_all_13_models() {
+    fn null_and_invalid_headers_set_last_error_for_all_15_models() {
         let bad = b"BADMAGIC1234";
         let dummy_vocab = b"{}";
+        let mut moonshine_out: *mut TzMoonshineHandle = ptr::null_mut();
+        let mut pii_out: *mut TzPiiHandle = ptr::null_mut();
 
         // SAFETY: Null and small stack slices are valid arguments for negative tests.
         unsafe {
@@ -174,7 +182,39 @@ mod tests {
             assert!(tz_reranker_create(bad.as_ptr(), bad.len()).is_null());
             assert!(last_error_str().contains("minilm-reranker"));
 
-            // Freeing null pointers must be safe no-ops for all 13 handles.
+            assert_eq!(
+                tz_moonshine_create(bad.as_ptr(), bad.len(), ptr::null_mut()),
+                TzStatus::ErrNullPtr
+            );
+            assert_eq!(
+                tz_moonshine_create(ptr::null(), 16, &mut moonshine_out),
+                TzStatus::ErrNullPtr
+            );
+            assert!(moonshine_out.is_null());
+            assert_eq!(
+                tz_moonshine_create(bad.as_ptr(), bad.len(), &mut moonshine_out),
+                TzStatus::ErrModelLoad
+            );
+            assert!(moonshine_out.is_null());
+            assert!(last_error_str().contains("moonshine-tiny"));
+
+            assert_eq!(
+                tz_pii_create(bad.as_ptr(), bad.len(), ptr::null_mut()),
+                TzStatus::ErrNullPtr
+            );
+            assert_eq!(
+                tz_pii_create(ptr::null(), 16, &mut pii_out),
+                TzStatus::ErrNullPtr
+            );
+            assert!(pii_out.is_null());
+            assert_eq!(
+                tz_pii_create(bad.as_ptr(), bad.len(), &mut pii_out),
+                TzStatus::ErrModelLoad
+            );
+            assert!(pii_out.is_null());
+            assert!(last_error_str().contains("openmed-pii"));
+
+            // Freeing null pointers must be safe no-ops for all 15 handles.
             tz_vad_free(ptr::null_mut());
             tz_gtcrn_free(ptr::null_mut());
             tz_oww_free(ptr::null_mut());
@@ -188,11 +228,13 @@ mod tests {
             tz_tinyasr_free(ptr::null_mut());
             tz_chotu_tts_free(ptr::null_mut());
             tz_reranker_free(ptr::null_mut());
+            tz_moonshine_free(ptr::null_mut());
+            tz_pii_free(ptr::null_mut());
         }
     }
 
     #[test]
-    fn null_handle_operations_fail_cleanly_for_all_13_models() {
+    fn null_handle_operations_fail_cleanly_for_all_15_models() {
         let mut prob = 0.0f32;
         let mut logit = 0.0f32;
         let mut score = 0.0f32;
@@ -396,6 +438,41 @@ mod tests {
                     128,
                     &mut logit,
                     &mut score
+                ),
+                TzStatus::ErrNullPtr
+            );
+            assert_eq!(
+                tz_moonshine_transcribe(
+                    ptr::null(),
+                    out_f32.as_ptr(),
+                    out_f32.len(),
+                    0,
+                    out_text.as_mut_ptr(),
+                    out_text.len(),
+                    &mut count
+                ),
+                TzStatus::ErrNullPtr
+            );
+            assert_eq!(
+                tz_pii_detect_json(
+                    ptr::null(),
+                    c"john@example.com".as_ptr(),
+                    0.5,
+                    out_text.as_mut_ptr(),
+                    out_text.len(),
+                    &mut count
+                ),
+                TzStatus::ErrNullPtr
+            );
+            assert_eq!(
+                tz_pii_redact_json(
+                    ptr::null(),
+                    c"john@example.com".as_ptr(),
+                    0.5,
+                    0,
+                    out_text.as_mut_ptr(),
+                    out_text.len(),
+                    &mut count
                 ),
                 TzStatus::ErrNullPtr
             );
