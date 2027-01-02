@@ -45,9 +45,10 @@ WASM_BUILD_SPECS := \
 
 ALL_WASM_TARGETS := $(foreach s,$(WASM_BUILD_SPECS),$(word 1,$(subst :, ,$(s))))
 
-.PHONY: check check-chotu check-tinyasr check-vad check-glossa check-train check-native-ffi check-release \
+.PHONY: check check-chotu check-tinyasr check-vad check-glossa check-glossa-cli check-train check-native-ffi check-release \
 	pack-inspect test clippy fmt build-all-wasm build-chotu-wasm build-tinyasr-wasm build-silero-wasm \
 	$(ALL_WASM_TARGETS) build-rt-web build-all-web build-studio studio studio-dev demo demo-tinyasr \
+	build-glossa-extension check-glossa-extension package-glossa-extension install-glossa \
 	pack-lexicon fetch-weights fetch-all-weights publish-crate pack-npm-dry-run
 
 RUST_OPT_FLAG = $(if $(filter p,$(1)),,-C opt-level=$(1))
@@ -149,6 +150,39 @@ $(eval $(call CHECK_MODEL_RULE,check-chotu,chotu-tts,))
 $(eval $(call CHECK_MODEL_RULE,check-tinyasr,tinyasr,))
 $(eval $(call CHECK_MODEL_RULE,check-vad,silero-vad,))
 $(eval $(call CHECK_MODEL_RULE,check-glossa,glossa,--release))
+
+check-glossa-cli:
+	cargo clippy -p glossa-cli --all-targets -- -D warnings
+	cargo test -p glossa-cli --release
+
+build-glossa-extension: build-rt-web build-glossa-wasm
+	cd models/glossa/extension && (bun install --frozen-lockfile || bun install) && bun run build
+
+check-glossa-extension: build-rt-web build-glossa-wasm
+	cd models/glossa/extension && (bun install --frozen-lockfile || bun install) && bun run typecheck && bun run test && bun run build
+
+package-glossa-extension: build-rt-web build-glossa-wasm
+	cd models/glossa/extension && (bun install --frozen-lockfile || bun install) && bun run package
+
+GLOSSA_CACHE_DIR ?= $(HOME)/.cache/tensa-zoo/models
+GLOSSA_MODEL_FILES := glossa_en2zh_v6_q4_mixed.glm glossa_en2zh_v5_6.glx glossa_vocab_32k.json
+
+install-glossa:
+	cargo install --path models/glossa/cli --locked --force
+	mkdir -p "$(GLOSSA_CACHE_DIR)"
+	@set -e; for f in $(GLOSSA_MODEL_FILES); do \
+		dst="$(GLOSSA_CACHE_DIR)/$$f"; \
+		if [ -s "$$dst" ]; then \
+			echo "Cached: $$dst"; \
+		elif [ -s "$(STUDIO_MODELS)/$$f" ]; then \
+			echo "Copying $(STUDIO_MODELS)/$$f -> $$dst"; \
+			cp "$(STUDIO_MODELS)/$$f" "$$dst"; \
+		else \
+			echo "Downloading $(HF_MODELS_BASE)/$$f -> $$dst"; \
+			curl -fsSL "$(HF_MODELS_BASE)/$$f" -o "$$dst.tmp" && mv "$$dst.tmp" "$$dst"; \
+		fi; \
+	done
+	@echo "Installed glossa to $$(command -v glossa || echo "$(HOME)/.cargo/bin/glossa") with models in $(GLOSSA_CACHE_DIR)"
 
 check-train:
 	@set -e; for m in $(TRAIN_CRATES); do \

@@ -19,8 +19,11 @@ use std::path::Path;
 use std::process::ExitCode;
 use std::time::Instant;
 
-use args::{Command, EvalChrfArgs, LexiconInspectArgs, TranslateArgs, help_text, parse_args};
+use args::{
+    ClipArgs, Command, EvalChrfArgs, LexiconInspectArgs, TranslateArgs, help_text, parse_args,
+};
 use chrf::{evaluate_corpus, parse_eval_tsv};
+use glossa_core::{GlossaEngine, UserGlossary};
 use glx::{extend_glx_file, format_domain_mask, unpack_glx};
 use models::{load_engine, load_optional_glossary, resolve_model_paths};
 use translate::{count_output_chars, translate_directory, translate_document_parallel};
@@ -50,6 +53,7 @@ where
             Ok(())
         }
         Command::Translate(t) => cmd_translate(&t),
+        Command::Clip(c) => cmd_clip(&c),
         Command::LexiconExtend(ext) => {
             let stats = extend_glx_file(&ext.base_glx, &ext.terms_tsv, &ext.output)?;
             eprintln!(
@@ -96,12 +100,13 @@ fn cmd_translate(args: &TranslateArgs) -> Result<(), String> {
         write_output_text(args.output.as_deref(), &translated)?;
         if args.output.is_some() {
             let (_, cjk) = count_output_chars(&translated);
-            eprintln!(
+            let msg = format!(
                 "Translated stdin in {:.2}s (load {load_ms}ms, {cjk} zh-chars, {:.0} zh-chars/s, jobs={})",
                 elapsed,
                 cjk as f64 / elapsed,
                 args.jobs
             );
+            write_status_line(args.quiet, &mut io::stderr().lock(), &msg)?;
         }
         return Ok(());
     }
@@ -129,7 +134,7 @@ fn cmd_translate(args: &TranslateArgs) -> Result<(), String> {
             args.jobs,
         )?;
         let elapsed = t0.elapsed().as_secs_f64().max(1e-6);
-        eprintln!(
+        let msg = format!(
             "Translated {} file(s) in {:.2}s (load {load_ms}ms, {} zh-chars, {:.0} zh-chars/s, jobs={})",
             stats.files,
             elapsed,
@@ -137,6 +142,7 @@ fn cmd_translate(args: &TranslateArgs) -> Result<(), String> {
             stats.cjk_chars as f64 / elapsed,
             args.jobs
         );
+        write_status_line(args.quiet, &mut io::stderr().lock(), &msg)?;
         return Ok(());
     }
 
@@ -160,7 +166,7 @@ fn cmd_translate(args: &TranslateArgs) -> Result<(), String> {
     write_output_text(target, &translated)?;
     if let Some(dst) = target {
         let (_, cjk) = count_output_chars(&translated);
-        eprintln!(
+        let msg = format!(
             "Translated {} -> {} in {:.2}s (load {load_ms}ms, {cjk} zh-chars, {:.0} zh-chars/s, jobs={})",
             in_path.display(),
             dst.display(),
@@ -168,8 +174,139 @@ fn cmd_translate(args: &TranslateArgs) -> Result<(), String> {
             cjk as f64 / elapsed,
             args.jobs
         );
+        write_status_line(args.quiet, &mut io::stderr().lock(), &msg)?;
     }
     Ok(())
+}
+
+fn cmd_clip(args: &ClipArgs) -> Result<(), String> {
+    let input = read_clipboard()?;
+    if input.trim().is_empty() {
+        return Err("clipboard is empty".into());
+    }
+
+    let t_load = Instant::now();
+    let paths = resolve_model_paths(&args.models)?;
+    let engine = load_engine(&paths)?;
+    let glossary = load_optional_glossary(args.models.glossary.as_deref())?;
+    let load_ms = t_load.elapsed().as_millis();
+
+    let mut stdout = io::stdout().lock();
+    let mut stderr = io::stderr().lock();
+    let _translated = translate_clip_with_io(
+        &engine,
+        &input,
+        glossary.as_ref(),
+        args,
+        load_ms,
+        &mut stdout,
+        &mut stderr,
+        write_clipboard,
+    )?;
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+fn translate_clip_with_io<F>(
+    engine: &GlossaEngine,
+    input: &str,
+    glossary: Option<&UserGlossary>,
+    args: &ClipArgs,
+    load_ms: u128,
+    stdout: &mut impl Write,
+    stderr: &mut impl Write,
+    copy_fn: F,
+) -> Result<String, String>
+where
+    F: FnOnce(&str) -> Result<(), String>,
+{
+    if input.trim().is_empty() {
+        return Err("clipboard is empty".into());
+    }
+
+    let t0 = Instant::now();
+    let translated = translate_document_parallel(
+        engine,
+        input,
+        glossary,
+        args.mode,
+        args.prev_context,
+        args.jobs,
+    );
+    let elapsed_ms = t0.elapsed().as_secs_f64() * 1000.0;
+
+    if args.copy {
+        copy_fn(&translated)?;
+    }
+
+    write_text_to_writer(stdout, &translated)?;
+
+    let (_, cjk) = count_output_chars(&translated);
+    let copied = if args.copy { ", copied" } else { "" };
+    let msg = format!(
+        "Translated clipboard in {elapsed_ms:.0}ms (load {load_ms}ms, {cjk} zh-chars{copied})"
+    );
+    write_status_line(args.quiet, stderr, &msg)?;
+    Ok(translated)
+}
+
+#[cfg(target_os = "macos")]
+fn read_clipboard() -> Result<String, String> {
+    let output = std::process::Command::new("pbpaste")
+        .output()
+        .map_err(|e| format!("failed to run `pbpaste`: {e}"))?;
+    if !output.status.success() {
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        return Err(format!(
+            "`pbpaste` exited with {}: {}",
+            output.status,
+            stderr.trim()
+        ));
+    }
+    String::from_utf8(output.stdout)
+        .map_err(|e| format!("clipboard does not contain valid UTF-8 text: {e}"))
+}
+
+#[cfg(not(target_os = "macos"))]
+fn read_clipboard() -> Result<String, String> {
+    Err(String::from(
+        "`glossa clip` is currently only supported on macOS (uses `pbpaste`/`pbcopy`); \
+         on this platform pipe your clipboard tool into `glossa translate -`",
+    ))
+}
+
+#[cfg(target_os = "macos")]
+fn write_clipboard(text: &str) -> Result<(), String> {
+    use std::process::{Command, Stdio};
+
+    let mut child = Command::new("pbcopy")
+        .stdin(Stdio::piped())
+        .spawn()
+        .map_err(|e| format!("failed to run `pbcopy`: {e}"))?;
+    let mut stdin = child
+        .stdin
+        .take()
+        .ok_or_else(|| String::from("failed to open stdin pipe to `pbcopy`"))?;
+    stdin
+        .write_all(text.as_bytes())
+        .map_err(|e| format!("failed to write to `pbcopy`: {e}"))?;
+    drop(stdin);
+
+    let status = child
+        .wait()
+        .map_err(|e| format!("failed to wait for `pbcopy`: {e}"))?;
+    if !status.success() {
+        return Err(format!("`pbcopy` exited with {status}"));
+    }
+    Ok(())
+}
+
+#[cfg(not(target_os = "macos"))]
+fn write_clipboard(_text: &str) -> Result<(), String> {
+    Err(String::from(
+        "`glossa clip` is currently only supported on macOS (uses `pbpaste`/`pbcopy`); \
+         on this platform pipe your clipboard tool into `glossa translate -`",
+    ))
 }
 
 fn cmd_lexicon_inspect(args: &LexiconInspectArgs) -> Result<(), String> {
@@ -244,6 +381,25 @@ fn cmd_eval_chrf(args: &EvalChrfArgs) -> Result<(), String> {
     Ok(())
 }
 
+fn write_status_line(quiet: bool, out: &mut impl Write, msg: &str) -> Result<(), String> {
+    if quiet {
+        return Ok(());
+    }
+    writeln!(out, "{msg}").map_err(|e| format!("failed to write status: {e}"))
+}
+
+fn write_text_to_writer(writer: &mut impl Write, text: &str) -> Result<(), String> {
+    writer
+        .write_all(text.as_bytes())
+        .map_err(|e| format!("failed to write stdout: {e}"))?;
+    if !text.ends_with('\n') {
+        writer
+            .write_all(b"\n")
+            .map_err(|e| format!("failed to write newline: {e}"))?;
+    }
+    Ok(())
+}
+
 fn write_output_text(dest: Option<&Path>, text: &str) -> Result<(), String> {
     match dest {
         Some(path) => {
@@ -258,15 +414,7 @@ fn write_output_text(dest: Option<&Path>, text: &str) -> Result<(), String> {
         }
         None => {
             let mut stdout = io::stdout().lock();
-            stdout
-                .write_all(text.as_bytes())
-                .map_err(|e| format!("failed to write stdout: {e}"))?;
-            if !text.ends_with('\n') {
-                stdout
-                    .write_all(b"\n")
-                    .map_err(|e| format!("failed to write newline: {e}"))?;
-            }
-            Ok(())
+            write_text_to_writer(&mut stdout, text)
         }
     }
 }
@@ -577,6 +725,216 @@ Simple sentence with `inline_code`.
         assert!(b_out.contains("fn main() { let x = 42; }"));
 
         let _ = fs::remove_dir_all(&root);
+        Ok(())
+    }
+
+    #[test]
+    fn parse_args_clip_and_quiet_flags() -> Result<(), String> {
+        let defaults = parse_args(["clip"])?;
+        match defaults {
+            Command::Clip(c) => {
+                assert_eq!(c.mode, DecodeMode::Greedy);
+                assert!(!c.copy);
+                assert!(!c.quiet);
+                assert!(!c.prev_context);
+                assert_eq!(c.jobs, args::default_jobs());
+                assert!(c.models.model.is_none());
+                assert!(c.models.lexicon.is_none());
+                assert!(c.models.vocab.is_none());
+                assert!(c.models.glossary.is_none());
+            }
+            other => return Err(format!("unexpected command: {other:?}")),
+        }
+
+        let full = parse_args([
+            "clip",
+            "--mode",
+            "auto",
+            "--glossary",
+            "terms.tsv",
+            "--copy",
+            "--quiet",
+            "--model",
+            "custom.glm",
+            "--lexicon",
+            "custom.glx",
+            "--vocab",
+            "vocab.json",
+            "--prev-context",
+            "-j",
+            "2",
+        ])?;
+        match full {
+            Command::Clip(c) => {
+                assert_eq!(c.mode, DecodeMode::Auto);
+                assert!(c.copy);
+                assert!(c.quiet);
+                assert!(c.prev_context);
+                assert_eq!(c.jobs, 2);
+                assert_eq!(c.models.model, Some(PathBuf::from("custom.glm")));
+                assert_eq!(c.models.lexicon, Some(PathBuf::from("custom.glx")));
+                assert_eq!(c.models.vocab, Some(PathBuf::from("vocab.json")));
+                assert_eq!(c.models.glossary, Some(PathBuf::from("terms.tsv")));
+            }
+            other => return Err(format!("unexpected command: {other:?}")),
+        }
+
+        let eq_and_short = parse_args([
+            "clip",
+            "--mode=beam2",
+            "--glossary=g.tsv",
+            "-c",
+            "-q",
+            "--jobs=3",
+        ])?;
+        match eq_and_short {
+            Command::Clip(c) => {
+                assert_eq!(c.mode, DecodeMode::Beam2);
+                assert!(c.copy);
+                assert!(c.quiet);
+                assert_eq!(c.jobs, 3);
+                assert_eq!(c.models.glossary, Some(PathBuf::from("g.tsv")));
+            }
+            other => return Err(format!("unexpected command: {other:?}")),
+        }
+
+        assert_eq!(
+            parse_args(["clip", "--help"])?,
+            Command::Help(args::HelpTopic::Clip)
+        );
+        assert_eq!(
+            parse_args(["help", "clip"])?,
+            Command::Help(args::HelpTopic::Clip)
+        );
+
+        let tr_quiet = parse_args(["translate", "-", "-q"])?;
+        match tr_quiet {
+            Command::Translate(t) => {
+                assert_eq!(t.input, "-");
+                assert!(t.quiet);
+            }
+            other => return Err(format!("unexpected command: {other:?}")),
+        }
+
+        let tr_quiet_long = parse_args(["translate", "post.md", "-o", "out.md", "--quiet"])?;
+        match tr_quiet_long {
+            Command::Translate(t) => {
+                assert!(t.quiet);
+                assert_eq!(t.output, Some(PathBuf::from("out.md")));
+            }
+            other => return Err(format!("unexpected command: {other:?}")),
+        }
+
+        let tr_default = parse_args(["translate", "post.md"])?;
+        match tr_default {
+            Command::Translate(t) => assert!(!t.quiet),
+            other => return Err(format!("unexpected command: {other:?}")),
+        }
+
+        // Error cases for clip
+        assert!(parse_args(["clip", "unexpected.md"]).is_err());
+        assert!(parse_args(["clip", "--mode", "invalid"]).is_err());
+        assert!(parse_args(["clip", "--jobs", "0"]).is_err());
+        assert!(parse_args(["clip", "--unknown"]).is_err());
+        assert!(parse_args(["clip", "-z"]).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn clip_translation_and_quiet_suppresses_stderr() -> Result<(), String> {
+        let engine = tiny_smoke_engine();
+
+        // Non-quiet with --copy: emits stdout, invokes copy callback, writes stats to stderr.
+        let mut stdout = Vec::new();
+        let mut stderr = Vec::new();
+        let mut copied: Option<String> = None;
+        let args_verbose = ClipArgs {
+            models: args::ModelFlags::default(),
+            mode: DecodeMode::Greedy,
+            copy: true,
+            quiet: false,
+            jobs: 1,
+            prev_context: false,
+        };
+        let out = translate_clip_with_io(
+            &engine,
+            "Simple sentence with `inline_code`.",
+            None,
+            &args_verbose,
+            42,
+            &mut stdout,
+            &mut stderr,
+            |text| {
+                copied = Some(text.to_owned());
+                Ok(())
+            },
+        )?;
+        assert!(out.contains("`inline_code`"));
+        assert_eq!(copied.as_deref(), Some(out.as_str()));
+        let stdout_str = String::from_utf8(stdout).map_err(|e| format!("utf8: {e}"))?;
+        assert!(stdout_str.starts_with(&out));
+        assert!(stdout_str.ends_with('\n'));
+        let stderr_str = String::from_utf8(stderr).map_err(|e| format!("utf8: {e}"))?;
+        assert!(stderr_str.contains("Translated clipboard in"));
+        assert!(stderr_str.contains("load 42ms"));
+        assert!(stderr_str.contains(", copied"));
+
+        // Quiet without --copy: emits stdout, skips copy callback, writes nothing to stderr.
+        let mut stdout_q = Vec::new();
+        let mut stderr_q = Vec::new();
+        let mut copy_called = false;
+        let args_quiet = ClipArgs {
+            models: args::ModelFlags::default(),
+            mode: DecodeMode::Greedy,
+            copy: false,
+            quiet: true,
+            jobs: 1,
+            prev_context: false,
+        };
+        let out_q = translate_clip_with_io(
+            &engine,
+            "Simple sentence with `inline_code`.",
+            None,
+            &args_quiet,
+            42,
+            &mut stdout_q,
+            &mut stderr_q,
+            |_| {
+                copy_called = true;
+                Ok(())
+            },
+        )?;
+        assert_eq!(out_q, out);
+        assert!(!copy_called);
+        assert!(!stdout_q.is_empty());
+        assert!(stderr_q.is_empty());
+
+        // Empty or whitespace-only clipboard fails cleanly.
+        let mut dummy_out = Vec::new();
+        let mut dummy_err = Vec::new();
+        let empty_res = translate_clip_with_io(
+            &engine,
+            "   \n\t ",
+            None,
+            &args_quiet,
+            0,
+            &mut dummy_out,
+            &mut dummy_err,
+            |_| Ok(()),
+        );
+        assert!(empty_res.is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn write_status_line_respects_quiet() -> Result<(), String> {
+        let mut silent = Vec::new();
+        write_status_line(true, &mut silent, "Translated 3 file(s)")?;
+        assert!(silent.is_empty());
+
+        let mut verbose = Vec::new();
+        write_status_line(false, &mut verbose, "Translated 3 file(s)")?;
+        assert_eq!(verbose, b"Translated 3 file(s)\n");
         Ok(())
     }
 }

@@ -9,6 +9,8 @@ use glossa_core::DecodeMode;
 pub enum Command {
     /// Translate a single Markdown/text file, stdin (`-`), or a directory of `.md` files.
     Translate(TranslateArgs),
+    /// Translate text from the macOS clipboard (`pbpaste`), optionally writing back via `pbcopy`.
+    Clip(ClipArgs),
     /// Extend an existing `.glx` v1 lexicon with extra TSV entries while preserving its CSR shortlist.
     LexiconExtend(LexiconExtendArgs),
     /// Print summary metadata (and optional entries) from an existing `.glx` file.
@@ -28,6 +30,8 @@ pub enum HelpTopic {
     Root,
     /// `glossa translate` usage.
     Translate,
+    /// `glossa clip` usage.
+    Clip,
     /// `glossa lexicon` usage.
     Lexicon,
     /// `glossa eval-chrf` usage.
@@ -60,6 +64,25 @@ pub struct TranslateArgs {
     pub models: ModelFlags,
     /// Decoding mode (`auto`, `greedy`, `beam2`).
     pub mode: DecodeMode,
+    /// Worker thread count (`1..=N`).
+    pub jobs: usize,
+    /// Enable `<PREV>` sliding-window context across consecutive clauses.
+    pub prev_context: bool,
+    /// Suppress stderr timing and progress stats.
+    pub quiet: bool,
+}
+
+/// Arguments for `glossa clip`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ClipArgs {
+    /// Model / lexicon / vocab / glossary overrides.
+    pub models: ModelFlags,
+    /// Decoding mode (`auto`, `greedy`, `beam2`).
+    pub mode: DecodeMode,
+    /// Write translated text back to the macOS clipboard via `pbcopy`.
+    pub copy: bool,
+    /// Suppress stderr timing and progress stats.
+    pub quiet: bool,
     /// Worker thread count (`1..=N`).
     pub jobs: usize,
     /// Enable `<PREV>` sliding-window context across consecutive clauses.
@@ -127,6 +150,7 @@ where
         "-h" | "--help" | "help" => {
             let topic = match args.get(1).map(String::as_str) {
                 Some("translate") => HelpTopic::Translate,
+                Some("clip") => HelpTopic::Clip,
                 Some("lexicon") => HelpTopic::Lexicon,
                 Some("eval-chrf") => HelpTopic::EvalChrf,
                 _ => HelpTopic::Root,
@@ -135,6 +159,7 @@ where
         }
         "-V" | "--version" => Ok(Command::Version),
         "translate" => parse_translate(&args[1..]),
+        "clip" => parse_clip(&args[1..]),
         "lexicon" => parse_lexicon(&args[1..]),
         "eval-chrf" => parse_eval_chrf(&args[1..]),
         other => Err(format!(
@@ -156,6 +181,7 @@ USAGE:
 
 SUBCOMMANDS:
     translate   Translate a Markdown/text file, stdin (-), or directory recursively
+    clip        Translate macOS clipboard text (pbpaste -> stdout, optional --copy via pbcopy)
     lexicon     Extend or inspect binary .glx v1 lexicon & shortlist packs
     eval-chrf   Evaluate corpus & sentence chrF (n=1..=6, beta=2) on an en\\tzh TSV
     help        Print this message or help for a specific subcommand
@@ -184,6 +210,29 @@ OPTIONS:
     --mode <MODE>           Decoding mode: auto | greedy | beam2 [default: greedy]
     -j, --jobs <N>          Parallel worker threads [default: min(4, CPUs)]
     --prev-context          Enable <PREV> sliding-window context across clauses
+    -q, --quiet             Suppress stderr timing and progress stats
+    -h, --help              Print help information"
+        }
+        HelpTopic::Clip => {
+            "\
+USAGE:
+    glossa clip [OPTIONS]
+
+DESCRIPTION:
+    Reads text from the macOS clipboard via `pbpaste`, translates offline EN->ZH,
+    prints the Chinese translation to stdout, and with `--copy` writes it back
+    to the clipboard via `pbcopy`.
+
+OPTIONS:
+    -c, --copy              Write translated output back to clipboard via `pbcopy`
+    --model <GLM>           Path to .glm weights (auto-discovered if omitted)
+    --lexicon <GLX>         Path to .glx lexicon (auto-discovered if omitted)
+    --vocab <JSON>          Path to vocab JSON (auto-discovered if omitted)
+    --glossary <TSV>        Per-project deterministic TSV glossary (source\\ttarget)
+    --mode <MODE>           Decoding mode: auto | greedy | beam2 [default: greedy]
+    -j, --jobs <N>          Parallel worker threads [default: min(4, CPUs)]
+    --prev-context          Enable <PREV> sliding-window context across clauses
+    -q, --quiet             Suppress stderr timing and progress stats
     -h, --help              Print help information"
         }
         HelpTopic::Lexicon => {
@@ -232,6 +281,7 @@ fn parse_translate(args: &[String]) -> Result<Command, String> {
     let mut mode = DecodeMode::Greedy;
     let mut jobs = default_jobs();
     let mut prev_context = false;
+    let mut quiet = false;
 
     let mut i = 0usize;
     while i < args.len() {
@@ -242,6 +292,7 @@ fn parse_translate(args: &[String]) -> Result<Command, String> {
                 output = Some(PathBuf::from(next_value(args, &mut i, arg)?));
             }
             "-i" | "--in-place" => in_place = true,
+            "-q" | "--quiet" => quiet = true,
             "--model" => models.model = Some(PathBuf::from(next_value(args, &mut i, arg)?)),
             "--lexicon" => models.lexicon = Some(PathBuf::from(next_value(args, &mut i, arg)?)),
             "--vocab" => models.vocab = Some(PathBuf::from(next_value(args, &mut i, arg)?)),
@@ -301,6 +352,71 @@ fn parse_translate(args: &[String]) -> Result<Command, String> {
         in_place,
         models,
         mode,
+        jobs,
+        prev_context,
+        quiet,
+    }))
+}
+
+fn parse_clip(args: &[String]) -> Result<Command, String> {
+    let mut models = ModelFlags::default();
+    let mut mode = DecodeMode::Greedy;
+    let mut copy = false;
+    let mut quiet = false;
+    let mut jobs = default_jobs();
+    let mut prev_context = false;
+
+    let mut i = 0usize;
+    while i < args.len() {
+        let arg = args[i].as_str();
+        match arg {
+            "-h" | "--help" => return Ok(Command::Help(HelpTopic::Clip)),
+            "-c" | "--copy" => copy = true,
+            "-q" | "--quiet" => quiet = true,
+            "--model" => models.model = Some(PathBuf::from(next_value(args, &mut i, arg)?)),
+            "--lexicon" => models.lexicon = Some(PathBuf::from(next_value(args, &mut i, arg)?)),
+            "--vocab" => models.vocab = Some(PathBuf::from(next_value(args, &mut i, arg)?)),
+            "--glossary" => models.glossary = Some(PathBuf::from(next_value(args, &mut i, arg)?)),
+            "--mode" => mode = parse_decode_mode(next_value(args, &mut i, arg)?)?,
+            "-j" | "--jobs" => {
+                let raw = next_value(args, &mut i, arg)?;
+                jobs = parse_positive_usize(raw, arg)?;
+            }
+            "--prev-context" => prev_context = true,
+            s if s.starts_with("--") => {
+                if let Some((flag, val)) = s.split_once('=') {
+                    match flag {
+                        "--model" => models.model = Some(PathBuf::from(val)),
+                        "--lexicon" => models.lexicon = Some(PathBuf::from(val)),
+                        "--vocab" => models.vocab = Some(PathBuf::from(val)),
+                        "--glossary" => models.glossary = Some(PathBuf::from(val)),
+                        "--mode" => mode = parse_decode_mode(val)?,
+                        "--jobs" => jobs = parse_positive_usize(val, "--jobs")?,
+                        other => {
+                            return Err(format!("unknown option '{other}' for `glossa clip`"));
+                        }
+                    }
+                } else {
+                    return Err(format!("unknown option '{s}' for `glossa clip`"));
+                }
+            }
+            s if s.starts_with('-') => {
+                return Err(format!("unknown flag '{s}' for `glossa clip`"));
+            }
+            pos => {
+                return Err(format!(
+                    "unexpected positional argument '{pos}' for `glossa clip`"
+                ));
+            }
+        }
+        i += 1;
+    }
+
+    Ok(Command::Clip(ClipArgs {
+        models,
+        mode,
+        copy,
+        quiet,
         jobs,
         prev_context,
     }))
