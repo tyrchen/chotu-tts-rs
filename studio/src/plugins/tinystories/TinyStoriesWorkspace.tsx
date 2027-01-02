@@ -1,9 +1,8 @@
 import { BookOpen, Copy, Check, Loader2, Play, RotateCcw, Square } from "lucide-react";
-import { useCallback, useEffect, useRef, useState } from "react";
-import { selectWasmVariant } from "../../../../crates/tensa-zoo-rt/web/index";
+import { useCallback, useRef, useState } from "react";
 import { TelemetryChip } from "../../components/TelemetryCard";
 import { usePrefs } from "../../i18n";
-import { loadStudioModelBytes } from "../../lib/modelLoader";
+import { useWasmEngine } from "../../lib/useWasmEngine";
 import type { PluginWorkspaceProps } from "../types";
 
 interface WasmTinyStoriesHandle {
@@ -77,11 +76,6 @@ const STORY_PRESETS: readonly PromptPreset[] = [
 
 export function TinyStoriesWorkspace(_props: PluginWorkspaceProps) {
   const { t } = usePrefs();
-  const [status, setStatus] = useState<"loading" | "ready" | "error">("loading");
-  const [statusMsg, setStatusMsg] = useState(
-    "Loading WASM + 38.0 MiB Q4 TinyStories-33M weights...",
-  );
-  const [backendLabel, setBackendLabel] = useState("—");
   const [prompt, setPrompt] = useState(STORY_PRESETS[0]!.prompt);
   const [continuation, setContinuation] = useState("");
   const [activePrompt, setActivePrompt] = useState("");
@@ -103,57 +97,27 @@ export function TinyStoriesWorkspace(_props: PluginWorkspaceProps) {
     eos: "—",
   });
 
-  const engineRef = useRef<WasmTinyStoriesHandle | null>(null);
   const abortRef = useRef(false);
 
-  useEffect(() => {
-    let cancelled = false;
-    (async () => {
-      try {
-        const jsUrl = new URL("./vendor/tinystories_core.js", window.location.href).href;
-        const { target: wasmUrl } = selectWasmVariant(
-          new URL("./vendor/tinystories_core_bg.wasm", window.location.href).href,
-          new URL("./vendor/tinystories_core_relaxed_bg.wasm", window.location.href).href,
-        );
-        const mod = (await import(/* @vite-ignore */ jsUrl)) as WasmTinyStoriesModule;
-        await mod.default({ module_or_path: wasmUrl });
-        const { bytes } = await loadStudioModelBytes("./models/tinystories_33m_q4.tllm", {
-          label: "TinyStories-33M Q4",
-          onStatus: (msg) => {
-            if (!cancelled) setStatusMsg(msg);
-          },
-        });
-        if (cancelled) return;
-        const handle = new mod.WasmTinyStories(bytes);
-        engineRef.current = handle;
-        const caps = JSON.parse(mod.WasmTinyStories.capabilities_json()) as {
-          simd128?: boolean;
-          relaxedSimd?: boolean;
-        };
-        const tierLabel = caps.relaxedSimd
-          ? "Relaxed-SIMD SDOT"
-          : caps.simd128
-            ? "SIMD128"
-            : "Scalar";
-        setBackendLabel(tierLabel);
-        setStatus("ready");
-        setStatusMsg(
-          `Ready · 38.0 MiB Q4 .tllm · 4L GPT-Neo (Global/W256) · ${tierLabel}`,
-        );
-      } catch (err) {
-        if (!cancelled) {
-          setStatus("error");
-          setStatusMsg(err instanceof Error ? err.message : String(err));
-        }
-      }
-    })();
-    return () => {
-      cancelled = true;
+  const { status, statusMsg, backendLabel, engineRef } = useWasmEngine<
+    WasmTinyStoriesModule,
+    WasmTinyStoriesHandle
+  >({
+    jsFile: "tinystories_core.js",
+    wasmFile: "tinystories_core_bg.wasm",
+    relaxedWasmFile: "tinystories_core_relaxed_bg.wasm",
+    modelFile: "./models/tinystories_33m_q4.tllm",
+    label: "TinyStories-33M Q4",
+    initialStatus: "Loading WASM + 38.0 MiB Q4 TinyStories-33M weights...",
+    tierLabels: { relaxed: "Relaxed-SIMD SDOT", simd: "SIMD128", scalar: "Scalar" },
+    createEngine: (mod, bytes) => new mod.WasmTinyStories(bytes),
+    getCapabilities: (mod) => mod.WasmTinyStories.capabilities_json(),
+    formatReady: ({ backendLabel: tier }) =>
+      `Ready · 38.0 MiB Q4 .tllm · 4L GPT-Neo (Global/W256) · ${tier}`,
+    onDispose: () => {
       abortRef.current = true;
-      engineRef.current?.free();
-      engineRef.current = null;
-    };
-  }, []);
+    },
+  });
 
   const stopGeneration = useCallback(() => {
     abortRef.current = true;

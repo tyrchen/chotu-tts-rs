@@ -11,11 +11,11 @@ import {
   Users,
 } from "lucide-react";
 import { useCallback, useEffect, useRef, useState } from "react";
-import { selectWasmVariant } from "../../../../crates/tensa-zoo-rt/web/index";
 import { TelemetryChip, WaveformCanvas } from "../../components/TelemetryCard";
 import { usePrefs } from "../../i18n";
-import { concatFloat32, decodeAudioBlobTo16k, resampleTo16k } from "../../lib/audio";
-import { loadStudioModelBytes } from "../../lib/modelLoader";
+import { decodeAudioBlobTo16k, useAudioPlayback } from "../../lib/audio";
+import { useMicCapture } from "../../lib/useMicCapture";
+import { useWasmEngine } from "../../lib/useWasmEngine";
 import type { PluginWorkspaceProps } from "../types";
 
 interface WasmCamPlusPlusHandle {
@@ -322,24 +322,39 @@ const EMPTY_SLOT: SpeakerSlotState = {
 
 export function CamPlusPlusWorkspace(_props: PluginWorkspaceProps) {
   const { t } = usePrefs();
-  const [status, setStatus] = useState<"loading" | "ready" | "error">("loading");
-  const [statusMsg, setStatusMsg] = useState("Loading WASM + 7.20 MiB INT8 CAM++ weights...");
   const [embeddingDim, setEmbeddingDim] = useState(512);
-  const [simdTier, setSimdTier] = useState("—");
   const [threshold, setThreshold] = useState(0.45);
   const [slotA, setSlotA] = useState<SpeakerSlotState>(EMPTY_SLOT);
   const [slotB, setSlotB] = useState<SpeakerSlotState>(EMPTY_SLOT);
   const [recordingSlot, setRecordingSlot] = useState<"A" | "B" | null>(null);
-  const [recSeconds, setRecSeconds] = useState(0);
   const [busySlot, setBusySlot] = useState<"A" | "B" | null>(null);
 
-  const engineRef = useRef<WasmCamPlusPlusHandle | null>(null);
   const wasmClassRef = useRef<WasmCamPlusPlusClass | null>(null);
-  const micCtxRef = useRef<AudioContext | null>(null);
-  const micStreamRef = useRef<MediaStream | null>(null);
-  const micChunksRef = useRef<Float32Array[]>([]);
-  const recTimerRef = useRef<ReturnType<typeof setInterval> | null>(null);
-  const playCtxRef = useRef<AudioContext | null>(null);
+  const activeSlotRef = useRef<"A" | "B" | null>(null);
+  const playback = useAudioPlayback<"slot">();
+
+  const {
+    status,
+    statusMsg,
+    backendLabel: simdTier,
+    engineRef,
+  } = useWasmEngine<WasmCamPlusPlusModule, WasmCamPlusPlusHandle>({
+    jsFile: "campplus_core.js",
+    wasmFile: "campplus_core_bg.wasm",
+    relaxedWasmFile: "campplus_core_relaxed_bg.wasm",
+    modelFile: "./models/campplus_voxceleb_i8.camp",
+    label: "CAM++ INT8",
+    initialStatus: "Loading WASM + 7.20 MiB INT8 CAM++ weights...",
+    tierLabels: { relaxed: "Relaxed-SIMD (SDOT)" },
+    createEngine: (mod, bytes) => new mod.WasmCamPlusPlus(bytes),
+    getCapabilities: (mod) => mod.WasmCamPlusPlus.capabilities_json(),
+    formatReady: ({ engine, backendLabel }) =>
+      `Ready · 7.20 MiB INT8 .camp · ${engine.embedding_dim}-dim voiceprint · ${backendLabel}`,
+    onReady: ({ mod, engine }) => {
+      wasmClassRef.current = mod.WasmCamPlusPlus;
+      setEmbeddingDim(engine.embedding_dim);
+    },
+  });
 
   const extractIntoSlot = useCallback(
     (slot: "A" | "B", pcm16k: Float32Array, label: string) => {
@@ -365,82 +380,30 @@ export function CamPlusPlusWorkspace(_props: PluginWorkspaceProps) {
     [],
   );
 
-  useEffect(() => {
-    let cancelled = false;
-    (async () => {
-      try {
-        const jsUrl = new URL("./vendor/campplus_core.js", window.location.href).href;
-        const { target: wasmUrl } = selectWasmVariant(
-          new URL("./vendor/campplus_core_bg.wasm", window.location.href).href,
-          new URL("./vendor/campplus_core_relaxed_bg.wasm", window.location.href).href,
-        );
-        const mod = (await import(/* @vite-ignore */ jsUrl)) as WasmCamPlusPlusModule;
-        await mod.default({ module_or_path: wasmUrl });
-        const { bytes } = await loadStudioModelBytes("./models/campplus_voxceleb_i8.camp", {
-          label: "CAM++ INT8",
-          onStatus: (msg) => {
-            if (!cancelled) setStatusMsg(msg);
-          },
-        });
-        if (cancelled) return;
-
-        const handle = new mod.WasmCamPlusPlus(bytes);
-        engineRef.current = handle;
-        wasmClassRef.current = mod.WasmCamPlusPlus;
-        setEmbeddingDim(handle.embedding_dim);
-        const caps = JSON.parse(mod.WasmCamPlusPlus.capabilities_json()) as {
-          simd128?: boolean;
-          relaxedSimd?: boolean;
-        };
-        const tierLabel = caps.relaxedSimd
-          ? "Relaxed-SIMD (SDOT)"
-          : caps.simd128
-            ? "WASM SIMD128"
-            : "WASM Scalar";
-        setSimdTier(tierLabel);
-        setStatus("ready");
-        setStatusMsg(
-          `Ready · 7.20 MiB INT8 .camp · ${handle.embedding_dim}-dim voiceprint · ${tierLabel}`,
-        );
-      } catch (err) {
-        if (!cancelled) {
-          setStatus("error");
-          setStatusMsg(err instanceof Error ? err.message : String(err));
-        }
-      }
-    })();
-    return () => {
-      cancelled = true;
-      engineRef.current?.free();
-      engineRef.current = null;
-    };
-  }, []);
+  const mic = useMicCapture({
+    targetSampleRate: SAMPLE_RATE,
+    bufferSize: 2048,
+    audioConstraints: { echoCancellation: true, noiseSuppression: true, autoGainControl: true },
+    maxDurationSec: 8.0,
+    recordBuffer: true,
+    onComplete: (joined) => {
+      const slot = activeSlotRef.current;
+      activeSlotRef.current = null;
+      setRecordingSlot(null);
+      if (slot) extractIntoSlot(slot, joined, `Mic Recording (${slot})`);
+    },
+  });
+  const recSeconds = mic.elapsedSec;
 
   const stopRecording = useCallback(
     (slot: "A" | "B" | null, analyze: boolean) => {
-      if (recTimerRef.current) {
-        clearInterval(recTimerRef.current);
-        recTimerRef.current = null;
-      }
-      micStreamRef.current?.getTracks().forEach((tr) => tr.stop());
-      micStreamRef.current = null;
-      void micCtxRef.current?.close();
-      micCtxRef.current = null;
+      activeSlotRef.current = slot;
+      mic.stop({ emitComplete: Boolean(analyze && slot) });
+      activeSlotRef.current = null;
       setRecordingSlot(null);
-      setRecSeconds(0);
-
-      if (analyze && slot && micChunksRef.current.length > 0) {
-        const joined = concatFloat32(micChunksRef.current);
-        micChunksRef.current = [];
-        extractIntoSlot(slot, joined, `Mic Recording (${slot})`);
-      } else {
-        micChunksRef.current = [];
-      }
     },
-    [extractIntoSlot],
+    [mic.stop],
   );
-
-  useEffect(() => () => stopRecording(null, false), [stopRecording]);
 
   const toggleRecord = useCallback(
     async (slot: "A" | "B") => {
@@ -451,34 +414,15 @@ export function CamPlusPlusWorkspace(_props: PluginWorkspaceProps) {
       if (recordingSlot) {
         stopRecording(null, false);
       }
-      const stream = await navigator.mediaDevices.getUserMedia({
-        audio: { echoCancellation: true, noiseSuppression: true, autoGainControl: true },
-      });
-      const ctx = new AudioContext();
-      const src = ctx.createMediaStreamSource(stream);
-      const proc = ctx.createScriptProcessor(2048, 1, 1);
-      micChunksRef.current = [];
-      const startedAt = performance.now();
-
-      proc.onaudioprocess = (ev) => {
-        const input = ev.inputBuffer.getChannelData(0);
-        micChunksRef.current.push(resampleTo16k(input, ctx.sampleRate));
-      };
-      src.connect(proc);
-      proc.connect(ctx.destination);
-      micStreamRef.current = stream;
-      micCtxRef.current = ctx;
-      setRecordingSlot(slot);
-      setRecSeconds(0);
-      recTimerRef.current = setInterval(() => {
-        const s = (performance.now() - startedAt) / 1000;
-        setRecSeconds(s);
-        if (s >= 8.0) {
-          stopRecording(slot, true);
-        }
-      }, 100);
+      activeSlotRef.current = slot;
+      const ok = await mic.start();
+      if (ok) {
+        setRecordingSlot(slot);
+      } else {
+        activeSlotRef.current = null;
+      }
     },
-    [recordingSlot, stopRecording],
+    [mic.start, recordingSlot, stopRecording],
   );
 
   const handleUpload = useCallback(
@@ -539,17 +483,12 @@ export function CamPlusPlusWorkspace(_props: PluginWorkspaceProps) {
     [stopRecording],
   );
 
-  const playAudio = useCallback((pcm: Float32Array | null) => {
-    if (!pcm || pcm.length === 0) return;
-    const ctx = playCtxRef.current ?? new AudioContext({ sampleRate: SAMPLE_RATE });
-    playCtxRef.current = ctx;
-    const ab = ctx.createBuffer(1, pcm.length, SAMPLE_RATE);
-    ab.getChannelData(0).set(pcm);
-    const node = ctx.createBufferSource();
-    node.buffer = ab;
-    node.connect(ctx.destination);
-    node.start();
-  }, []);
+  const playAudio = useCallback(
+    (pcm: Float32Array | null) => {
+      playback.play(pcm, SAMPLE_RATE, "slot", { toggle: false });
+    },
+    [playback.play],
+  );
 
   const hasBoth =
     slotA.embedding !== null &&

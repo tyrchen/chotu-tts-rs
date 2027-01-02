@@ -1,9 +1,8 @@
 import { ArrowRight, Check, Copy, Languages, Loader2, Sparkles } from "lucide-react";
-import { useCallback, useEffect, useRef, useState } from "react";
-import { selectWasmVariant } from "../../../../crates/tensa-zoo-rt/web/index";
+import { useCallback, useState } from "react";
 import { TelemetryChip } from "../../components/TelemetryCard";
 import { usePrefs } from "../../i18n";
-import { loadStudioModelBytes } from "../../lib/modelLoader";
+import { useWasmEngine } from "../../lib/useWasmEngine";
 import type { PluginWorkspaceProps } from "../types";
 
 interface WasmOpusMtHandle {
@@ -51,11 +50,6 @@ const SAMPLE_SENTENCES = [
 
 export function OpusMtWorkspace(_props: PluginWorkspaceProps) {
   const { t } = usePrefs();
-  const [status, setStatus] = useState<"loading" | "ready" | "error">("loading");
-  const [statusMsg, setStatusMsg] = useState(
-    "Loading WASM + 41.4 MiB Q4 OPUS-MT EN→ZH weights...",
-  );
-  const [backendLabel, setBackendLabel] = useState("—");
   const [sourceText, setSourceText] = useState(SAMPLE_SENTENCES[2]!.text);
   const [translatedText, setTranslatedText] = useState("");
   const [numBeams, setNumBeams] = useState<1 | 2 | 4>(1);
@@ -69,55 +63,22 @@ export function OpusMtWorkspace(_props: PluginWorkspaceProps) {
     decodeMode: "Greedy (Beam=1)",
   });
 
-  const engineRef = useRef<WasmOpusMtHandle | null>(null);
-
-  useEffect(() => {
-    let cancelled = false;
-    (async () => {
-      try {
-        const jsUrl = new URL("./vendor/opus_mt_core.js", window.location.href).href;
-        const { target: wasmUrl } = selectWasmVariant(
-          new URL("./vendor/opus_mt_core_bg.wasm", window.location.href).href,
-          new URL("./vendor/opus_mt_core_relaxed_bg.wasm", window.location.href).href,
-        );
-        const mod = (await import(/* @vite-ignore */ jsUrl)) as WasmOpusMtModule;
-        await mod.default({ module_or_path: wasmUrl });
-        const { bytes } = await loadStudioModelBytes("./models/opus_mt_en_zh_q4.omt", {
-          label: "OPUS-MT EN→ZH Q4",
-          onStatus: (msg) => {
-            if (!cancelled) setStatusMsg(msg);
-          },
-        });
-        if (cancelled) return;
-        const handle = new mod.WasmOpusMt(bytes);
-        engineRef.current = handle;
-        const caps = JSON.parse(mod.WasmOpusMt.capabilities_json()) as {
-          simd128?: boolean;
-          relaxedSimd?: boolean;
-        };
-        const tierLabel = caps.relaxedSimd
-          ? "Relaxed-SIMD SDOT"
-          : caps.simd128
-            ? "SIMD128"
-            : "Scalar";
-        setBackendLabel(tierLabel);
-        setStatus("ready");
-        setStatusMsg(
-          `Ready · 41.4 MiB Q4 .omt · 6+6 MarianMT · Viterbi SentencePiece · ${tierLabel}`,
-        );
-      } catch (err) {
-        if (!cancelled) {
-          setStatus("error");
-          setStatusMsg(err instanceof Error ? err.message : String(err));
-        }
-      }
-    })();
-    return () => {
-      cancelled = true;
-      engineRef.current?.free();
-      engineRef.current = null;
-    };
-  }, []);
+  const { status, statusMsg, backendLabel, engineRef } = useWasmEngine<
+    WasmOpusMtModule,
+    WasmOpusMtHandle
+  >({
+    jsFile: "opus_mt_core.js",
+    wasmFile: "opus_mt_core_bg.wasm",
+    relaxedWasmFile: "opus_mt_core_relaxed_bg.wasm",
+    modelFile: "./models/opus_mt_en_zh_q4.omt",
+    label: "OPUS-MT EN→ZH Q4",
+    initialStatus: "Loading WASM + 41.4 MiB Q4 OPUS-MT EN→ZH weights...",
+    tierLabels: { relaxed: "Relaxed-SIMD SDOT", simd: "SIMD128", scalar: "Scalar" },
+    createEngine: (mod, bytes) => new mod.WasmOpusMt(bytes),
+    getCapabilities: (mod) => mod.WasmOpusMt.capabilities_json(),
+    formatReady: ({ backendLabel: tier }) =>
+      `Ready · 41.4 MiB Q4 .omt · 6+6 MarianMT · Viterbi SentencePiece · ${tier}`,
+  });
 
   const runTranslate = useCallback(
     async (overrideText?: string) => {

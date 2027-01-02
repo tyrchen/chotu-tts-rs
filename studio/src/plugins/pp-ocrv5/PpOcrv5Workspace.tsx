@@ -1,9 +1,9 @@
 import { Check, Clipboard, Copy, FileText, Loader2, ScanText, Sparkles, Upload } from "lucide-react";
 import { useCallback, useEffect, useRef, useState } from "react";
-import { selectWasmVariant } from "../../../../crates/tensa-zoo-rt/web/index";
 import { TelemetryChip } from "../../components/TelemetryCard";
 import { usePrefs } from "../../i18n";
-import { loadStudioModelBytes } from "../../lib/modelLoader";
+import { drawFileToCanvas, readCanvasRgba } from "../../lib/canvas";
+import { useWasmEngine } from "../../lib/useWasmEngine";
 import type { PluginWorkspaceProps } from "../types";
 
 interface WasmPpOcrHandle {
@@ -49,10 +49,6 @@ function colorForLine(index: number): string {
 
 export function PpOcrv5Workspace(_props: PluginWorkspaceProps) {
   const { t } = usePrefs();
-  const [status, setStatus] = useState<"loading" | "ready" | "error">("loading");
-  const [statusMsg, setStatusMsg] = useState(
-    "Loading WASM + 5.70 MiB INT8 PP-OCRv5 Mobile (Det + Rec + 18,385 chars)...",
-  );
   const [isBusy, setIsBusy] = useState(false);
   const [lines, setLines] = useState<OcrLineItem[]>([]);
   const [hoveredIdx, setHoveredIdx] = useState<number | null>(null);
@@ -66,63 +62,24 @@ export function PpOcrv5Workspace(_props: PluginWorkspaceProps) {
     loadMs: "—",
   });
 
-  const engineRef = useRef<WasmPpOcrHandle | null>(null);
   const srcCanvasRef = useRef<HTMLCanvasElement | null>(null);
   const overlayCanvasRef = useRef<HTMLCanvasElement | null>(null);
   const lastSizeRef = useRef<{ w: number; h: number } | null>(null);
 
-  useEffect(() => {
-    let cancelled = false;
-    (async () => {
-      try {
-        const t0 = performance.now();
-        const { bytes } = await loadStudioModelBytes("./models/pp_ocrv5_mobile_i8.pocr", {
-          label: "PP-OCRv5 Mobile INT8",
-          onStatus: (msg) => {
-            if (!cancelled) setStatusMsg(msg);
-          },
-        });
-        if (cancelled) return;
-
-        const jsUrl = new URL("./vendor/pp_ocrv5_core.js", window.location.href).href;
-        const { target: wasmUrl } = selectWasmVariant(
-          new URL("./vendor/pp_ocrv5_core_bg.wasm", window.location.href).href,
-          new URL("./vendor/pp_ocrv5_core_relaxed_bg.wasm", window.location.href).href,
-        );
-        const mod = (await import(/* @vite-ignore */ jsUrl)) as WasmPpOcrModule;
-        await mod.default({ module_or_path: wasmUrl });
-        if (cancelled) return;
-
-        const handle = new mod.WasmPpOcr(bytes);
-        engineRef.current = handle;
-        const caps = JSON.parse(mod.WasmPpOcr.capabilities_json()) as {
-          simd128?: boolean;
-          relaxedSimd?: boolean;
-        };
-        const tierLabel = caps.relaxedSimd
-          ? "WASM Relaxed-SIMD FMA+SDOT"
-          : caps.simd128
-            ? "WASM SIMD128"
-            : "WASM Scalar";
-        const loadMs = performance.now() - t0;
-        setMetrics((m) => ({ ...m, loadMs: `${loadMs.toFixed(0)} ms` }));
-        setStatus("ready");
-        setStatusMsg(
-          `Ready · 5.70 MiB INT8 .pocr · ${handle.vocab_size().toLocaleString()} chars · ${tierLabel}`,
-        );
-      } catch (err) {
-        if (!cancelled) {
-          setStatus("error");
-          setStatusMsg(err instanceof Error ? err.message : String(err));
-        }
-      }
-    })();
-    return () => {
-      cancelled = true;
-      engineRef.current?.free();
-      engineRef.current = null;
-    };
-  }, []);
+  const { status, statusMsg, engineRef } = useWasmEngine<WasmPpOcrModule, WasmPpOcrHandle>({
+    jsFile: "pp_ocrv5_core.js",
+    wasmFile: "pp_ocrv5_core_bg.wasm",
+    relaxedWasmFile: "pp_ocrv5_core_relaxed_bg.wasm",
+    modelFile: "./models/pp_ocrv5_mobile_i8.pocr",
+    label: "PP-OCRv5 Mobile INT8",
+    initialStatus: "Loading WASM + 5.70 MiB INT8 PP-OCRv5 Mobile (Det + Rec + 18,385 chars)...",
+    tierLabels: { relaxed: "WASM Relaxed-SIMD FMA+SDOT" },
+    createEngine: (mod, bytes) => new mod.WasmPpOcr(bytes),
+    getCapabilities: (mod) => mod.WasmPpOcr.capabilities_json(),
+    formatReady: ({ engine, backendLabel }) =>
+      `Ready · 5.70 MiB INT8 .pocr · ${engine.vocab_size().toLocaleString()} chars · ${backendLabel}`,
+    onReady: ({ loadMs }) => setMetrics((m) => ({ ...m, loadMs: `${loadMs.toFixed(0)} ms` })),
+  });
 
   const drawOverlay = useCallback(
     (w: number, h: number, items: OcrLineItem[], activeIdx: number | null) => {
@@ -178,20 +135,11 @@ export function PpOcrv5Workspace(_props: PluginWorkspaceProps) {
   const runOcrOnSource = useCallback(
     (w: number, h: number) => {
       const eng = engineRef.current;
-      const src = srcCanvasRef.current;
-      if (!eng || !src) return;
-      const ctx = src.getContext("2d");
-      if (!ctx) return;
-
-      const imgData = ctx.getImageData(0, 0, w, h);
-      const rgba = new Uint8Array(
-        imgData.data.buffer,
-        imgData.data.byteOffset,
-        imgData.data.byteLength,
-      );
+      const frame = readCanvasRgba(srcCanvasRef.current, w, h);
+      if (!eng || !frame) return;
 
       const t0 = performance.now();
-      const rawJson = eng.recognize_rgba(rgba, w, h);
+      const rawJson = eng.recognize_rgba(frame.rgba, w, h);
       const dt = performance.now() - t0;
 
       const parsed = JSON.parse(rawJson) as Array<{
@@ -227,28 +175,16 @@ export function PpOcrv5Workspace(_props: PluginWorkspaceProps) {
   );
 
   const loadImageBlob = useCallback(
-    (blob: Blob) => {
-      const img = new Image();
-      const url = URL.createObjectURL(blob);
-      img.onload = () => {
-        const src = srcCanvasRef.current;
-        if (!src) return;
-        const maxSide = 960;
-        const scale = Math.min(1, maxSide / Math.max(img.width, img.height));
-        const w = Math.max(32, Math.round(img.width * scale));
-        const h = Math.max(32, Math.round(img.height * scale));
-        src.width = w;
-        src.height = h;
-        const ctx = src.getContext("2d");
-        ctx?.drawImage(img, 0, 0, w, h);
-        URL.revokeObjectURL(url);
+    (file: File) => {
+      const src = srcCanvasRef.current;
+      if (!src) return;
+      void drawFileToCanvas(file, src, { maxDim: 960, minDim: 32 }).then(({ width, height }) => {
         setIsBusy(true);
         setTimeout(() => {
-          runOcrOnSource(w, h);
+          runOcrOnSource(width, height);
           setIsBusy(false);
         }, 16);
-      };
-      img.src = url;
+      });
     },
     [runOcrOnSource],
   );

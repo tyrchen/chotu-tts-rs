@@ -12,11 +12,11 @@ import {
   Upload,
 } from "lucide-react";
 import { useCallback, useEffect, useRef, useState } from "react";
-import { selectWasmVariant } from "../../../../crates/tensa-zoo-rt/web/index";
 import { TelemetryChip } from "../../components/TelemetryCard";
 import { usePrefs } from "../../i18n";
-import { concatFloat32, decodeAudioBlobTo16k, resampleTo16k } from "../../lib/audio";
-import { loadStudioModelBytes } from "../../lib/modelLoader";
+import { decodeAudioBlobTo16k, useAudioPlayback } from "../../lib/audio";
+import { useMicCapture } from "../../lib/useMicCapture";
+import { useWasmEngine } from "../../lib/useWasmEngine";
 import type { PluginWorkspaceProps } from "../types";
 
 interface WasmSmartTurnHandle {
@@ -282,12 +282,8 @@ function WhisperMelCanvas({ mel }: { mel: Float32Array | null }) {
 
 export function SmartTurnWorkspace(_props: PluginWorkspaceProps) {
   const { t } = usePrefs();
-  const [status, setStatus] = useState<"loading" | "ready" | "error">("loading");
-  const [statusMsg, setStatusMsg] = useState("Loading WASM + 5.39 MiB Q4 Smart Turn v3 weights...");
   const [threshold, setThreshold] = useState(0.5);
   const [isRunning, setIsRunning] = useState(false);
-  const [isRecording, setIsRecording] = useState(false);
-  const [recSeconds, setRecSeconds] = useState(0);
   const [activeSource, setActiveSource] = useState<string>("");
 
   const [pcm, setPcm] = useState<Float32Array | null>(null);
@@ -301,12 +297,21 @@ export function SmartTurnWorkspace(_props: PluginWorkspaceProps) {
     decision: "—",
   });
 
-  const engineRef = useRef<WasmSmartTurnHandle | null>(null);
-  const micCtxRef = useRef<AudioContext | null>(null);
-  const micStreamRef = useRef<MediaStream | null>(null);
-  const micChunksRef = useRef<Float32Array[]>([]);
-  const recTimerRef = useRef<ReturnType<typeof setInterval> | null>(null);
-  const playCtxRef = useRef<AudioContext | null>(null);
+  const playback = useAudioPlayback<"clip">();
+
+  const { status, statusMsg, engineRef } = useWasmEngine<WasmSmartTurnModule, WasmSmartTurnHandle>({
+    jsFile: "smart_turn_core.js",
+    wasmFile: "smart_turn_core_bg.wasm",
+    relaxedWasmFile: "smart_turn_core_relaxed_bg.wasm",
+    modelFile: "./models/smart_turn_v3_q4.sturn",
+    label: "Smart-Turn v3 Q4",
+    initialStatus: "Loading WASM + 5.39 MiB Q4 Smart Turn v3 weights...",
+    tierLabels: { relaxed: "WASM Relaxed-SIMD (SDOT)" },
+    createEngine: (mod, bytes) => new mod.WasmSmartTurn(bytes),
+    getCapabilities: (mod) => mod.WasmSmartTurn.capabilities_json(),
+    formatReady: ({ backendLabel }) =>
+      `Ready · 5.39 MiB Q4 .sturn · 8s trailing window · ${backendLabel}`,
+  });
 
   const runAnalysis = useCallback(
     (audio16k: Float32Array, sourceLabel: string) => {
@@ -343,109 +348,25 @@ export function SmartTurnWorkspace(_props: PluginWorkspaceProps) {
     }
   }, [prob, threshold]);
 
-  useEffect(() => {
-    let cancelled = false;
-    (async () => {
-      try {
-        const jsUrl = new URL("./vendor/smart_turn_core.js", window.location.href).href;
-        const { target: wasmUrl } = selectWasmVariant(
-          new URL("./vendor/smart_turn_core_bg.wasm", window.location.href).href,
-          new URL("./vendor/smart_turn_core_relaxed_bg.wasm", window.location.href).href,
-        );
-        const mod = (await import(/* @vite-ignore */ jsUrl)) as WasmSmartTurnModule;
-        await mod.default({ module_or_path: wasmUrl });
-        const { bytes } = await loadStudioModelBytes("./models/smart_turn_v3_q4.sturn", {
-          label: "Smart-Turn v3 Q4",
-          onStatus: (msg) => {
-            if (!cancelled) setStatusMsg(msg);
-          },
-        });
-        if (cancelled) return;
-        const handle = new mod.WasmSmartTurn(bytes);
-        engineRef.current = handle;
-        const caps = JSON.parse(mod.WasmSmartTurn.capabilities_json()) as {
-          simd128?: boolean;
-          relaxedSimd?: boolean;
-        };
-        const tierLabel = caps.relaxedSimd
-          ? "WASM Relaxed-SIMD (SDOT)"
-          : caps.simd128
-            ? "WASM SIMD128"
-            : "WASM Scalar";
-        setStatus("ready");
-        setStatusMsg(`Ready · 5.39 MiB Q4 .sturn · 8s trailing window · ${tierLabel}`);
-      } catch (err) {
-        if (!cancelled) {
-          setStatus("error");
-          setStatusMsg(err instanceof Error ? err.message : String(err));
-        }
-      }
-    })();
-    return () => {
-      cancelled = true;
-      engineRef.current?.free();
-      engineRef.current = null;
-    };
-  }, []);
+  const mic = useMicCapture({
+    targetSampleRate: SAMPLE_RATE,
+    bufferSize: 2048,
+    audioConstraints: { echoCancellation: true, noiseSuppression: true, autoGainControl: true },
+    maxDurationSec: 8.0,
+    recordBuffer: true,
+    onComplete: (joined) => runAnalysis(joined, "Microphone Recording"),
+  });
+  const isRecording = mic.isRecording;
+  const recSeconds = mic.elapsedSec;
 
   const stopRecording = useCallback(
     (analyze: boolean) => {
-      if (recTimerRef.current) {
-        clearInterval(recTimerRef.current);
-        recTimerRef.current = null;
-      }
-      micStreamRef.current?.getTracks().forEach((tr) => tr.stop());
-      micStreamRef.current = null;
-      void micCtxRef.current?.close();
-      micCtxRef.current = null;
-      setIsRecording(false);
-      setRecSeconds(0);
-
-      if (analyze && micChunksRef.current.length > 0) {
-        const joined = concatFloat32(micChunksRef.current);
-        micChunksRef.current = [];
-        runAnalysis(joined, "Microphone Recording");
-      } else {
-        micChunksRef.current = [];
-      }
+      mic.stop({ emitComplete: analyze });
     },
-    [runAnalysis],
+    [mic.stop],
   );
 
-  useEffect(() => () => stopRecording(false), [stopRecording]);
-
-  const toggleRecord = useCallback(async () => {
-    if (isRecording) {
-      stopRecording(true);
-      return;
-    }
-    const stream = await navigator.mediaDevices.getUserMedia({
-      audio: { echoCancellation: true, noiseSuppression: true, autoGainControl: true },
-    });
-    const ctx = new AudioContext();
-    const src = ctx.createMediaStreamSource(stream);
-    const proc = ctx.createScriptProcessor(2048, 1, 1);
-    micChunksRef.current = [];
-    const startedAt = performance.now();
-
-    proc.onaudioprocess = (ev) => {
-      const input = ev.inputBuffer.getChannelData(0);
-      micChunksRef.current.push(resampleTo16k(input, ctx.sampleRate));
-    };
-    src.connect(proc);
-    proc.connect(ctx.destination);
-    micStreamRef.current = stream;
-    micCtxRef.current = ctx;
-    setIsRecording(true);
-    setRecSeconds(0);
-    recTimerRef.current = setInterval(() => {
-      const s = (performance.now() - startedAt) / 1000;
-      setRecSeconds(s);
-      if (s >= 8.0) {
-        stopRecording(true);
-      }
-    }, 100);
-  }, [isRecording, stopRecording]);
+  const toggleRecord = mic.toggle;
 
   const handleSample = useCallback(
     async (url: string, label: string) => {
@@ -468,16 +389,8 @@ export function SmartTurnWorkspace(_props: PluginWorkspaceProps) {
   );
 
   const playAudio = useCallback(() => {
-    if (!pcm || pcm.length === 0) return;
-    const ctx = playCtxRef.current ?? new AudioContext({ sampleRate: SAMPLE_RATE });
-    playCtxRef.current = ctx;
-    const ab = ctx.createBuffer(1, pcm.length, SAMPLE_RATE);
-    ab.getChannelData(0).set(pcm);
-    const node = ctx.createBufferSource();
-    node.buffer = ab;
-    node.connect(ctx.destination);
-    node.start();
-  }, [pcm]);
+    playback.play(pcm, SAMPLE_RATE, "clip", { toggle: false });
+  }, [pcm, playback.play]);
 
   return (
     <div className="space-y-5">

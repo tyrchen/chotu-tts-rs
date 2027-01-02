@@ -9,11 +9,18 @@ import {
   Square,
   Upload,
 } from "lucide-react";
-import { useCallback, useEffect, useRef, useState } from "react";
+import { useCallback, useState } from "react";
 import { TelemetryChip, WaveformCanvas } from "../../components/TelemetryCard";
 import { usePrefs } from "../../i18n";
-import { computeRms, decodeAudioBlobTo16k, encodeWav } from "../../lib/audio";
-import { loadStudioModelBytes } from "../../lib/modelLoader";
+import {
+  computeRms,
+  computeSnrDb,
+  decodeAudioBlobTo16k,
+  downloadWav,
+  mixWhiteNoise,
+  useAudioPlayback,
+} from "../../lib/audio";
+import { useWasmEngine } from "../../lib/useWasmEngine";
 import type { PluginWorkspaceProps } from "../types";
 
 interface WasmGtcrnHandle {
@@ -77,48 +84,14 @@ function synthesizeHarmonicSpeech(durationSec = 2.4): Float32Array {
   return out;
 }
 
-/** Mixes deterministic broadband white noise into `clean` at the target SNR (dB). */
-function mixWhiteNoise(clean: Float32Array, snrDb: number, seedInit = 0x7e571234): Float32Array {
-  let seed = seedInit >>> 0;
-  const nextRand = () => {
-    seed = (Math.imul(seed, 1664525) + 1013904223) >>> 0;
-    return (seed / 0xffffffff) * 2 - 1;
-  };
-  const cleanRms = Math.max(computeRms(clean), 1e-4);
-  const noiseRms = cleanRms / Math.pow(10, snrDb / 20);
-  const scale = noiseRms * Math.sqrt(3);
-  const out = new Float32Array(clean.length);
-  for (let i = 0; i < clean.length; i++) {
-    out[i] = Math.max(-0.98, Math.min(0.98, clean[i]! + nextRand() * scale));
-  }
-  return out;
-}
-
-function computeSnrDb(reference: Float32Array, estimate: Float32Array): number {
-  const n = Math.min(reference.length, estimate.length);
-  if (n === 0) return 0;
-  let sig = 0;
-  let err = 0;
-  for (let i = 0; i < n; i++) {
-    const r = reference[i]!;
-    const d = estimate[i]! - r;
-    sig += r * r;
-    err += d * d;
-  }
-  return 10 * Math.log10((sig + 1e-12) / (err + 1e-12));
-}
-
 export function GtcrnWorkspace(_props: PluginWorkspaceProps) {
   const { t } = usePrefs();
-  const [status, setStatus] = useState<"loading" | "ready" | "error">("loading");
-  const [statusMsg, setStatusMsg] = useState("Loading GTCRN WASM SIMD128 + 104 KB FP16 weights...");
   const [snrDb, setSnrDb] = useState(5);
   const [sourceLabel, setSourceLabel] = useState<string>("—");
 
   const [cleanRef, setCleanRef] = useState<Float32Array | null>(null);
   const [noisyPcm, setNoisyPcm] = useState<Float32Array | null>(null);
   const [denoisedPcm, setDenoisedPcm] = useState<Float32Array | null>(null);
-  const [playingTrack, setPlayingTrack] = useState<"noisy" | "denoised" | null>(null);
 
   const [metrics, setMetrics] = useState({
     dur: "—",
@@ -128,19 +101,20 @@ export function GtcrnWorkspace(_props: PluginWorkspaceProps) {
     snrDelta: "—",
   });
 
-  const engineRef = useRef<WasmGtcrnHandle | null>(null);
-  const playCtxRef = useRef<AudioContext | null>(null);
-  const playNodeRef = useRef<AudioBufferSourceNode | null>(null);
+  const { playingTrack, play, stop: stopPlayback } = useAudioPlayback<"noisy" | "denoised">();
 
-  const stopPlayback = useCallback(() => {
-    try {
-      playNodeRef.current?.stop();
-    } catch {
-      // ignore if already stopped
-    }
-    playNodeRef.current = null;
-    setPlayingTrack(null);
-  }, []);
+  const { status, statusMsg, engineRef } = useWasmEngine<WasmGtcrnModule, WasmGtcrnHandle>({
+    jsFile: "gtcrn_core.js",
+    wasmFile: "gtcrn_core_bg.wasm",
+    modelFile: MODEL_URL,
+    label: "GTCRN FP16",
+    initialStatus: "Loading GTCRN WASM SIMD128 + 104 KB FP16 weights...",
+    createEngine: (mod, bytes) => new mod.WasmGtcrn(bytes),
+    getCapabilities: (mod) => mod.WasmGtcrn.capabilities_json(),
+    formatReady: ({ bytes, backendLabel }) =>
+      `Ready · ${(bytes.length / 1024).toFixed(1)} KB .gtcrn · ${backendLabel}`,
+    onDispose: stopPlayback,
+  });
 
   const runDenoise = useCallback(
     (noisy: Float32Array, clean: Float32Array | null, label: string) => {
@@ -183,45 +157,6 @@ export function GtcrnWorkspace(_props: PluginWorkspaceProps) {
     [stopPlayback],
   );
 
-  useEffect(() => {
-    let cancelled = false;
-    (async () => {
-      try {
-        const jsUrl = new URL("./vendor/gtcrn_core.js", window.location.href).href;
-        const wasmUrl = new URL("./vendor/gtcrn_core_bg.wasm", window.location.href).href;
-        const mod = (await import(/* @vite-ignore */ jsUrl)) as WasmGtcrnModule;
-        await mod.default({ module_or_path: wasmUrl });
-        const { bytes } = await loadStudioModelBytes(MODEL_URL, {
-          label: "GTCRN FP16",
-          onStatus: (msg) => {
-            if (!cancelled) setStatusMsg(msg);
-          },
-        });
-        if (cancelled) return;
-        const handle = new mod.WasmGtcrn(bytes);
-        engineRef.current = handle;
-        const caps = JSON.parse(mod.WasmGtcrn.capabilities_json()) as { simd128?: boolean };
-        setStatus("ready");
-        setStatusMsg(
-          `Ready · ${(bytes.length / 1024).toFixed(1)} KB .gtcrn · ${caps.simd128 ? "WASM SIMD128" : "WASM Scalar"}`,
-        );
-      } catch (err) {
-        if (!cancelled) {
-          setStatus("error");
-          setStatusMsg(err instanceof Error ? err.message : String(err));
-        }
-      }
-    })();
-    return () => {
-      cancelled = true;
-      stopPlayback();
-      engineRef.current?.free();
-      engineRef.current = null;
-      void playCtxRef.current?.close();
-      playCtxRef.current = null;
-    };
-  }, [stopPlayback]);
-
   const runSyntheticDemo = useCallback(
     (targetSnr = snrDb) => {
       const clean = synthesizeHarmonicSpeech(2.4);
@@ -252,42 +187,15 @@ export function GtcrnWorkspace(_props: PluginWorkspaceProps) {
 
   const playBuffer = useCallback(
     (track: "noisy" | "denoised") => {
-      if (playingTrack === track) {
-        stopPlayback();
-        return;
-      }
       const pcm = track === "noisy" ? noisyPcm : denoisedPcm;
-      if (!pcm || pcm.length === 0) return;
-      stopPlayback();
-      const ctx = playCtxRef.current ?? new AudioContext({ sampleRate: SAMPLE_RATE });
-      playCtxRef.current = ctx;
-      const ab = ctx.createBuffer(1, pcm.length, SAMPLE_RATE);
-      ab.getChannelData(0).set(pcm);
-      const src = ctx.createBufferSource();
-      src.buffer = ab;
-      src.connect(ctx.destination);
-      src.onended = () => {
-        if (playNodeRef.current === src) {
-          playNodeRef.current = null;
-          setPlayingTrack(null);
-        }
-      };
-      playNodeRef.current = src;
-      setPlayingTrack(track);
-      src.start();
+      play(pcm, SAMPLE_RATE, track);
     },
-    [playingTrack, noisyPcm, denoisedPcm, stopPlayback],
+    [noisyPcm, denoisedPcm, play],
   );
 
   const downloadDenoised = useCallback(() => {
     if (!denoisedPcm) return;
-    const blob = encodeWav(denoisedPcm, SAMPLE_RATE);
-    const url = URL.createObjectURL(blob);
-    const a = document.createElement("a");
-    a.href = url;
-    a.download = "gtcrn_denoised_16k.wav";
-    a.click();
-    URL.revokeObjectURL(url);
+    downloadWav(denoisedPcm, SAMPLE_RATE, "gtcrn_denoised_16k.wav");
   }, [denoisedPcm]);
 
   const handleSnrChange = useCallback(

@@ -1,9 +1,10 @@
-import { Camera, CameraOff, Loader2, Scan, Sparkles, Upload } from "lucide-react";
+import { Loader2, Scan, Sparkles } from "lucide-react";
 import { useCallback, useEffect, useRef, useState } from "react";
-import { selectWasmVariant } from "../../../../crates/tensa-zoo-rt/web/index";
+import { ImageSourcePanel } from "../../components/ImageSourcePanel";
 import { TelemetryChip } from "../../components/TelemetryCard";
 import { usePrefs } from "../../i18n";
-import { loadStudioModelBytes } from "../../lib/modelLoader";
+import { drawFileToCanvas, readCanvasRgba, useWebcamLoop } from "../../lib/canvas";
+import { useWasmEngine } from "../../lib/useWasmEngine";
 import type { PluginWorkspaceProps } from "../types";
 
 interface WasmYoloxHandle {
@@ -56,11 +57,8 @@ function colorForClass(classId: number): string {
 
 export function YoloxNanoWorkspace(_props: PluginWorkspaceProps) {
   const { t } = usePrefs();
-  const [status, setStatus] = useState<"loading" | "ready" | "error">("loading");
-  const [statusMsg, setStatusMsg] = useState("Loading WASM + 0.90 MiB INT8 YOLOX-Nano weights...");
   const [confThresh, setConfThresh] = useState(0.25);
   const [nmsThresh, setNmsThresh] = useState(0.45);
-  const [isCamOn, setIsCamOn] = useState(false);
   const [isBusy, setIsBusy] = useState(false);
   const [detections, setDetections] = useState<BoxDetection[]>([]);
   const [metrics, setMetrics] = useState({
@@ -71,13 +69,9 @@ export function YoloxNanoWorkspace(_props: PluginWorkspaceProps) {
     loadMs: "—",
   });
 
-  const engineRef = useRef<WasmYoloxHandle | null>(null);
   const classNameRef = useRef<(id: number) => string>((id) => `class_${id}`);
   const srcCanvasRef = useRef<HTMLCanvasElement | null>(null);
   const overlayCanvasRef = useRef<HTMLCanvasElement | null>(null);
-  const videoRef = useRef<HTMLVideoElement | null>(null);
-  const camStreamRef = useRef<MediaStream | null>(null);
-  const rafRef = useRef<number | null>(null);
   const lastFrameRef = useRef<{ rgba: Uint8Array; w: number; h: number } | null>(null);
   const thresholdsRef = useRef({ conf: confThresh, nms: nmsThresh });
 
@@ -85,57 +79,22 @@ export function YoloxNanoWorkspace(_props: PluginWorkspaceProps) {
     thresholdsRef.current = { conf: confThresh, nms: nmsThresh };
   }, [confThresh, nmsThresh]);
 
-  useEffect(() => {
-    let cancelled = false;
-    (async () => {
-      try {
-        const t0 = performance.now();
-        const { bytes } = await loadStudioModelBytes("./models/yolox_nano_i8.yolox", {
-          label: "YOLOX-Nano INT8",
-          onStatus: (msg) => {
-            if (!cancelled) setStatusMsg(msg);
-          },
-        });
-        if (cancelled) return;
-
-        const jsUrl = new URL("./vendor/yolox_nano_core.js", window.location.href).href;
-        const { target: wasmUrl } = selectWasmVariant(
-          new URL("./vendor/yolox_nano_core_bg.wasm", window.location.href).href,
-          new URL("./vendor/yolox_nano_core_relaxed_bg.wasm", window.location.href).href,
-        );
-        const mod = (await import(/* @vite-ignore */ jsUrl)) as WasmYoloxModule;
-        await mod.default({ module_or_path: wasmUrl });
-        if (cancelled) return;
-
-        const handle = new mod.WasmYoloxNano(bytes);
-        engineRef.current = handle;
-        classNameRef.current = (id) => mod.WasmYoloxNano.class_name(id);
-        const caps = JSON.parse(mod.WasmYoloxNano.capabilities_json()) as {
-          simd128?: boolean;
-          relaxedSimd?: boolean;
-        };
-        const tierLabel = caps.relaxedSimd
-          ? "WASM Relaxed-SIMD FMA"
-          : caps.simd128
-            ? "WASM SIMD128"
-            : "WASM Scalar";
-        const loadMs = performance.now() - t0;
-        setMetrics((m) => ({ ...m, loadMs: `${loadMs.toFixed(0)} ms` }));
-        setStatus("ready");
-        setStatusMsg(`Ready · 0.90 MiB INT8 .yolox · ${tierLabel}`);
-      } catch (err) {
-        if (!cancelled) {
-          setStatus("error");
-          setStatusMsg(err instanceof Error ? err.message : String(err));
-        }
-      }
-    })();
-    return () => {
-      cancelled = true;
-      engineRef.current?.free();
-      engineRef.current = null;
-    };
-  }, []);
+  const { status, statusMsg, engineRef } = useWasmEngine<WasmYoloxModule, WasmYoloxHandle>({
+    jsFile: "yolox_nano_core.js",
+    wasmFile: "yolox_nano_core_bg.wasm",
+    relaxedWasmFile: "yolox_nano_core_relaxed_bg.wasm",
+    modelFile: "./models/yolox_nano_i8.yolox",
+    label: "YOLOX-Nano INT8",
+    initialStatus: "Loading WASM + 0.90 MiB INT8 YOLOX-Nano weights...",
+    tierLabels: { relaxed: "WASM Relaxed-SIMD FMA" },
+    createEngine: (mod, bytes) => new mod.WasmYoloxNano(bytes),
+    getCapabilities: (mod) => mod.WasmYoloxNano.capabilities_json(),
+    formatReady: ({ backendLabel }) => `Ready · 0.90 MiB INT8 .yolox · ${backendLabel}`,
+    onReady: ({ mod, loadMs }) => {
+      classNameRef.current = (id) => mod.WasmYoloxNano.class_name(id);
+      setMetrics((m) => ({ ...m, loadMs: `${loadMs.toFixed(0)} ms` }));
+    },
+  });
 
   const drawOverlay = useCallback((w: number, h: number, boxes: BoxDetection[]) => {
     const src = srcCanvasRef.current;
@@ -210,6 +169,37 @@ export function YoloxNanoWorkspace(_props: PluginWorkspaceProps) {
     [drawOverlay],
   );
 
+  const captureAndRun = useCallback(
+    (w: number, h: number) => {
+      const frame = readCanvasRgba(srcCanvasRef.current, w, h);
+      if (!frame) return;
+      lastFrameRef.current = { rgba: frame.rgba, w, h };
+      const { conf, nms } = thresholdsRef.current;
+      runDetection(frame.rgba, w, h, conf, nms);
+    },
+    [runDetection],
+  );
+
+  const {
+    isCamOn,
+    videoRef,
+    toggle: toggleWebcam,
+    stop: stopWebcam,
+  } = useWebcamLoop({
+    facingMode: "environment",
+    onFrame: (video, w, h) => {
+      const src = srcCanvasRef.current;
+      if (!src) return;
+      src.width = w;
+      src.height = h;
+      const ctx = src.getContext("2d");
+      if (ctx) {
+        ctx.drawImage(video, 0, 0, w, h);
+        captureAndRun(w, h);
+      }
+    },
+  });
+
   // Re-run detection interactively when sliders adjust on a static image
   useEffect(() => {
     if (isCamOn || status !== "ready") return;
@@ -217,37 +207,6 @@ export function YoloxNanoWorkspace(_props: PluginWorkspaceProps) {
     if (!frame) return;
     runDetection(frame.rgba, frame.w, frame.h, confThresh, nmsThresh);
   }, [confThresh, nmsThresh, isCamOn, status, runDetection]);
-
-  const captureAndRun = useCallback(
-    (w: number, h: number) => {
-      const src = srcCanvasRef.current;
-      if (!src) return;
-      const ctx = src.getContext("2d");
-      if (!ctx) return;
-      const imgData = ctx.getImageData(0, 0, w, h);
-      const rgba = new Uint8Array(
-        imgData.data.buffer,
-        imgData.data.byteOffset,
-        imgData.data.byteLength,
-      );
-      lastFrameRef.current = { rgba, w, h };
-      const { conf, nms } = thresholdsRef.current;
-      runDetection(rgba, w, h, conf, nms);
-    },
-    [runDetection],
-  );
-
-  const stopWebcam = useCallback(() => {
-    if (rafRef.current !== null) {
-      cancelAnimationFrame(rafRef.current);
-      rafRef.current = null;
-    }
-    camStreamRef.current?.getTracks().forEach((tr) => tr.stop());
-    camStreamRef.current = null;
-    setIsCamOn(false);
-  }, []);
-
-  useEffect(() => stopWebcam, [stopWebcam]);
 
   const runSyntheticScene = useCallback(() => {
     stopWebcam();
@@ -327,65 +286,18 @@ export function YoloxNanoWorkspace(_props: PluginWorkspaceProps) {
     }, 10);
   }, [captureAndRun, stopWebcam]);
 
-  const toggleWebcam = useCallback(async () => {
-    if (isCamOn) {
-      stopWebcam();
-      return;
-    }
-    const stream = await navigator.mediaDevices.getUserMedia({
-      video: { width: { ideal: 640 }, height: { ideal: 480 }, facingMode: "environment" },
-      audio: false,
-    });
-    camStreamRef.current = stream;
-    const video = videoRef.current;
-    if (!video) return;
-    video.srcObject = stream;
-    await video.play();
-    setIsCamOn(true);
-
-    const loop = () => {
-      if (!camStreamRef.current) return;
-      const src = srcCanvasRef.current;
-      if (src && video.readyState >= 2) {
-        const w = video.videoWidth || 640;
-        const h = video.videoHeight || 480;
-        src.width = w;
-        src.height = h;
-        const ctx = src.getContext("2d");
-        if (ctx) {
-          ctx.drawImage(video, 0, 0, w, h);
-          captureAndRun(w, h);
-        }
-      }
-      rafRef.current = requestAnimationFrame(loop);
-    };
-    rafRef.current = requestAnimationFrame(loop);
-  }, [captureAndRun, isCamOn, stopWebcam]);
-
   const handleUpload = useCallback(
     (file: File) => {
       stopWebcam();
-      const img = new Image();
-      const url = URL.createObjectURL(file);
-      img.onload = () => {
-        const src = srcCanvasRef.current;
-        if (!src) return;
-        const maxSide = 832;
-        const scale = Math.min(1, maxSide / Math.max(img.width, img.height));
-        const w = Math.max(32, Math.round(img.width * scale));
-        const h = Math.max(32, Math.round(img.height * scale));
-        src.width = w;
-        src.height = h;
-        const ctx = src.getContext("2d");
-        ctx?.drawImage(img, 0, 0, w, h);
-        URL.revokeObjectURL(url);
+      const src = srcCanvasRef.current;
+      if (!src) return;
+      void drawFileToCanvas(file, src, { maxDim: 832, minDim: 32 }).then(({ width, height }) => {
         setIsBusy(true);
         setTimeout(() => {
-          captureAndRun(w, h);
+          captureAndRun(width, height);
           setIsBusy(false);
         }, 10);
-      };
-      img.src = url;
+      });
     },
     [captureAndRun, stopWebcam],
   );
@@ -411,53 +323,27 @@ export function YoloxNanoWorkspace(_props: PluginWorkspaceProps) {
           </div>
         </div>
 
-        <div className="mt-4 flex flex-wrap items-center gap-2.5">
-          <button
-            type="button"
-            disabled={status !== "ready"}
-            onClick={() => void toggleWebcam()}
-            className={`inline-flex items-center gap-2 rounded-xl px-4 py-2 text-sm font-medium transition disabled:opacity-50 ${
-              isCamOn
-                ? "bg-red-500/90 text-white hover:bg-red-500"
-                : "bg-accent text-white hover:opacity-90"
-            }`}
-          >
-            {status === "loading" ? (
-              <Loader2 className="h-4 w-4 animate-spin" />
-            ) : isCamOn ? (
-              <CameraOff className="h-4 w-4" />
-            ) : (
-              <Camera className="h-4 w-4" />
-            )}
-            {isCamOn
-              ? t({ en: "Stop Webcam", zh: "关闭摄像头" })
-              : t({ en: "Live Webcam Detection", zh: "开启摄像头实时检测" })}
-          </button>
-
-          <label className="inline-flex cursor-pointer items-center gap-1.5 rounded-xl border border-hairline bg-surface-soft px-3.5 py-2 text-xs font-medium text-ink transition hover:border-accent/50">
-            <Upload className="h-3.5 w-3.5 text-ink-muted" />
-            {t({ en: "Upload Image", zh: "上传图片" })}
-            <input
-              type="file"
-              accept="image/*"
-              className="hidden"
-              onChange={(e) => {
-                const f = e.target.files?.[0];
-                if (f) handleUpload(f);
-              }}
-            />
-          </label>
-
-          <button
-            type="button"
-            disabled={status !== "ready" || isBusy}
-            onClick={runSyntheticScene}
-            className="inline-flex items-center gap-1.5 rounded-xl border border-hairline bg-surface-soft px-3 py-2 text-xs font-medium text-ink transition hover:border-accent/50 disabled:opacity-50"
-          >
-            <Sparkles className="h-3.5 w-3.5 text-accent" />
-            {t({ en: "Run Synthetic Scene", zh: "运行合成场景测试" })}
-          </button>
-        </div>
+        <ImageSourcePanel
+          onFile={handleUpload}
+          disabled={status !== "ready"}
+          uploadLabel={t({ en: "Upload Image", zh: "上传图片" })}
+          dropHint={t({ en: "Drop image to detect", zh: "松手检测图片" })}
+          webcam={{
+            isOn: isCamOn,
+            onToggle: () => void toggleWebcam(),
+            startLabel: t({ en: "Live Webcam Detection", zh: "开启摄像头实时检测" }),
+            stopLabel: t({ en: "Stop Webcam", zh: "关闭摄像头" }),
+          }}
+          presets={[
+            {
+              id: "synthetic",
+              label: t({ en: "Run Synthetic Scene", zh: "运行合成场景测试" }),
+              icon: <Sparkles className="h-3.5 w-3.5 text-accent" />,
+              disabled: isBusy,
+              onSelect: runSyntheticScene,
+            },
+          ]}
+        />
 
         {/* Confidence & NMS sliders */}
         <div className="mt-4 grid gap-4 sm:grid-cols-2">

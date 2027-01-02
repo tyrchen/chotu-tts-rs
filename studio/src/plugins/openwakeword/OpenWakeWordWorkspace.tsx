@@ -9,11 +9,11 @@ import {
   Upload,
 } from "lucide-react";
 import { useCallback, useEffect, useRef, useState } from "react";
-import { selectWasmVariant } from "../../../../crates/tensa-zoo-rt/web/index";
 import { TelemetryChip } from "../../components/TelemetryCard";
 import { usePrefs } from "../../i18n";
-import { decodeAudioBlobTo16k, resampleTo16k } from "../../lib/audio";
-import { loadStudioModelBytes } from "../../lib/modelLoader";
+import { decodeAudioBlobTo16k } from "../../lib/audio";
+import { useMicCapture } from "../../lib/useMicCapture";
+import { useWasmEngine } from "../../lib/useWasmEngine";
 import type { PluginWorkspaceProps } from "../types";
 
 interface WasmOpenWakeWordHandle {
@@ -168,13 +168,8 @@ function WakeWordTimelineCanvas({
 
 export function OpenWakeWordWorkspace(_props: PluginWorkspaceProps) {
   const { t } = usePrefs();
-  const [status, setStatus] = useState<"loading" | "ready" | "error">("loading");
-  const [statusMsg, setStatusMsg] = useState(
-    "Loading 82 KB WASM + 1.06 MiB OpenWakeWord INT8 checkpoint...",
-  );
   const [wakeWords, setWakeWords] = useState<string[]>(["hey_jarvis", "alexa", "hey_mycroft"]);
   const [threshold, setThreshold] = useState(0.5);
-  const [isMicOn, setIsMicOn] = useState(false);
 
   const [liveScores, setLiveScores] = useState<number[]>([0, 0, 0]);
   const [peakScores, setPeakScores] = useState<number[]>([0, 0, 0]);
@@ -189,75 +184,45 @@ export function OpenWakeWordWorkspace(_props: PluginWorkspaceProps) {
     detections: "0",
   });
 
-  const engineRef = useRef<WasmOpenWakeWordHandle | null>(null);
-  const micCtxRef = useRef<AudioContext | null>(null);
-  const micStreamRef = useRef<MediaStream | null>(null);
   const micBufRef = useRef<number[]>([]);
   const lastTriggerTimeRef = useRef<Record<string, number>>({});
   const nextEventIdRef = useRef(1);
   const thresholdRef = useRef(threshold);
   thresholdRef.current = threshold;
 
-  useEffect(() => {
-    let cancelled = false;
-    (async () => {
-      try {
-        const jsUrl = new URL("./vendor/openwakeword_core.js", window.location.href).href;
-        const { target: wasmUrl, relaxed } = selectWasmVariant(
-          new URL("./vendor/openwakeword_core_bg.wasm", window.location.href).href,
-          new URL("./vendor/openwakeword_core_relaxed_bg.wasm", window.location.href).href,
-        );
-        const mod = (await import(/* @vite-ignore */ jsUrl)) as WasmOpenWakeWordModule;
-        await mod.default({ module_or_path: wasmUrl });
-        const { bytes, source } = await loadStudioModelBytes(MODEL_FILE, {
-          label: "OpenWakeWord",
-          onStatus: (msg) => {
-            if (!cancelled) setStatusMsg(msg);
-          },
-        });
-        if (cancelled) return;
-        if (!isOwwMagic(bytes)) {
-          throw new Error(`Invalid OpenWakeWord checkpoint payload (${source}): expected OWW1 header`);
-        }
-        const handle = new mod.WasmOpenWakeWord(bytes);
-        const names = JSON.parse(handle.wake_word_names_json()) as string[];
-        engineRef.current = handle;
-        setWakeWords(names);
-        setLiveScores(new Array(names.length).fill(0));
-        setPeakScores(new Array(names.length).fill(0));
-        setTriggerCounts(new Array(names.length).fill(0));
-        const sizeMiB = `${(bytes.length / (1024 * 1024)).toFixed(2)} MiB`;
-        const simdLabel = relaxed ? "WASM Relaxed-SIMD" : "WASM SIMD128";
-        const sourceLabel = source === "local" ? "Local" : source === "cache" ? "Cache" : "HF Hub";
-        setMetrics((m) => ({ ...m, engine: simdLabel, modelSize: sizeMiB }));
-        setStatus("ready");
-        setStatusMsg(
-          `Ready · ${names.length} wake words · ${sizeMiB} (${sourceLabel}) · ${simdLabel}`,
-        );
-      } catch (err) {
-        if (cancelled) return;
-        setStatus("error");
-        setStatusMsg(err instanceof Error ? err.message : String(err));
+  const { status, statusMsg, engineRef } = useWasmEngine<
+    WasmOpenWakeWordModule,
+    WasmOpenWakeWordHandle
+  >({
+    jsFile: "openwakeword_core.js",
+    wasmFile: "openwakeword_core_bg.wasm",
+    relaxedWasmFile: "openwakeword_core_relaxed_bg.wasm",
+    modelFile: MODEL_FILE,
+    label: "OpenWakeWord",
+    initialStatus: "Loading 82 KB WASM + 1.06 MiB OpenWakeWord INT8 checkpoint...",
+    createEngine: (mod, bytes) => {
+      if (!isOwwMagic(bytes)) {
+        throw new Error("Invalid OpenWakeWord checkpoint payload: expected OWW1 header");
       }
-    })();
-
-    return () => {
-      cancelled = true;
-      engineRef.current?.free();
-      engineRef.current = null;
-    };
-  }, []);
-
-  const stopMic = useCallback(() => {
-    micStreamRef.current?.getTracks().forEach((tr) => tr.stop());
-    micStreamRef.current = null;
-    void micCtxRef.current?.close();
-    micCtxRef.current = null;
-    micBufRef.current = [];
-    setIsMicOn(false);
-  }, []);
-
-  useEffect(() => stopMic, [stopMic]);
+      return new mod.WasmOpenWakeWord(bytes);
+    },
+    getCapabilities: (mod) => mod.WasmOpenWakeWord.capabilities_json(),
+    formatReady: ({ engine, bytes, source, backendLabel }) => {
+      const names = JSON.parse(engine.wake_word_names_json()) as string[];
+      const sizeMiB = `${(bytes.length / (1024 * 1024)).toFixed(2)} MiB`;
+      const sourceLabel = source === "local" ? "Local" : source === "cache" ? "Cache" : "HF Hub";
+      return `Ready · ${names.length} wake words · ${sizeMiB} (${sourceLabel}) · ${backendLabel}`;
+    },
+    onReady: ({ engine, bytes, backendLabel }) => {
+      const names = JSON.parse(engine.wake_word_names_json()) as string[];
+      setWakeWords(names);
+      setLiveScores(new Array(names.length).fill(0));
+      setPeakScores(new Array(names.length).fill(0));
+      setTriggerCounts(new Array(names.length).fill(0));
+      const sizeMiB = `${(bytes.length / (1024 * 1024)).toFixed(2)} MiB`;
+      setMetrics((m) => ({ ...m, engine: backendLabel, modelSize: sizeMiB }));
+    },
+  });
 
   const recordTriggers = useCallback((names: string[], scores: number[], nowMs: number) => {
     const th = thresholdRef.current;
@@ -292,28 +257,13 @@ export function OpenWakeWordWorkspace(_props: PluginWorkspaceProps) {
     }
   }, []);
 
-  const toggleMic = useCallback(async () => {
-    if (isMicOn) {
-      stopMic();
-      return;
-    }
-    const eng = engineRef.current;
-    if (!eng) return;
-    eng.reset();
-    setHistory([]);
-    setLiveScores(new Array(wakeWords.length).fill(0));
-    setPeakScores(new Array(wakeWords.length).fill(0));
-    micBufRef.current = [];
-
-    const stream = await navigator.mediaDevices.getUserMedia({
-      audio: { echoCancellation: true, noiseSuppression: true, autoGainControl: true },
-    });
-    const ctx = new AudioContext();
-    const src = ctx.createMediaStreamSource(stream);
-    const proc = ctx.createScriptProcessor(2048, 1, 1);
-    proc.onaudioprocess = (ev) => {
-      const input = ev.inputBuffer.getChannelData(0);
-      const r16 = resampleTo16k(input, ctx.sampleRate);
+  const mic = useMicCapture({
+    targetSampleRate: 16_000,
+    bufferSize: 2048,
+    audioConstraints: { echoCancellation: true, noiseSuppression: true, autoGainControl: true },
+    onChunk: (r16) => {
+      const eng = engineRef.current;
+      if (!eng) return;
       const buf = micBufRef.current;
       for (let i = 0; i < r16.length; i++) buf.push(r16[i] ?? 0);
 
@@ -350,13 +300,29 @@ export function OpenWakeWordWorkspace(_props: PluginWorkspaceProps) {
           xrt: msPerStep > 0 ? `${(CHUNK_MS / msPerStep).toFixed(1)}× RT` : m.xrt,
         }));
       }
-    };
-    src.connect(proc);
-    proc.connect(ctx.destination);
-    micStreamRef.current = stream;
-    micCtxRef.current = ctx;
-    setIsMicOn(true);
-  }, [isMicOn, stopMic, wakeWords, recordTriggers]);
+    },
+  });
+  const isMicOn = mic.isRecording;
+
+  const stopMic = useCallback(() => {
+    mic.stop({ emitComplete: false });
+    micBufRef.current = [];
+  }, [mic.stop]);
+
+  const toggleMic = useCallback(async () => {
+    if (isMicOn) {
+      stopMic();
+      return;
+    }
+    const eng = engineRef.current;
+    if (!eng) return;
+    eng.reset();
+    setHistory([]);
+    setLiveScores(new Array(wakeWords.length).fill(0));
+    setPeakScores(new Array(wakeWords.length).fill(0));
+    micBufRef.current = [];
+    await mic.start();
+  }, [isMicOn, mic.start, stopMic, wakeWords.length]);
 
   const analyzeBuffer = useCallback(
     (audio16k: Float32Array) => {

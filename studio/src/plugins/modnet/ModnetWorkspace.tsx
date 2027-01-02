@@ -1,17 +1,17 @@
-import {
-  Camera,
-  CameraOff,
-  Download,
-  Image as ImageIcon,
-  Loader2,
-  Sparkles,
-  Upload,
-} from "lucide-react";
+import { Download, Image as ImageIcon, Loader2, Sparkles } from "lucide-react";
 import { useCallback, useEffect, useRef, useState } from "react";
-import { WebGpuModnetEngine, selectWasmVariant } from "../../../../crates/tensa-zoo-rt/web/index";
+import { WebGpuModnetEngine } from "../../../../crates/tensa-zoo-rt/web/index";
+import { ImageSourcePanel } from "../../components/ImageSourcePanel";
 import { TelemetryChip } from "../../components/TelemetryCard";
 import { usePrefs } from "../../i18n";
+import {
+  canvasToPngDownload,
+  drawFileToCanvas,
+  readCanvasRgba,
+  useWebcamLoop,
+} from "../../lib/canvas";
 import { loadStudioModelBytes } from "../../lib/modelLoader";
+import { formatCapabilitiesTier, loadWasmModule } from "../../lib/useWasmEngine";
 import type { PluginWorkspaceProps } from "../types";
 
 interface WasmModnetHandle {
@@ -37,7 +37,6 @@ export function ModnetWorkspace(_props: PluginWorkspaceProps) {
   const [statusMsg, setStatusMsg] = useState("Loading 58 KB WASM + 6.25 MiB INT8 weights...");
   const [resolution, setResolution] = useState<(typeof RESOLUTIONS)[number]>(256);
   const [backdrop, setBackdrop] = useState<BackdropMode>("transparent");
-  const [isCamOn, setIsCamOn] = useState(false);
   const [isBusy, setIsBusy] = useState(false);
   const [metrics, setMetrics] = useState({
     res: "256×256",
@@ -52,9 +51,6 @@ export function ModnetWorkspace(_props: PluginWorkspaceProps) {
   const inFlightRef = useRef(false);
   const srcCanvasRef = useRef<HTMLCanvasElement | null>(null);
   const outCanvasRef = useRef<HTMLCanvasElement | null>(null);
-  const videoRef = useRef<HTMLVideoElement | null>(null);
-  const camStreamRef = useRef<MediaStream | null>(null);
-  const rafRef = useRef<number | null>(null);
   const lastAlphaRef = useRef<{
     rgba: Uint8ClampedArray;
     alpha: Float32Array;
@@ -91,25 +87,22 @@ export function ModnetWorkspace(_props: PluginWorkspaceProps) {
         }
 
         // Tier 2/3: WASM Relaxed-SIMD (Winograd + 4x8 Packed FMA) -> Baseline SIMD128
-        const jsUrl = new URL("./vendor/modnet_core.js", window.location.href).href;
-        const { target: wasmUrl } = selectWasmVariant(
-          new URL("./vendor/modnet_core_bg.wasm", window.location.href).href,
-          new URL("./vendor/modnet_core_relaxed_bg.wasm", window.location.href).href,
+        const mod = await loadWasmModule<WasmModnetModule>(
+          "modnet_core.js",
+          "modnet_core_bg.wasm",
+          "modnet_core_relaxed_bg.wasm",
         );
-        const mod = (await import(/* @vite-ignore */ jsUrl)) as WasmModnetModule;
-        await mod.default({ module_or_path: wasmUrl });
         if (cancelled) return;
         const handle = new mod.WasmModnet(bytes);
         engineRef.current = handle;
-        const caps = JSON.parse(mod.WasmModnet.capabilities_json()) as {
-          simd128?: boolean;
-          relaxedSimd?: boolean;
-        };
-        const tierLabel = caps.relaxedSimd
-          ? "WASM Relaxed-SIMD (Winograd + 4×8 FMA)"
-          : caps.simd128
-            ? "WASM SIMD128 (Winograd + 4×8)"
-            : "WASM Scalar";
+        const { backendLabel: tierLabel } = formatCapabilitiesTier(
+          mod.WasmModnet.capabilities_json(),
+          {
+            relaxed: "WASM Relaxed-SIMD (Winograd + 4×8 FMA)",
+            simd: "WASM SIMD128 (Winograd + 4×8)",
+            scalar: "WASM Scalar",
+          },
+        );
         const loadMs = performance.now() - t0;
         setMetrics((m) => ({ ...m, loadMs: `${loadMs.toFixed(0)} ms` }));
         setStatus("ready");
@@ -200,12 +193,9 @@ export function ModnetWorkspace(_props: PluginWorkspaceProps) {
     (w: number, h: number) => {
       const gpu = webgpuRef.current;
       const eng = engineRef.current;
-      const src = srcCanvasRef.current;
-      if ((!gpu && !eng) || !src || inFlightRef.current) return;
-      const ctx = src.getContext("2d");
-      if (!ctx) return;
-      const imgData = ctx.getImageData(0, 0, w, h);
-      const rgba = new Uint8Array(imgData.data.buffer, imgData.data.byteOffset, imgData.data.byteLength);
+      if ((!gpu && !eng) || inFlightRef.current) return;
+      const frame = readCanvasRgba(srcCanvasRef.current, w, h);
+      if (!frame) return;
       const t0 = performance.now();
 
       const finish = (alpha: Float32Array) => {
@@ -214,8 +204,8 @@ export function ModnetWorkspace(_props: PluginWorkspaceProps) {
         for (let i = 0; i < alpha.length; i++) {
           if ((alpha[i] ?? 0) > 0.5) fg++;
         }
-        lastAlphaRef.current = { rgba: imgData.data, alpha, w, h };
-        compositeOutput(imgData.data, alpha, w, h, backdrop);
+        lastAlphaRef.current = { rgba: frame.clamped, alpha, w, h };
+        compositeOutput(frame.clamped, alpha, w, h, backdrop);
         setMetrics((m) => ({
           ...m,
           res: `${w}×${h}`,
@@ -228,7 +218,7 @@ export function ModnetWorkspace(_props: PluginWorkspaceProps) {
       if (gpu) {
         inFlightRef.current = true;
         void gpu
-          .predictRgba(rgba, w, h)
+          .predictRgba(frame.rgba, w, h)
           .then(finish)
           .finally(() => {
             inFlightRef.current = false;
@@ -236,7 +226,7 @@ export function ModnetWorkspace(_props: PluginWorkspaceProps) {
         return;
       }
       if (eng) {
-        finish(eng.predict_rgba(rgba, w, h));
+        finish(eng.predict_rgba(frame.rgba, w, h));
       }
     },
     [backdrop, compositeOutput],
@@ -281,90 +271,51 @@ export function ModnetWorkspace(_props: PluginWorkspaceProps) {
     }, 10);
   }, [resolution, runOnSourceCanvas]);
 
-  const stopWebcam = useCallback(() => {
-    if (rafRef.current !== null) {
-      cancelAnimationFrame(rafRef.current);
-      rafRef.current = null;
-    }
-    camStreamRef.current?.getTracks().forEach((tr) => tr.stop());
-    camStreamRef.current = null;
-    setIsCamOn(false);
-  }, []);
-
-  useEffect(() => stopWebcam, [stopWebcam]);
-
-  const toggleWebcam = useCallback(async () => {
-    if (isCamOn) {
-      stopWebcam();
-      return;
-    }
-    const stream = await navigator.mediaDevices.getUserMedia({
-      video: { width: { ideal: 640 }, height: { ideal: 480 }, facingMode: "user" },
-      audio: false,
-    });
-    camStreamRef.current = stream;
-    const video = videoRef.current;
-    if (!video) return;
-    video.srcObject = stream;
-    await video.play();
-    setIsCamOn(true);
-
-    const loop = () => {
-      if (!camStreamRef.current) return;
+  const {
+    isCamOn,
+    videoRef,
+    toggle: toggleWebcam,
+    stop: stopWebcam,
+  } = useWebcamLoop({
+    facingMode: "user",
+    onFrame: (video) => {
       const src = srcCanvasRef.current;
-      if (src && video.readyState >= 2) {
-        const w = resolution;
-        const h = resolution;
-        src.width = w;
-        src.height = h;
-        const ctx = src.getContext("2d");
-        if (ctx) {
-          const side = Math.min(video.videoWidth, video.videoHeight);
-          const sx = (video.videoWidth - side) / 2;
-          const sy = (video.videoHeight - side) / 2;
-          ctx.drawImage(video, sx, sy, side, side, 0, 0, w, h);
-          runOnSourceCanvas(w, h);
-        }
+      if (!src) return;
+      const w = resolution;
+      const h = resolution;
+      src.width = w;
+      src.height = h;
+      const ctx = src.getContext("2d");
+      if (ctx) {
+        const side = Math.min(video.videoWidth, video.videoHeight);
+        const sx = (video.videoWidth - side) / 2;
+        const sy = (video.videoHeight - side) / 2;
+        ctx.drawImage(video, sx, sy, side, side, 0, 0, w, h);
+        runOnSourceCanvas(w, h);
       }
-      rafRef.current = requestAnimationFrame(loop);
-    };
-    rafRef.current = requestAnimationFrame(loop);
-  }, [isCamOn, resolution, runOnSourceCanvas, stopWebcam]);
+    },
+  });
 
   const handleUpload = useCallback(
     (file: File) => {
       stopWebcam();
-      const img = new Image();
-      const url = URL.createObjectURL(file);
-      img.onload = () => {
-        const src = srcCanvasRef.current;
-        if (!src) return;
-        const scale = resolution / Math.max(img.width, img.height);
-        const w = Math.max(64, Math.round((img.width * scale) / 32) * 32);
-        const h = Math.max(64, Math.round((img.height * scale) / 32) * 32);
-        src.width = w;
-        src.height = h;
-        const ctx = src.getContext("2d");
-        ctx?.drawImage(img, 0, 0, w, h);
-        URL.revokeObjectURL(url);
-        setIsBusy(true);
-        setTimeout(() => {
-          runOnSourceCanvas(w, h);
-          setIsBusy(false);
-        }, 10);
-      };
-      img.src = url;
+      const src = srcCanvasRef.current;
+      if (!src) return;
+      void drawFileToCanvas(file, src, { maxDim: resolution, multipleOf: 32, minDim: 64 }).then(
+        ({ width, height }) => {
+          setIsBusy(true);
+          setTimeout(() => {
+            runOnSourceCanvas(width, height);
+            setIsBusy(false);
+          }, 10);
+        },
+      );
     },
     [resolution, runOnSourceCanvas, stopWebcam],
   );
 
   const downloadPng = useCallback(() => {
-    const out = outCanvasRef.current;
-    if (!out) return;
-    const a = document.createElement("a");
-    a.href = out.toDataURL("image/png");
-    a.download = "modnet-cutout.png";
-    a.click();
+    canvasToPngDownload(outCanvasRef.current, "modnet-cutout.png");
   }, []);
 
   return (
@@ -401,62 +352,37 @@ export function ModnetWorkspace(_props: PluginWorkspaceProps) {
           </div>
         </div>
 
-        <div className="mt-4 flex flex-wrap items-center gap-2.5">
-          <button
-            type="button"
-            disabled={status !== "ready"}
-            onClick={() => void toggleWebcam()}
-            className={`inline-flex items-center gap-2 rounded-xl px-4 py-2 text-sm font-medium transition disabled:opacity-50 ${
-              isCamOn
-                ? "bg-red-500/90 text-white hover:bg-red-500"
-                : "bg-accent text-white hover:opacity-90"
-            }`}
-          >
-            {status === "loading" ? (
-              <Loader2 className="h-4 w-4 animate-spin" />
-            ) : isCamOn ? (
-              <CameraOff className="h-4 w-4" />
-            ) : (
-              <Camera className="h-4 w-4" />
-            )}
-            {isCamOn
-              ? t({ en: "Stop Webcam", zh: "关闭摄像头" })
-              : t({ en: "Live Webcam Matting", zh: "开启摄像头实时抠图" })}
-          </button>
-
-          <label className="inline-flex cursor-pointer items-center gap-1.5 rounded-xl border border-hairline bg-surface-soft px-3.5 py-2 text-xs font-medium text-ink transition hover:border-accent/50">
-            <Upload className="h-3.5 w-3.5 text-ink-muted" />
-            {t({ en: "Upload Portrait Photo", zh: "上传人像照片" })}
-            <input
-              type="file"
-              accept="image/*"
-              className="hidden"
-              onChange={(e) => {
-                const f = e.target.files?.[0];
-                if (f) handleUpload(f);
-              }}
-            />
-          </label>
-
-          <button
-            type="button"
-            disabled={status !== "ready" || isBusy}
-            onClick={runSyntheticDemo}
-            className="inline-flex items-center gap-1.5 rounded-xl border border-hairline bg-surface-soft px-3 py-2 text-xs font-medium text-ink transition hover:border-accent/50 disabled:opacity-50"
-          >
-            <Sparkles className="h-3.5 w-3.5 text-accent" />
-            {t({ en: "Run Synthetic Portrait", zh: "运行合成测试图" })}
-          </button>
-
-          <button
-            type="button"
-            onClick={downloadPng}
-            className="ml-auto inline-flex items-center gap-1.5 rounded-xl border border-hairline px-3 py-2 text-xs text-ink-muted hover:text-ink"
-          >
-            <Download className="h-3.5 w-3.5" />
-            PNG
-          </button>
-        </div>
+        <ImageSourcePanel
+          onFile={handleUpload}
+          disabled={status !== "ready"}
+          uploadLabel={t({ en: "Upload Portrait Photo", zh: "上传人像照片" })}
+          dropHint={t({ en: "Drop portrait image", zh: "松手抠图" })}
+          webcam={{
+            isOn: isCamOn,
+            onToggle: () => void toggleWebcam(),
+            startLabel: t({ en: "Live Webcam Matting", zh: "开启摄像头实时抠图" }),
+            stopLabel: t({ en: "Stop Webcam", zh: "关闭摄像头" }),
+          }}
+          presets={[
+            {
+              id: "synthetic",
+              label: t({ en: "Run Synthetic Portrait", zh: "运行合成测试图" }),
+              icon: <Sparkles className="h-3.5 w-3.5 text-accent" />,
+              disabled: isBusy,
+              onSelect: runSyntheticDemo,
+            },
+          ]}
+          extraActions={
+            <button
+              type="button"
+              onClick={downloadPng}
+              className="ml-auto inline-flex items-center gap-1.5 rounded-xl border border-hairline px-3 py-2 text-xs text-ink-muted hover:text-ink"
+            >
+              <Download className="h-3.5 w-3.5" />
+              PNG
+            </button>
+          }
+        />
 
         {/* Backdrop selector */}
         <div className="mt-3 flex flex-wrap items-center gap-2">

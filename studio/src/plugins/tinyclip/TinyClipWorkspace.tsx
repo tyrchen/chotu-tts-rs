@@ -1,9 +1,9 @@
 import { Image as ImageIcon, Loader2, ScanSearch, Search, Sparkles, Upload } from "lucide-react";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
-import { selectWasmVariant } from "../../../../crates/tensa-zoo-rt/web/index";
 import { TelemetryChip } from "../../components/TelemetryCard";
 import { usePrefs } from "../../i18n";
-import { loadStudioModelBytes } from "../../lib/modelLoader";
+import { drawFileToCanvas, readCanvasRgba } from "../../lib/canvas";
+import { useWasmEngine } from "../../lib/useWasmEngine";
 import type { PluginWorkspaceProps } from "../types";
 
 interface WasmTinyClipHandle {
@@ -213,10 +213,6 @@ function drawSampleScene(canvas: HTMLCanvasElement, scene: SampleSceneId) {
 
 export function TinyClipWorkspace(_props: PluginWorkspaceProps) {
   const { t } = usePrefs();
-  const [status, setStatus] = useState<"loading" | "ready" | "error">("loading");
-  const [statusMsg, setStatusMsg] = useState(
-    "Loading pure-Rust WASM + 16.2 MiB Q4 TinyCLIP weights...",
-  );
   const [activeScene, setActiveScene] = useState<SampleSceneId | "custom">("sunset_ocean");
   const [labelsInput, setLabelsInput] = useState(DEFAULT_LABELS);
   const [queryText, setQueryText] = useState("a bright orange sun setting over calm blue sea");
@@ -236,8 +232,6 @@ export function TinyClipWorkspace(_props: PluginWorkspaceProps) {
     loadMs: "—",
   });
 
-  const engineRef = useRef<WasmTinyClipHandle | null>(null);
-  const modRef = useRef<WasmTinyClipModule | null>(null);
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
   const fileInputRef = useRef<HTMLInputElement | null>(null);
   const imageEmbRef = useRef<Float32Array | null>(null);
@@ -245,63 +239,27 @@ export function TinyClipWorkspace(_props: PluginWorkspaceProps) {
 
   const candidateLabels = useMemo(() => parseCandidateLabels(labelsInput), [labelsInput]);
 
-  useEffect(() => {
-    let cancelled = false;
-    (async () => {
-      try {
-        const t0 = performance.now();
-        const { bytes } = await loadStudioModelBytes("./models/tinyclip_vit8m_q4.tclip", {
-          label: "TinyCLIP ViT-8M Q4",
-          onStatus: (msg) => {
-            if (!cancelled) setStatusMsg(msg);
-          },
-        });
-        if (cancelled) return;
-
-        const jsUrl = new URL("./vendor/tinyclip_core.js", window.location.href).href;
-        const { target: wasmUrl } = selectWasmVariant(
-          new URL("./vendor/tinyclip_core_bg.wasm", window.location.href).href,
-          new URL("./vendor/tinyclip_core_relaxed_bg.wasm", window.location.href).href,
-        );
-        const mod = (await import(/* @vite-ignore */ jsUrl)) as WasmTinyClipModule;
-        await mod.default({ module_or_path: wasmUrl });
-        if (cancelled) return;
-
-        const handle = new mod.WasmTinyClip(bytes);
-        modRef.current = mod;
-        engineRef.current = handle;
-
-        const caps = JSON.parse(mod.WasmTinyClip.capabilities_json()) as {
-          simd128?: boolean;
-          relaxedSimd?: boolean;
-        };
-        const tierLabel = caps.relaxedSimd
-          ? "WASM Relaxed-SIMD (SDOT)"
-          : caps.simd128
-            ? "WASM SIMD128"
-            : "WASM Scalar";
-        const loadMs = performance.now() - t0;
-
-        setMetrics((m) => ({
-          ...m,
-          dim: String(handle.embedding_dim),
-          loadMs: `${loadMs.toFixed(0)} ms`,
-        }));
-        setStatus("ready");
-        setStatusMsg(`Ready · 16.2 MiB Q4 .tclip · 512-dim · ${tierLabel}`);
-      } catch (err) {
-        if (!cancelled) {
-          setStatus("error");
-          setStatusMsg(err instanceof Error ? err.message : String(err));
-        }
-      }
-    })();
-    return () => {
-      cancelled = true;
-      engineRef.current?.free();
-      engineRef.current = null;
-    };
-  }, []);
+  const { status, statusMsg, engineRef, modRef } = useWasmEngine<
+    WasmTinyClipModule,
+    WasmTinyClipHandle
+  >({
+    jsFile: "tinyclip_core.js",
+    wasmFile: "tinyclip_core_bg.wasm",
+    relaxedWasmFile: "tinyclip_core_relaxed_bg.wasm",
+    modelFile: "./models/tinyclip_vit8m_q4.tclip",
+    label: "TinyCLIP ViT-8M Q4",
+    initialStatus: "Loading pure-Rust WASM + 16.2 MiB Q4 TinyCLIP weights...",
+    tierLabels: { relaxed: "WASM Relaxed-SIMD (SDOT)" },
+    createEngine: (mod, bytes) => new mod.WasmTinyClip(bytes),
+    getCapabilities: (mod) => mod.WasmTinyClip.capabilities_json(),
+    formatReady: ({ backendLabel }) => `Ready · 16.2 MiB Q4 .tclip · 512-dim · ${backendLabel}`,
+    onReady: ({ engine, loadMs }) =>
+      setMetrics((m) => ({
+        ...m,
+        dim: String(engine.embedding_dim),
+        loadMs: `${loadMs.toFixed(0)} ms`,
+      })),
+  });
 
   const scoreLabels = useCallback((labels: readonly string[]) => {
     const eng = engineRef.current;
@@ -374,20 +332,14 @@ export function TinyClipWorkspace(_props: PluginWorkspaceProps) {
     const eng = engineRef.current;
     const canvas = canvasRef.current;
     if (!eng || !canvas) return;
-    const ctx = canvas.getContext("2d");
-    if (!ctx) return;
 
     setIsEncodingImage(true);
     setTimeout(() => {
       try {
-        const imgData = ctx.getImageData(0, 0, canvas.width, canvas.height);
-        const rgba = new Uint8Array(
-          imgData.data.buffer,
-          imgData.data.byteOffset,
-          imgData.data.byteLength,
-        );
+        const frame = readCanvasRgba(canvas);
+        if (!frame) return;
         const t0 = performance.now();
-        const emb = eng.encode_image_rgba(rgba, canvas.width, canvas.height);
+        const emb = eng.encode_image_rgba(frame.rgba, frame.width, frame.height);
         const imgMs = performance.now() - t0;
         imageEmbRef.current = emb;
         setMetrics((m) => ({ ...m, imgMs: `${imgMs.toFixed(0)} ms` }));
@@ -443,31 +395,14 @@ export function TinyClipWorkspace(_props: PluginWorkspaceProps) {
 
   const handleUpload = useCallback(
     (file: File) => {
-      const img = new Image();
-      const url = URL.createObjectURL(file);
-      img.onload = () => {
-        const canvas = canvasRef.current;
-        if (!canvas) {
-          URL.revokeObjectURL(url);
-          return;
-        }
-        canvas.width = 224;
-        canvas.height = 224;
-        const ctx = canvas.getContext("2d");
-        if (ctx) {
-          // Center-crop square to preserve aspect ratio for CLIP
-          const side = Math.min(img.width, img.height);
-          const sx = Math.floor((img.width - side) / 2);
-          const sy = Math.floor((img.height - side) / 2);
-          ctx.drawImage(img, sx, sy, side, side, 0, 0, 224, 224);
-        }
-        URL.revokeObjectURL(url);
+      const canvas = canvasRef.current;
+      if (!canvas) return;
+      void drawFileToCanvas(file, canvas, { maxDim: 224, squareCrop: true }).then(() => {
         setActiveScene("custom");
         if (status === "ready") {
           encodeCurrentCanvas();
         }
-      };
-      img.src = url;
+      });
     },
     [status, encodeCurrentCanvas],
   );

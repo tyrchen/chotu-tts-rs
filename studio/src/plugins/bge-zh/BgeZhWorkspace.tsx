@@ -1,9 +1,8 @@
 import { Loader2, Plus, Search, Sparkles, Trash2 } from "lucide-react";
 import { useCallback, useEffect, useRef, useState } from "react";
-import { selectWasmVariant } from "../../../../crates/tensa-zoo-rt/web/index";
 import { TelemetryChip } from "../../components/TelemetryCard";
 import { usePrefs } from "../../i18n";
-import { loadStudioModelBytes } from "../../lib/modelLoader";
+import { useWasmEngine } from "../../lib/useWasmEngine";
 import type { PluginWorkspaceProps } from "../types";
 
 interface WasmBgeZhHandle {
@@ -46,8 +45,6 @@ interface RankedDoc {
 
 export function BgeZhWorkspace(_props: PluginWorkspaceProps) {
   const { t } = usePrefs();
-  const [status, setStatus] = useState<"loading" | "ready" | "error">("loading");
-  const [statusMsg, setStatusMsg] = useState("Loading 51 KB WASM + 12.6 MiB Q4 weights...");
   const [query, setQuery] = useState(QUICK_QUERIES[0]);
   const [docs, setDocs] = useState<string[]>(DEFAULT_CORPUS);
   const [newDoc, setNewDoc] = useState("");
@@ -61,55 +58,24 @@ export function BgeZhWorkspace(_props: PluginWorkspaceProps) {
     topScore: "—",
   });
 
-  const engineRef = useRef<WasmBgeZhHandle | null>(null);
-  const modRef = useRef<WasmBgeModule | null>(null);
   const docVecCacheRef = useRef<Map<string, Float32Array>>(new Map());
 
-  useEffect(() => {
-    let cancelled = false;
-    (async () => {
-      try {
-        const jsUrl = new URL("./vendor/bge_zh_core.js", window.location.href).href;
-        const { target: wasmUrl } = selectWasmVariant(
-          new URL("./vendor/bge_zh_core_bg.wasm", window.location.href).href,
-          new URL("./vendor/bge_zh_core_relaxed_bg.wasm", window.location.href).href,
-        );
-        const mod = (await import(/* @vite-ignore */ jsUrl)) as WasmBgeModule;
-        await mod.default({ module_or_path: wasmUrl });
-        const { bytes } = await loadStudioModelBytes("./models/bge_small_zh_v15_q4.bge", {
-          label: "BGE-Small-ZH Q4",
-          onStatus: (msg) => {
-            if (!cancelled) setStatusMsg(msg);
-          },
-        });
-        if (cancelled) return;
-        const handle = new mod.WasmBgeZh(bytes);
-        modRef.current = mod;
-        engineRef.current = handle;
-        const caps = JSON.parse(mod.WasmBgeZh.capabilities_json()) as {
-          simd128?: boolean;
-          relaxedSimd?: boolean;
-        };
-        const tierLabel = caps.relaxedSimd
-          ? "WASM Relaxed-SIMD (SDOT)"
-          : caps.simd128
-            ? "WASM SIMD128 (4×8 Packed)"
-            : "WASM Scalar";
-        setStatus("ready");
-        setStatusMsg(`Ready · 12.6 MiB Q4 .bge · 512-dim · ${tierLabel}`);
-      } catch (err) {
-        if (!cancelled) {
-          setStatus("error");
-          setStatusMsg(err instanceof Error ? err.message : String(err));
-        }
-      }
-    })();
-    return () => {
-      cancelled = true;
-      engineRef.current?.free();
-      engineRef.current = null;
-    };
-  }, []);
+  const { status, statusMsg, engineRef, modRef } = useWasmEngine<WasmBgeModule, WasmBgeZhHandle>({
+    jsFile: "bge_zh_core.js",
+    wasmFile: "bge_zh_core_bg.wasm",
+    relaxedWasmFile: "bge_zh_core_relaxed_bg.wasm",
+    modelFile: "./models/bge_small_zh_v15_q4.bge",
+    label: "BGE-Small-ZH Q4",
+    initialStatus: "Loading 51 KB WASM + 12.6 MiB Q4 weights...",
+    tierLabels: {
+      relaxed: "WASM Relaxed-SIMD (SDOT)",
+      simd: "WASM SIMD128 (4×8 Packed)",
+      scalar: "WASM Scalar",
+    },
+    createEngine: (mod, bytes) => new mod.WasmBgeZh(bytes),
+    getCapabilities: (mod) => mod.WasmBgeZh.capabilities_json(),
+    formatReady: ({ backendLabel }) => `Ready · 12.6 MiB Q4 .bge · 512-dim · ${backendLabel}`,
+  });
 
   const runSearch = useCallback(
     (qText: string, corpus: string[]) => {

@@ -11,14 +11,9 @@ import {
 import { useCallback, useEffect, useRef, useState } from "react";
 import { TelemetryChip, WaveformCanvas } from "../../components/TelemetryCard";
 import { usePrefs } from "../../i18n";
-import {
-  computeRms,
-  concatFloat32,
-  decodeAudioBlobTo16k,
-  resampleTo16k,
-  trimSilence,
-} from "../../lib/audio";
+import { computeRms, decodeAudioBlobTo16k, trimSilence } from "../../lib/audio";
 import { loadStudioModelBytes } from "../../lib/modelLoader";
+import { useMicCapture } from "../../lib/useMicCapture";
 import type { PluginWorkspaceProps } from "../types";
 
 interface AsrModelPreset {
@@ -77,7 +72,6 @@ export function TinyAsrWorkspace(_props: PluginWorkspaceProps) {
   const [livePreview, setLivePreview] = useState(true);
   const [showTokens, setShowTokens] = useState(false);
 
-  const [isRecording, setIsRecording] = useState(false);
   const [isBusy, setIsBusy] = useState(false);
   const [micLevel, setMicLevel] = useState(0);
   const [pcm, setPcm] = useState<Float32Array | null>(null);
@@ -98,11 +92,6 @@ export function TinyAsrWorkspace(_props: PluginWorkspaceProps) {
   const pendingRef = useRef(
     new Map<number, { resolve: (v: Record<string, unknown>) => void; reject: (e: Error) => void }>(),
   );
-
-  // Mic capture refs
-  const mediaStreamRef = useRef<MediaStream | null>(null);
-  const recCtxRef = useRef<AudioContext | null>(null);
-  const recChunksRef = useRef<Float32Array[]>([]);
   const streamPendingRef = useRef(false);
 
   const callWorker = useCallback(
@@ -208,8 +197,6 @@ export function TinyAsrWorkspace(_props: PluginWorkspaceProps) {
 
     return () => {
       loadGenRef.current += 1;
-      mediaStreamRef.current?.getTracks().forEach((tr) => tr.stop());
-      void recCtxRef.current?.close();
       worker.terminate();
       workerRef.current = null;
     };
@@ -283,73 +270,49 @@ export function TinyAsrWorkspace(_props: PluginWorkspaceProps) {
     }
   };
 
+  const mic = useMicCapture({
+    targetSampleRate: 16_000,
+    bufferSize: 4096,
+    audioConstraints: { echoCancellation: true, noiseSuppression: true, autoGainControl: true },
+    recordBuffer: true,
+    onChunk: (chunk16k) => {
+      setMicLevel(Math.min(1, computeRms(chunk16k) * 10));
+      if (livePreview && !streamPendingRef.current) {
+        streamPendingRef.current = true;
+        const copy = new Float32Array(chunk16k);
+        void callWorker({ type: "streamAccept", pcmBuffer: copy.buffer }, [copy.buffer])
+          .then((res) => {
+            const r = res.result as AsrResult;
+            if (r.text) setTranscript(r.text);
+          })
+          .catch(() => {})
+          .finally(() => {
+            streamPendingRef.current = false;
+          });
+      }
+    },
+    onComplete: (pcm16k) => {
+      setMicLevel(0);
+      void runTranscribe(pcm16k);
+    },
+    onError: (err) => {
+      setTranscript(`[Mic Error] ${err.message}`);
+    },
+  });
+  const isRecording = mic.isRecording;
+
   const toggleRecording = async () => {
     if (isRecording) {
-      setIsRecording(false);
-      setMicLevel(0);
-      mediaStreamRef.current?.getTracks().forEach((tr) => tr.stop());
-      mediaStreamRef.current = null;
-      const sampleRate = recCtxRef.current?.sampleRate ?? 48000;
-      await recCtxRef.current?.close();
-      recCtxRef.current = null;
-
-      const raw = concatFloat32(recChunksRef.current);
-      recChunksRef.current = [];
-      const pcm16k = resampleTo16k(raw, sampleRate);
-      await runTranscribe(pcm16k);
+      mic.stop({ emitComplete: true });
       return;
     }
-
     if (modelStatus !== "ready") return;
-    try {
-      const stream = await navigator.mediaDevices.getUserMedia({
-        audio: { echoCancellation: true, noiseSuppression: true, autoGainControl: true },
-      });
-      mediaStreamRef.current = stream;
-      const Ctx =
-        window.AudioContext ||
-        (window as unknown as { webkitAudioContext: typeof AudioContext }).webkitAudioContext;
-      const ctx = new Ctx();
-      recCtxRef.current = ctx;
-      recChunksRef.current = [];
-      if (livePreview) {
-        await callWorker({ type: "streamReset", langIdx: 0 });
-      }
-      const source = ctx.createMediaStreamSource(stream);
-      const processor = ctx.createScriptProcessor(4096, 1, 1);
-      source.connect(processor);
-      processor.connect(ctx.destination);
-
-      processor.onaudioprocess = (ev) => {
-        const ch = ev.inputBuffer.getChannelData(0);
-        const copy = new Float32Array(ch);
-        recChunksRef.current.push(copy);
-        const rms = computeRms(copy);
-        setMicLevel(Math.min(1, rms * 10));
-
-        if (livePreview && !streamPendingRef.current) {
-          streamPendingRef.current = true;
-          const chunk16k = resampleTo16k(copy, ctx.sampleRate);
-          void callWorker(
-            { type: "streamAccept", pcmBuffer: chunk16k.buffer },
-            [chunk16k.buffer],
-          )
-            .then((res) => {
-              const r = res.result as AsrResult;
-              if (r.text) setTranscript(r.text);
-            })
-            .catch(() => {})
-            .finally(() => {
-              streamPendingRef.current = false;
-            });
-        }
-      };
-      setTranscript("");
-      setTokens([]);
-      setIsRecording(true);
-    } catch (err) {
-      setTranscript(`[Mic Error] ${String(err instanceof Error ? err.message : err)}`);
+    if (livePreview) {
+      await callWorker({ type: "streamReset", langIdx: 0 });
     }
+    setTranscript("");
+    setTokens([]);
+    await mic.start();
   };
 
   const handleCopy = () => {

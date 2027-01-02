@@ -14,11 +14,16 @@ import {
   Upload,
 } from "lucide-react";
 import { useCallback, useEffect, useRef, useState } from "react";
-import { selectWasmVariant } from "../../../../crates/tensa-zoo-rt/web/index";
 import { TelemetryChip, WaveformCanvas } from "../../components/TelemetryCard";
 import { usePrefs } from "../../i18n";
-import { computeRms, concatFloat32, encodeWav } from "../../lib/audio";
-import { loadStudioModelBytes } from "../../lib/modelLoader";
+import {
+  computeRms,
+  decodeAudioToSampleRate,
+  downloadWav,
+  useAudioPlayback,
+} from "../../lib/audio";
+import { useMicCapture } from "../../lib/useMicCapture";
+import { useWasmEngine } from "../../lib/useWasmEngine";
 import type { PluginWorkspaceProps } from "../types";
 
 interface WasmSnacHandle {
@@ -61,65 +66,10 @@ function unpackCodes(packed: Uint32Array): [Uint32Array, Uint32Array, Uint32Arra
   return [levels[0]!, levels[1]!, levels[2]!];
 }
 
-function resampleTo24k(pcm: Float32Array, inputRate: number): Float32Array {
-  if (pcm.length === 0) return new Float32Array(0);
-  if (Math.round(inputRate) === SAMPLE_RATE) return new Float32Array(pcm);
-  const ratio = inputRate / SAMPLE_RATE;
-  const outLen = Math.max(1, Math.round(pcm.length / ratio));
-  const out = new Float32Array(outLen);
-  if (ratio > 1.0) {
-    const cutoff = 1.0 / ratio;
-    const halfWidth = Math.min(8, Math.max(2, Math.ceil(2.0 * ratio)));
-    for (let i = 0; i < outLen; i++) {
-      const center = (i + 0.5) * ratio - 0.5;
-      const j0 = Math.max(0, Math.floor(center) - halfWidth);
-      const j1 = Math.min(pcm.length - 1, Math.ceil(center) + halfWidth);
-      let acc = 0;
-      let wSum = 0;
-      for (let j = j0; j <= j1; j++) {
-        const d = j - center;
-        const x = Math.PI * d * cutoff;
-        const sinc = Math.abs(x) < 1e-6 ? 1.0 : Math.sin(x) / x;
-        const win = 0.5 + 0.5 * Math.cos((Math.PI * d) / (halfWidth + 1));
-        const w = sinc * win;
-        acc += pcm[j]! * w;
-        wSum += w;
-      }
-      out[i] = wSum > 1e-9 ? acc / wSum : 0;
-    }
-  } else {
-    const lastIdx = pcm.length - 1;
-    for (let i = 0; i < outLen; i++) {
-      const pos = i * ratio;
-      const i0 = Math.min(lastIdx, Math.floor(pos));
-      const i1 = Math.min(lastIdx, i0 + 1);
-      const frac = pos - i0;
-      out[i] = pcm[i0]! * (1.0 - frac) + pcm[i1]! * frac;
-    }
-  }
-  return out;
-}
-
 async function decodeAudioBlobTo24k(arrayBuffer: ArrayBuffer): Promise<Float32Array> {
-  const Ctx =
-    window.AudioContext ||
-    (window as unknown as { webkitAudioContext: typeof AudioContext }).webkitAudioContext;
-  const ctx = new Ctx();
-  try {
-    const decoded = await ctx.decodeAudioData(arrayBuffer.slice(0));
-    const ch = decoded.numberOfChannels;
-    const len = decoded.length;
-    const mono = new Float32Array(len);
-    for (let c = 0; c < ch; c++) {
-      const data = decoded.getChannelData(c);
-      for (let i = 0; i < len; i++) mono[i] = mono[i]! + data[i]! / ch;
-    }
-    const resampled = resampleTo24k(mono, decoded.sampleRate);
-    const maxSamples = Math.floor(MAX_CLIP_SEC * SAMPLE_RATE);
-    return resampled.length > maxSamples ? resampled.slice(0, maxSamples) : resampled;
-  } finally {
-    await ctx.close();
-  }
+  const { pcm } = await decodeAudioToSampleRate(arrayBuffer, SAMPLE_RATE);
+  const maxSamples = Math.floor(MAX_CLIP_SEC * SAMPLE_RATE);
+  return pcm.length > maxSamples ? pcm.slice(0, maxSamples) : pcm;
 }
 
 /** Synthesizes a 1.0s 24 kHz harmonic speech-like contour with voiced syllables. */
@@ -291,19 +241,13 @@ function TokenRasterCanvas({
 
 export function SnacWorkspace(_props: PluginWorkspaceProps) {
   const { t } = usePrefs();
-  const [status, setStatus] = useState<"loading" | "ready" | "error">("loading");
-  const [statusMsg, setStatusMsg] = useState(
-    "Loading SNAC 24kHz WASM SIMD128 / Relaxed-SIMD + 18.8 MiB INT8 weights...",
-  );
   const [busy, setBusy] = useState(false);
-  const [recording, setRecording] = useState(false);
   const [copied, setCopied] = useState(false);
   const [sourceLabel, setSourceLabel] = useState("—");
 
   const [origPcm, setOrigPcm] = useState<Float32Array | null>(null);
   const [decodedPcm, setDecodedPcm] = useState<Float32Array | null>(null);
   const [levels, setLevels] = useState<[Uint32Array, Uint32Array, Uint32Array] | null>(null);
-  const [playingTrack, setPlayingTrack] = useState<"orig" | "decoded" | null>(null);
 
   const [metrics, setMetrics] = useState({
     bitrate: "0.984 kbps",
@@ -314,22 +258,21 @@ export function SnacWorkspace(_props: PluginWorkspaceProps) {
     fidelity: "—",
   });
 
-  const engineRef = useRef<WasmSnacHandle | null>(null);
-  const playCtxRef = useRef<AudioContext | null>(null);
-  const playNodeRef = useRef<AudioBufferSourceNode | null>(null);
-  const recCtxRef = useRef<AudioContext | null>(null);
-  const recStreamRef = useRef<MediaStream | null>(null);
-  const recChunksRef = useRef<Float32Array[]>([]);
+  const { playingTrack, play, stop: stopPlayback } = useAudioPlayback<"orig" | "decoded">();
 
-  const stopPlayback = useCallback(() => {
-    try {
-      playNodeRef.current?.stop();
-    } catch {
-      // ignore if already stopped
-    }
-    playNodeRef.current = null;
-    setPlayingTrack(null);
-  }, []);
+  const { status, statusMsg, engineRef } = useWasmEngine<WasmSnacModule, WasmSnacHandle>({
+    jsFile: "snac_core.js",
+    wasmFile: "snac_core_bg.wasm",
+    relaxedWasmFile: "snac_core_relaxed_bg.wasm",
+    modelFile: MODEL_URL,
+    label: "SNAC 24 kHz INT8",
+    initialStatus: "Loading SNAC 24kHz WASM SIMD128 / Relaxed-SIMD + 18.8 MiB INT8 weights...",
+    createEngine: (mod, bytes) => new mod.WasmSnac(bytes),
+    getCapabilities: (mod) => mod.WasmSnac.capabilities_json(),
+    formatReady: ({ bytes, backendLabel }) =>
+      `Ready · ${(bytes.length / (1024 * 1024)).toFixed(2)} MiB .snac · ${backendLabel}`,
+    onDispose: stopPlayback,
+  });
 
   const runCodec = useCallback(
     (pcm24k: Float32Array, label: string) => {
@@ -378,56 +321,21 @@ export function SnacWorkspace(_props: PluginWorkspaceProps) {
     [stopPlayback],
   );
 
-  useEffect(() => {
-    let cancelled = false;
-    (async () => {
-      try {
-        const jsUrl = new URL("./vendor/snac_core.js", window.location.href).href;
-        const baseWasm = new URL("./vendor/snac_core_bg.wasm", window.location.href).href;
-        const relaxedWasm = new URL("./vendor/snac_core_relaxed_bg.wasm", window.location.href)
-          .href;
-        const selected = selectWasmVariant(baseWasm, relaxedWasm);
-        const mod = (await import(/* @vite-ignore */ jsUrl)) as WasmSnacModule;
-        await mod.default({ module_or_path: selected.target });
-
-        const { bytes } = await loadStudioModelBytes(MODEL_URL, {
-          label: "SNAC 24 kHz INT8",
-          onStatus: (msg) => {
-            if (!cancelled) setStatusMsg(msg);
-          },
-        });
-        if (cancelled) return;
-
-        const handle = new mod.WasmSnac(bytes);
-        engineRef.current = handle;
-        const caps = JSON.parse(mod.WasmSnac.capabilities_json()) as {
-          simd128?: boolean;
-          relaxedSimd?: boolean;
-        };
-        setStatus("ready");
-        setStatusMsg(
-          `Ready · ${(bytes.length / (1024 * 1024)).toFixed(2)} MiB .snac · ${
-            caps.relaxedSimd ? "WASM Relaxed-SIMD" : caps.simd128 ? "WASM SIMD128" : "WASM Scalar"
-          }`,
-        );
-      } catch (err) {
-        if (!cancelled) {
-          setStatus("error");
-          setStatusMsg(err instanceof Error ? err.message : String(err));
-        }
-      }
-    })();
-    return () => {
-      cancelled = true;
-      stopPlayback();
-      engineRef.current?.free();
-      engineRef.current = null;
-      void playCtxRef.current?.close();
-      playCtxRef.current = null;
-      recStreamRef.current?.getTracks().forEach((tr) => tr.stop());
-      void recCtxRef.current?.close();
-    };
-  }, [stopPlayback]);
+  const mic = useMicCapture({
+    targetSampleRate: SAMPLE_RATE,
+    bufferSize: 4096,
+    audioConstraints: true,
+    recordBuffer: true,
+    onComplete: (pcm24k) => {
+      const capped =
+        pcm24k.length > MAX_CLIP_SEC * SAMPLE_RATE
+          ? pcm24k.slice(0, MAX_CLIP_SEC * SAMPLE_RATE)
+          : pcm24k;
+      runCodec(capped, `Mic (${(capped.length / SAMPLE_RATE).toFixed(2)}s)`);
+    },
+  });
+  const recording = mic.isRecording;
+  const toggleRecord = mic.toggle;
 
   const loadSampleWav = useCallback(
     async (url: string, label: string) => {
@@ -447,87 +355,16 @@ export function SnacWorkspace(_props: PluginWorkspaceProps) {
     [runCodec],
   );
 
-  const toggleRecord = useCallback(async () => {
-    if (recording) {
-      setRecording(false);
-      const stream = recStreamRef.current;
-      const ctx = recCtxRef.current;
-      const inRate = ctx?.sampleRate ?? 48_000;
-      stream?.getTracks().forEach((tr) => tr.stop());
-      recStreamRef.current = null;
-      await ctx?.close();
-      recCtxRef.current = null;
-      const raw = concatFloat32(recChunksRef.current);
-      recChunksRef.current = [];
-      if (raw.length > 0) {
-        const pcm24k = resampleTo24k(raw, inRate);
-        const capped =
-          pcm24k.length > MAX_CLIP_SEC * SAMPLE_RATE
-            ? pcm24k.slice(0, MAX_CLIP_SEC * SAMPLE_RATE)
-            : pcm24k;
-        runCodec(capped, `Mic (${(capped.length / SAMPLE_RATE).toFixed(2)}s)`);
-      }
-      return;
-    }
-
-    try {
-      const stream = await navigator.mediaDevices.getUserMedia({ audio: true });
-      const Ctx =
-        window.AudioContext ||
-        (window as unknown as { webkitAudioContext: typeof AudioContext }).webkitAudioContext;
-      const ctx = new Ctx();
-      const source = ctx.createMediaStreamSource(stream);
-      const proc = ctx.createScriptProcessor(4096, 1, 1);
-      recChunksRef.current = [];
-      proc.onaudioprocess = (ev) => {
-        recChunksRef.current.push(new Float32Array(ev.inputBuffer.getChannelData(0)));
-      };
-      source.connect(proc);
-      proc.connect(ctx.destination);
-      recStreamRef.current = stream;
-      recCtxRef.current = ctx;
-      setRecording(true);
-    } catch {
-      setRecording(false);
-    }
-  }, [recording, runCodec]);
-
   const playBuffer = useCallback(
     (track: "orig" | "decoded") => {
-      const pcm = track === "orig" ? origPcm : decodedPcm;
-      if (!pcm || pcm.length === 0) return;
-      if (playingTrack === track) {
-        stopPlayback();
-        return;
-      }
-      stopPlayback();
-      const Ctx =
-        window.AudioContext ||
-        (window as unknown as { webkitAudioContext: typeof AudioContext }).webkitAudioContext;
-      const ctx = playCtxRef.current ?? new Ctx({ sampleRate: SAMPLE_RATE });
-      playCtxRef.current = ctx;
-      const buf = ctx.createBuffer(1, pcm.length, SAMPLE_RATE);
-      buf.getChannelData(0).set(pcm);
-      const src = ctx.createBufferSource();
-      src.buffer = buf;
-      src.connect(ctx.destination);
-      src.onended = () => setPlayingTrack(null);
-      src.start();
-      playNodeRef.current = src;
-      setPlayingTrack(track);
+      play(track === "orig" ? origPcm : decodedPcm, SAMPLE_RATE, track);
     },
-    [origPcm, decodedPcm, playingTrack, stopPlayback],
+    [origPcm, decodedPcm, play],
   );
 
   const downloadDecodedWav = useCallback(() => {
     if (!decodedPcm) return;
-    const blob = encodeWav(decodedPcm, SAMPLE_RATE);
-    const url = URL.createObjectURL(blob);
-    const a = document.createElement("a");
-    a.href = url;
-    a.download = "snac_24khz_decoded.wav";
-    a.click();
-    URL.revokeObjectURL(url);
+    downloadWav(decodedPcm, SAMPLE_RATE, "snac_24khz_decoded.wav");
   }, [decodedPcm]);
 
   const copyTokensJson = useCallback(async () => {

@@ -1,9 +1,10 @@
-import { Activity, Camera, CameraOff, Loader2, Sparkles, Upload } from "lucide-react";
+import { Activity, Loader2, Sparkles } from "lucide-react";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
-import { selectWasmVariant } from "../../../../crates/tensa-zoo-rt/web/index";
+import { ImageSourcePanel } from "../../components/ImageSourcePanel";
 import { TelemetryChip } from "../../components/TelemetryCard";
 import { usePrefs } from "../../i18n";
-import { loadStudioModelBytes } from "../../lib/modelLoader";
+import { drawFileToCanvas, readCanvasRgba, useWebcamLoop } from "../../lib/canvas";
+import { useWasmEngine } from "../../lib/useWasmEngine";
 import type { PluginWorkspaceProps } from "../types";
 
 interface WasmRtmPoseHandle {
@@ -115,10 +116,7 @@ function keypointColor(idx: number): string {
 
 export function RtmPoseWorkspace(_props: PluginWorkspaceProps) {
   const { t } = usePrefs();
-  const [status, setStatus] = useState<"loading" | "ready" | "error">("loading");
-  const [statusMsg, setStatusMsg] = useState("Loading WASM + 3.33 MiB INT8 RTMPose-t weights...");
   const [confThresh, setConfThresh] = useState(0.3);
-  const [isCamOn, setIsCamOn] = useState(false);
   const [isBusy, setIsBusy] = useState(false);
   const [keypoints, setKeypoints] = useState<PoseKeypoint[]>([]);
   const [metrics, setMetrics] = useState({
@@ -129,12 +127,8 @@ export function RtmPoseWorkspace(_props: PluginWorkspaceProps) {
     loadMs: "—",
   });
 
-  const engineRef = useRef<WasmRtmPoseHandle | null>(null);
   const srcCanvasRef = useRef<HTMLCanvasElement | null>(null);
   const overlayCanvasRef = useRef<HTMLCanvasElement | null>(null);
-  const videoRef = useRef<HTMLVideoElement | null>(null);
-  const camStreamRef = useRef<MediaStream | null>(null);
-  const rafRef = useRef<number | null>(null);
   const lastFrameRef = useRef<{ w: number; h: number; kpts: PoseKeypoint[] } | null>(null);
   const confRef = useRef(confThresh);
 
@@ -142,60 +136,24 @@ export function RtmPoseWorkspace(_props: PluginWorkspaceProps) {
     confRef.current = confThresh;
   }, [confThresh]);
 
-  useEffect(() => {
-    let cancelled = false;
-    (async () => {
-      try {
-        const t0 = performance.now();
-        const { bytes } = await loadStudioModelBytes("./models/rtmpose_t_i8.rpose", {
-          label: "RTMPose-Tiny INT8",
-          onStatus: (msg) => {
-            if (!cancelled) setStatusMsg(msg);
-          },
-        });
-        if (cancelled) return;
-
-        const jsUrl = new URL("./vendor/rtmpose_core.js", window.location.href).href;
-        const { target: wasmUrl } = selectWasmVariant(
-          new URL("./vendor/rtmpose_core_bg.wasm", window.location.href).href,
-          new URL("./vendor/rtmpose_core_relaxed_bg.wasm", window.location.href).href,
-        );
-        const mod = (await import(/* @vite-ignore */ jsUrl)) as WasmRtmPoseModule;
-        await mod.default({ module_or_path: wasmUrl });
-        if (cancelled) return;
-
-        const handle = new mod.WasmRtmPose(bytes);
-        engineRef.current = handle;
-        const caps = JSON.parse(mod.WasmRtmPose.capabilities_json()) as {
-          simd128?: boolean;
-          relaxedSimd?: boolean;
-        };
-        const tierLabel = caps.relaxedSimd
-          ? "WASM Relaxed-SIMD FMA"
-          : caps.simd128
-            ? "WASM SIMD128"
-            : "WASM Scalar";
-        const loadMs = performance.now() - t0;
-        setMetrics((m) => ({
-          ...m,
-          res: `${handle.input_width()}×${handle.input_height()}`,
-          loadMs: `${loadMs.toFixed(0)} ms`,
-        }));
-        setStatus("ready");
-        setStatusMsg(`Ready · 3.33 MiB INT8 .rpose · ${tierLabel}`);
-      } catch (err) {
-        if (!cancelled) {
-          setStatus("error");
-          setStatusMsg(err instanceof Error ? err.message : String(err));
-        }
-      }
-    })();
-    return () => {
-      cancelled = true;
-      engineRef.current?.free();
-      engineRef.current = null;
-    };
-  }, []);
+  const { status, statusMsg, engineRef } = useWasmEngine<WasmRtmPoseModule, WasmRtmPoseHandle>({
+    jsFile: "rtmpose_core.js",
+    wasmFile: "rtmpose_core_bg.wasm",
+    relaxedWasmFile: "rtmpose_core_relaxed_bg.wasm",
+    modelFile: "./models/rtmpose_t_i8.rpose",
+    label: "RTMPose-Tiny INT8",
+    initialStatus: "Loading WASM + 3.33 MiB INT8 RTMPose-t weights...",
+    tierLabels: { relaxed: "WASM Relaxed-SIMD FMA" },
+    createEngine: (mod, bytes) => new mod.WasmRtmPose(bytes),
+    getCapabilities: (mod) => mod.WasmRtmPose.capabilities_json(),
+    formatReady: ({ backendLabel }) => `Ready · 3.33 MiB INT8 .rpose · ${backendLabel}`,
+    onReady: ({ engine, loadMs }) =>
+      setMetrics((m) => ({
+        ...m,
+        res: `${engine.input_width()}×${engine.input_height()}`,
+        loadMs: `${loadMs.toFixed(0)} ms`,
+      })),
+  });
 
   const drawOverlay = useCallback((w: number, h: number, kpts: PoseKeypoint[], thresh: number) => {
     const src = srcCanvasRef.current;
@@ -301,6 +259,35 @@ export function RtmPoseWorkspace(_props: PluginWorkspaceProps) {
     [drawOverlay],
   );
 
+  const captureAndRun = useCallback(
+    (w: number, h: number) => {
+      const frame = readCanvasRgba(srcCanvasRef.current, w, h);
+      if (!frame) return;
+      runPose(frame.rgba, w, h);
+    },
+    [runPose],
+  );
+
+  const {
+    isCamOn,
+    videoRef,
+    toggle: toggleWebcam,
+    stop: stopWebcam,
+  } = useWebcamLoop({
+    facingMode: "user",
+    onFrame: (video, w, h) => {
+      const src = srcCanvasRef.current;
+      if (!src) return;
+      src.width = w;
+      src.height = h;
+      const ctx = src.getContext("2d");
+      if (ctx) {
+        ctx.drawImage(video, 0, 0, w, h);
+        captureAndRun(w, h);
+      }
+    },
+  });
+
   // Instant overlay refresh when confidence threshold changes on a static image
   useEffect(() => {
     if (isCamOn || status !== "ready") return;
@@ -310,35 +297,6 @@ export function RtmPoseWorkspace(_props: PluginWorkspaceProps) {
     const visibleCount = frame.kpts.filter((kp) => kp.score >= confThresh).length;
     setMetrics((m) => ({ ...m, visible: `${visibleCount} / ${frame.kpts.length}` }));
   }, [confThresh, isCamOn, status, drawOverlay]);
-
-  const captureAndRun = useCallback(
-    (w: number, h: number) => {
-      const src = srcCanvasRef.current;
-      if (!src) return;
-      const ctx = src.getContext("2d");
-      if (!ctx) return;
-      const imgData = ctx.getImageData(0, 0, w, h);
-      const rgba = new Uint8Array(
-        imgData.data.buffer,
-        imgData.data.byteOffset,
-        imgData.data.byteLength,
-      );
-      runPose(rgba, w, h);
-    },
-    [runPose],
-  );
-
-  const stopWebcam = useCallback(() => {
-    if (rafRef.current !== null) {
-      cancelAnimationFrame(rafRef.current);
-      rafRef.current = null;
-    }
-    camStreamRef.current?.getTracks().forEach((tr) => tr.stop());
-    camStreamRef.current = null;
-    setIsCamOn(false);
-  }, []);
-
-  useEffect(() => stopWebcam, [stopWebcam]);
 
   const runSampleAthlete = useCallback(() => {
     stopWebcam();
@@ -432,65 +390,18 @@ export function RtmPoseWorkspace(_props: PluginWorkspaceProps) {
     }, 10);
   }, [captureAndRun, stopWebcam]);
 
-  const toggleWebcam = useCallback(async () => {
-    if (isCamOn) {
-      stopWebcam();
-      return;
-    }
-    const stream = await navigator.mediaDevices.getUserMedia({
-      video: { width: { ideal: 640 }, height: { ideal: 480 }, facingMode: "user" },
-      audio: false,
-    });
-    camStreamRef.current = stream;
-    const video = videoRef.current;
-    if (!video) return;
-    video.srcObject = stream;
-    await video.play();
-    setIsCamOn(true);
-
-    const loop = () => {
-      if (!camStreamRef.current) return;
-      const src = srcCanvasRef.current;
-      if (src && video.readyState >= 2) {
-        const w = video.videoWidth || 640;
-        const h = video.videoHeight || 480;
-        src.width = w;
-        src.height = h;
-        const ctx = src.getContext("2d");
-        if (ctx) {
-          ctx.drawImage(video, 0, 0, w, h);
-          captureAndRun(w, h);
-        }
-      }
-      rafRef.current = requestAnimationFrame(loop);
-    };
-    rafRef.current = requestAnimationFrame(loop);
-  }, [captureAndRun, isCamOn, stopWebcam]);
-
   const handleUpload = useCallback(
     (file: File) => {
       stopWebcam();
-      const img = new Image();
-      const url = URL.createObjectURL(file);
-      img.onload = () => {
-        const src = srcCanvasRef.current;
-        if (!src) return;
-        const maxSide = 768;
-        const scale = Math.min(1, maxSide / Math.max(img.width, img.height));
-        const w = Math.max(32, Math.round(img.width * scale));
-        const h = Math.max(32, Math.round(img.height * scale));
-        src.width = w;
-        src.height = h;
-        const ctx = src.getContext("2d");
-        ctx?.drawImage(img, 0, 0, w, h);
-        URL.revokeObjectURL(url);
+      const src = srcCanvasRef.current;
+      if (!src) return;
+      void drawFileToCanvas(file, src, { maxDim: 768, minDim: 32 }).then(({ width, height }) => {
         setIsBusy(true);
         setTimeout(() => {
-          captureAndRun(w, h);
+          captureAndRun(width, height);
           setIsBusy(false);
         }, 10);
-      };
-      img.src = url;
+      });
     },
     [captureAndRun, stopWebcam],
   );
@@ -534,53 +445,27 @@ export function RtmPoseWorkspace(_props: PluginWorkspaceProps) {
           </div>
         </div>
 
-        <div className="mt-4 flex flex-wrap items-center gap-2.5">
-          <button
-            type="button"
-            disabled={status !== "ready"}
-            onClick={() => void toggleWebcam()}
-            className={`inline-flex items-center gap-2 rounded-xl px-4 py-2 text-sm font-medium transition disabled:opacity-50 ${
-              isCamOn
-                ? "bg-red-500/90 text-white hover:bg-red-500"
-                : "bg-accent text-white hover:opacity-90"
-            }`}
-          >
-            {status === "loading" ? (
-              <Loader2 className="h-4 w-4 animate-spin" />
-            ) : isCamOn ? (
-              <CameraOff className="h-4 w-4" />
-            ) : (
-              <Camera className="h-4 w-4" />
-            )}
-            {isCamOn
-              ? t({ en: "Stop Webcam", zh: "关闭摄像头" })
-              : t({ en: "Live Webcam Pose", zh: "开启摄像头实时姿态" })}
-          </button>
-
-          <label className="inline-flex cursor-pointer items-center gap-1.5 rounded-xl border border-hairline bg-surface-soft px-3.5 py-2 text-xs font-medium text-ink transition hover:border-accent/50">
-            <Upload className="h-3.5 w-3.5 text-ink-muted" />
-            {t({ en: "Upload Athlete Photo", zh: "上传人物照片" })}
-            <input
-              type="file"
-              accept="image/*"
-              className="hidden"
-              onChange={(e) => {
-                const f = e.target.files?.[0];
-                if (f) handleUpload(f);
-              }}
-            />
-          </label>
-
-          <button
-            type="button"
-            disabled={status !== "ready" || isBusy}
-            onClick={runSampleAthlete}
-            className="inline-flex items-center gap-1.5 rounded-xl border border-hairline bg-surface-soft px-3 py-2 text-xs font-medium text-ink transition hover:border-accent/50 disabled:opacity-50"
-          >
-            <Sparkles className="h-3.5 w-3.5 text-accent" />
-            {t({ en: "Sample Athlete Pose", zh: "运行示例运动姿态" })}
-          </button>
-        </div>
+        <ImageSourcePanel
+          onFile={handleUpload}
+          disabled={status !== "ready"}
+          uploadLabel={t({ en: "Upload Athlete Photo", zh: "上传人物照片" })}
+          dropHint={t({ en: "Drop photo to estimate pose", zh: "松手估计人体姿态" })}
+          webcam={{
+            isOn: isCamOn,
+            onToggle: () => void toggleWebcam(),
+            startLabel: t({ en: "Live Webcam Pose", zh: "开启摄像头实时姿态" }),
+            stopLabel: t({ en: "Stop Webcam", zh: "关闭摄像头" }),
+          }}
+          presets={[
+            {
+              id: "athlete",
+              label: t({ en: "Sample Athlete Pose", zh: "运行示例运动姿态" }),
+              icon: <Sparkles className="h-3.5 w-3.5 text-accent" />,
+              disabled: isBusy,
+              onSelect: runSampleAthlete,
+            },
+          ]}
+        />
 
         {/* Confidence Threshold Slider */}
         <div className="mt-4 max-w-md">

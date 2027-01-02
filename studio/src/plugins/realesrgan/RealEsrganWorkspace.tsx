@@ -9,13 +9,17 @@ import {
   User,
 } from "lucide-react";
 import { type PointerEvent, useCallback, useEffect, useRef, useState } from "react";
-import {
-  WebGpuRealEsrganEngine,
-  selectWasmVariant,
-} from "../../../../crates/tensa-zoo-rt/web/index";
+import { WebGpuRealEsrganEngine } from "../../../../crates/tensa-zoo-rt/web/index";
 import { TelemetryChip } from "../../components/TelemetryCard";
 import { usePrefs } from "../../i18n";
+import {
+  canvasToPngDownload,
+  drawFileToCanvas,
+  drawRgbaToCanvas,
+  readCanvasRgba,
+} from "../../lib/canvas";
 import { loadStudioModelBytes } from "../../lib/modelLoader";
+import { formatCapabilitiesTier, loadWasmModule } from "../../lib/useWasmEngine";
 import type { PluginWorkspaceProps } from "../types";
 
 interface WasmRealEsrganHandle {
@@ -311,27 +315,18 @@ export function RealEsrganWorkspace(_props: PluginWorkspaceProps) {
     async (w: number, h: number) => {
       const gpu = webgpuRef.current;
       const engine = engineRef.current;
-      const lr = lrCanvasRef.current;
       const after = afterCanvasRef.current;
-      if ((!gpu && !engine) || !lr || !after) return;
-
-      const lrCtx = lr.getContext("2d");
-      if (!lrCtx) return;
-      const imgData = lrCtx.getImageData(0, 0, w, h);
-      const rgba = new Uint8Array(
-        imgData.data.buffer,
-        imgData.data.byteOffset,
-        imgData.data.byteLength,
-      );
+      const frame = readCanvasRgba(lrCanvasRef.current, w, h);
+      if ((!gpu && !engine) || !frame || !after) return;
 
       const t0 = performance.now();
       let outRgba: Uint8Array;
       let scale: number;
       if (gpu) {
-        outRgba = await gpu.upscaleRgba(rgba, w, h);
+        outRgba = await gpu.upscaleRgba(frame.rgba, w, h);
         scale = gpu.scale;
       } else if (engine) {
-        outRgba = engine.upscale_rgba(rgba, w, h);
+        outRgba = engine.upscale_rgba(frame.rgba, w, h);
         scale = engine.upscale_factor();
       } else {
         return;
@@ -343,14 +338,7 @@ export function RealEsrganWorkspace(_props: PluginWorkspaceProps) {
       const oh = h * scale;
       lastLrRef.current = { w, h };
 
-      after.width = ow;
-      after.height = oh;
-      const afterCtx = after.getContext("2d");
-      if (afterCtx) {
-        const clamped = new Uint8ClampedArray(outRgba.length);
-        clamped.set(outRgba);
-        afterCtx.putImageData(new ImageData(clamped, ow, oh), 0, 0);
-      }
+      drawRgbaToCanvas(after, outRgba, ow, oh);
       renderBeforeCanvas(baselineModeRef.current);
       setHasOutput(true);
       setMetrics((m) => ({
@@ -412,21 +400,16 @@ export function RealEsrganWorkspace(_props: PluginWorkspaceProps) {
           setStatusMsg("Ready · 1.23 MiB INT8 .esr · WebGPU Compute (34-layer WGSL ping-pong)");
         } else {
           // Tier 2/3: WASM Relaxed-SIMD Winograd -> Baseline SIMD128
-          const jsUrl = new URL("./vendor/realesrgan_core.js", window.location.href).href;
-          const { target: wasmUrl } = selectWasmVariant(
-            new URL("./vendor/realesrgan_core_bg.wasm", window.location.href).href,
-            new URL("./vendor/realesrgan_core_relaxed_bg.wasm", window.location.href).href,
+          const mod = await loadWasmModule<WasmRealEsrganModule>(
+            "realesrgan_core.js",
+            "realesrgan_core_bg.wasm",
+            "realesrgan_core_relaxed_bg.wasm",
           );
-          const mod = (await import(/* @vite-ignore */ jsUrl)) as WasmRealEsrganModule;
-          await mod.default({ module_or_path: wasmUrl });
           if (cancelled) return;
 
           const handle = new mod.WasmRealEsrgan(bytes);
           engineRef.current = handle;
-          const caps = JSON.parse(mod.WasmRealEsrgan.capabilities_json()) as {
-            simd128?: boolean;
-            relaxedSimd?: boolean;
-          };
+          const { caps } = formatCapabilitiesTier(mod.WasmRealEsrgan.capabilities_json());
           const badge: "WASM Relaxed-SIMD" | "WASM SIMD128" = caps.relaxedSimd
             ? "WASM Relaxed-SIMD"
             : "WASM SIMD128";
@@ -473,33 +456,17 @@ export function RealEsrganWorkspace(_props: PluginWorkspaceProps) {
 
   const handleUpload = useCallback(
     (file: File) => {
-      if (!webgpuRef.current && !engineRef.current) return;
-      const img = new Image();
-      const url = URL.createObjectURL(file);
-      img.onload = () => {
-        const lr = lrCanvasRef.current;
-        if (!lr) {
-          URL.revokeObjectURL(url);
-          return;
-        }
-        // Cap input max side to 192px so browser 4x SR stays responsive (up to 768x768 output)
-        const maxSide = 192;
-        const scale = Math.min(1, maxSide / Math.max(img.width, img.height));
-        const w = Math.max(8, Math.round(img.width * scale));
-        const h = Math.max(8, Math.round(img.height * scale));
-        lr.width = w;
-        lr.height = h;
-        const ctx = lr.getContext("2d");
-        ctx?.drawImage(img, 0, 0, w, h);
-        URL.revokeObjectURL(url);
+      const lr = lrCanvasRef.current;
+      if ((!webgpuRef.current && !engineRef.current) || !lr) return;
+      // Cap input max side to 192px so browser 4x SR stays responsive (up to 768x768 output)
+      void drawFileToCanvas(file, lr, { maxDim: 192, minDim: 8 }).then(({ width, height }) => {
         setIsBusy(true);
         setTimeout(() => {
-          void runUpscaleFromLrCanvas(w, h).finally(() => {
+          void runUpscaleFromLrCanvas(width, height).finally(() => {
             if (mountedRef.current) setIsBusy(false);
           });
         }, 12);
-      };
-      img.src = url;
+      });
     },
     [runUpscaleFromLrCanvas],
   );
@@ -507,10 +474,7 @@ export function RealEsrganWorkspace(_props: PluginWorkspaceProps) {
   const handleDownload = useCallback(() => {
     const after = afterCanvasRef.current;
     if (!after || !hasOutput) return;
-    const link = document.createElement("a");
-    link.download = `realesrgan_4x_${after.width}x${after.height}.png`;
-    link.href = after.toDataURL("image/png");
-    link.click();
+    canvasToPngDownload(after, `realesrgan_4x_${after.width}x${after.height}.png`);
   }, [hasOutput]);
 
   const updateSplitFromClientX = useCallback((clientX: number) => {

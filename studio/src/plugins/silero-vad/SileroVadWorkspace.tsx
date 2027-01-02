@@ -11,8 +11,9 @@ import {
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { TelemetryChip } from "../../components/TelemetryCard";
 import { usePrefs } from "../../i18n";
-import { decodeAudioBlobTo16k, resampleTo16k } from "../../lib/audio";
-import { loadStudioModelBytes } from "../../lib/modelLoader";
+import { decodeAudioBlobTo16k, useAudioPlayback } from "../../lib/audio";
+import { useMicCapture } from "../../lib/useMicCapture";
+import { useWasmEngine } from "../../lib/useWasmEngine";
 import type { PluginWorkspaceProps } from "../types";
 
 interface WasmSileroVadHandle {
@@ -191,12 +192,9 @@ function VadTimelineCanvas({
 export function SileroVadWorkspace(_props: PluginWorkspaceProps) {
   const { t } = usePrefs();
   const [presetId, setPresetId] = useState<"fp16" | "i8">("fp16");
-  const [status, setStatus] = useState<"loading" | "ready" | "error">("loading");
-  const [statusMsg, setStatusMsg] = useState("Loading 36 KB WASM SIMD128...");
   const [threshold, setThreshold] = useState(0.5);
   const [minSilenceMs, setMinSilenceMs] = useState(256);
 
-  const [isMicOn, setIsMicOn] = useState(false);
   const [liveProb, setLiveProb] = useState(0);
   const [probs, setProbs] = useState<number[]>([]);
   const [pcm, setPcm] = useState<Float32Array | null>(null);
@@ -208,76 +206,62 @@ export function SileroVadWorkspace(_props: PluginWorkspaceProps) {
     speechRatio: "—",
   });
 
-  const engineRef = useRef<WasmSileroVadHandle | null>(null);
-  const modRef = useRef<WasmSileroModule | null>(null);
-  const micCtxRef = useRef<AudioContext | null>(null);
-  const micStreamRef = useRef<MediaStream | null>(null);
   const micBufRef = useRef<number[]>([]);
-  const playCtxRef = useRef<AudioContext | null>(null);
+  const playback = useAudioPlayback<"seg">();
+  const activePreset = MODEL_PRESETS.find((p) => p.id === presetId) ?? MODEL_PRESETS[0];
+
+  const { status, statusMsg, engineRef } = useWasmEngine<WasmSileroModule, WasmSileroVadHandle>({
+    jsFile: "silero_vad_core.js",
+    wasmFile: "silero_vad_core_bg.wasm",
+    modelFile: activePreset.url,
+    label: `Silero VAD v5 (${activePreset.id.toUpperCase()})`,
+    initialStatus: `Loading ${activePreset.sizeLabel} weights...`,
+    createEngine: (mod, bytes) => new mod.WasmSileroVad(bytes),
+    getCapabilities: (mod) => mod.WasmSileroVad.capabilities_json(),
+    formatReady: ({ backendLabel }) => `Ready · ${activePreset.sizeLabel} .svad · ${backendLabel}`,
+  });
 
   const segments = useMemo(
     () => collectSegments(probs, threshold, Math.max(0.1, threshold - 0.15), 128, minSilenceMs),
     [probs, threshold, minSilenceMs],
   );
 
-  const loadGenRef = useRef(0);
-
-  const loadModel = useCallback(async (id: "fp16" | "i8") => {
-    const gen = ++loadGenRef.current;
-    setStatus("loading");
-    const preset = MODEL_PRESETS.find((p) => p.id === id) ?? MODEL_PRESETS[0];
-    setStatusMsg(`Loading ${preset.sizeLabel} weights...`);
-    try {
-      if (!modRef.current) {
-        const jsUrl = new URL("./vendor/silero_vad_core.js", window.location.href).href;
-        const wasmUrl = new URL("./vendor/silero_vad_core_bg.wasm", window.location.href).href;
-        const mod = (await import(/* @vite-ignore */ jsUrl)) as WasmSileroModule;
-        await mod.default({ module_or_path: wasmUrl });
-        if (gen !== loadGenRef.current) return;
-        modRef.current = mod;
+  const mic = useMicCapture({
+    targetSampleRate: 16_000,
+    bufferSize: 2048,
+    onChunk: (r16) => {
+      const eng = engineRef.current;
+      if (!eng) return;
+      const buf = micBufRef.current;
+      for (let i = 0; i < r16.length; i++) buf.push(r16[i] ?? 0);
+      const newProbs: number[] = [];
+      let totalMs = 0;
+      while (buf.length >= CHUNK_SAMPLES) {
+        const chunk = new Float32Array(buf.splice(0, CHUNK_SAMPLES));
+        const t0 = performance.now();
+        const p = eng.process_chunk(chunk);
+        totalMs += performance.now() - t0;
+        newProbs.push(p);
       }
-      const { bytes } = await loadStudioModelBytes(preset.url, {
-        label: `Silero VAD v5 (${preset.id.toUpperCase()})`,
-        onStatus: (msg) => {
-          if (gen === loadGenRef.current) setStatusMsg(msg);
-        },
-      });
-      if (gen !== loadGenRef.current) return;
-      engineRef.current?.free();
-      engineRef.current = new modRef.current.WasmSileroVad(bytes);
-      const caps = JSON.parse(modRef.current.WasmSileroVad.capabilities_json()) as {
-        simd128?: boolean;
-      };
-      setStatus("ready");
-      setStatusMsg(
-        `Ready · ${preset.sizeLabel} .svad · ${caps.simd128 ? "WASM SIMD128" : "WASM Scalar"}`,
-      );
-    } catch (err) {
-      if (gen !== loadGenRef.current) return;
-      setStatus("error");
-      setStatusMsg(err instanceof Error ? err.message : String(err));
-    }
-  }, []);
-
-  useEffect(() => {
-    void loadModel(presetId);
-    return () => {
-      loadGenRef.current += 1;
-      engineRef.current?.free();
-      engineRef.current = null;
-    };
-  }, [presetId, loadModel]);
+      if (newProbs.length > 0) {
+        const last = newProbs[newProbs.length - 1] ?? 0;
+        setLiveProb(last);
+        setProbs((prev) => [...prev, ...newProbs].slice(-250));
+        setMetrics((m) => ({
+          ...m,
+          dur: "Live 32ms",
+          perChunk: `${(totalMs / newProbs.length).toFixed(2)} ms`,
+          xrt: totalMs > 0 ? `${Math.round((newProbs.length * CHUNK_MS) / totalMs)}× RT` : m.xrt,
+        }));
+      }
+    },
+  });
+  const isMicOn = mic.isRecording;
 
   const stopMic = useCallback(() => {
-    micStreamRef.current?.getTracks().forEach((tr) => tr.stop());
-    micStreamRef.current = null;
-    void micCtxRef.current?.close();
-    micCtxRef.current = null;
+    mic.stop({ emitComplete: false });
     micBufRef.current = [];
-    setIsMicOn(false);
-  }, []);
-
-  useEffect(() => stopMic, [stopMic]);
+  }, [mic.stop]);
 
   const analyzeBuffer = useCallback(
     (audio16k: Float32Array) => {
@@ -314,45 +298,8 @@ export function SileroVadWorkspace(_props: PluginWorkspaceProps) {
     setPcm(null);
     setProbs([]);
     micBufRef.current = [];
-
-    const stream = await navigator.mediaDevices.getUserMedia({
-      audio: { echoCancellation: true, noiseSuppression: false, autoGainControl: true },
-    });
-    const ctx = new AudioContext();
-    const src = ctx.createMediaStreamSource(stream);
-    const proc = ctx.createScriptProcessor(2048, 1, 1);
-    proc.onaudioprocess = (ev) => {
-      const input = ev.inputBuffer.getChannelData(0);
-      const r16 = resampleTo16k(input, ctx.sampleRate);
-      const buf = micBufRef.current;
-      for (let i = 0; i < r16.length; i++) buf.push(r16[i] ?? 0);
-      const newProbs: number[] = [];
-      let totalMs = 0;
-      while (buf.length >= CHUNK_SAMPLES) {
-        const chunk = new Float32Array(buf.splice(0, CHUNK_SAMPLES));
-        const t0 = performance.now();
-        const p = eng.process_chunk(chunk);
-        totalMs += performance.now() - t0;
-        newProbs.push(p);
-      }
-      if (newProbs.length > 0) {
-        const last = newProbs[newProbs.length - 1] ?? 0;
-        setLiveProb(last);
-        setProbs((prev) => [...prev, ...newProbs].slice(-250));
-        setMetrics((m) => ({
-          ...m,
-          dur: "Live 32ms",
-          perChunk: `${(totalMs / newProbs.length).toFixed(2)} ms`,
-          xrt: totalMs > 0 ? `${Math.round((newProbs.length * CHUNK_MS) / totalMs)}× RT` : m.xrt,
-        }));
-      }
-    };
-    src.connect(proc);
-    proc.connect(ctx.destination);
-    micStreamRef.current = stream;
-    micCtxRef.current = ctx;
-    setIsMicOn(true);
-  }, [isMicOn, stopMic]);
+    await mic.start();
+  }, [isMicOn, mic.start, stopMic]);
 
   const loadSample = useCallback(
     async (url: string) => {
@@ -378,20 +325,12 @@ export function SileroVadWorkspace(_props: PluginWorkspaceProps) {
   const playSegment = useCallback(
     (seg?: SpeechSegment) => {
       if (!pcm) return;
-      const ctx = playCtxRef.current ?? new AudioContext({ sampleRate: 16_000 });
-      playCtxRef.current = ctx;
       const s0 = seg ? Math.floor((seg.startMs / 1000) * 16_000) : 0;
       const s1 = seg ? Math.min(pcm.length, Math.ceil((seg.endMs / 1000) * 16_000)) : pcm.length;
       if (s1 <= s0) return;
-      const slice = pcm.subarray(s0, s1);
-      const ab = ctx.createBuffer(1, slice.length, 16_000);
-      ab.getChannelData(0).set(slice);
-      const node = ctx.createBufferSource();
-      node.buffer = ab;
-      node.connect(ctx.destination);
-      node.start();
+      playback.play(pcm.subarray(s0, s1), 16_000, "seg", { toggle: false });
     },
-    [pcm],
+    [pcm, playback.play],
   );
 
   const isSpeaking = liveProb >= threshold;

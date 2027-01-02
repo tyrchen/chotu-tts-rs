@@ -9,11 +9,10 @@ import {
   Square,
   User,
 } from "lucide-react";
-import { useCallback, useEffect, useRef, useState } from "react";
-import { selectWasmVariant } from "../../../../crates/tensa-zoo-rt/web/index";
+import { useCallback, useRef, useState } from "react";
 import { TelemetryChip } from "../../components/TelemetryCard";
 import { usePrefs } from "../../i18n";
-import { loadStudioModelBytes } from "../../lib/modelLoader";
+import { useWasmEngine } from "../../lib/useWasmEngine";
 import type { PluginWorkspaceProps } from "../types";
 
 interface WasmSmolLm2Handle {
@@ -74,11 +73,6 @@ const CHAT_PRESETS = [
 
 export function SmolLm2Workspace(_props: PluginWorkspaceProps) {
   const { t } = usePrefs();
-  const [status, setStatus] = useState<"loading" | "ready" | "error">("loading");
-  const [statusMsg, setStatusMsg] = useState(
-    "Loading WASM + 69.3 MiB Q4 SmolLM2-135M-Instruct weights...",
-  );
-  const [backendLabel, setBackendLabel] = useState("—");
   const [systemPrompt, setSystemPrompt] = useState(DEFAULT_SYSTEM);
   const [userInput, setUserInput] = useState("");
   const [messages, setMessages] = useState<ChatMessage[]>([]);
@@ -98,62 +92,29 @@ export function SmolLm2Workspace(_props: PluginWorkspaceProps) {
     stopReason: "—",
   });
 
-  const engineRef = useRef<WasmSmolLm2Handle | null>(null);
   const abortRef = useRef(false);
   const msgIdRef = useRef(0);
   const hasTurnRef = useRef(false);
 
-  useEffect(() => {
-    let cancelled = false;
-    (async () => {
-      try {
-        const jsUrl = new URL("./vendor/smollm2_core.js", window.location.href).href;
-        const { target: wasmUrl } = selectWasmVariant(
-          new URL("./vendor/smollm2_core_bg.wasm", window.location.href).href,
-          new URL("./vendor/smollm2_core_relaxed_bg.wasm", window.location.href).href,
-        );
-        const mod = (await import(/* @vite-ignore */ jsUrl)) as WasmSmolLm2Module;
-        await mod.default({ module_or_path: wasmUrl });
-        const { bytes } = await loadStudioModelBytes(
-          "./models/smollm2_135m_instruct_q4.sllm",
-          {
-            label: "SmolLM2-135M-Instruct Q4",
-            onStatus: (msg) => {
-              if (!cancelled) setStatusMsg(msg);
-            },
-          },
-        );
-        if (cancelled) return;
-        const handle = new mod.WasmSmolLm2(bytes);
-        engineRef.current = handle;
-        const caps = JSON.parse(mod.WasmSmolLm2.capabilities_json()) as {
-          simd128?: boolean;
-          relaxedSimd?: boolean;
-        };
-        const tierLabel = caps.relaxedSimd
-          ? "Relaxed-SIMD SDOT"
-          : caps.simd128
-            ? "SIMD128"
-            : "Scalar";
-        setBackendLabel(tierLabel);
-        setStatus("ready");
-        setStatusMsg(
-          `Ready · 69.3 MiB Q4 .sllm · 30L Llama GQA (9Q/3KV) · ${tierLabel}`,
-        );
-      } catch (err) {
-        if (!cancelled) {
-          setStatus("error");
-          setStatusMsg(err instanceof Error ? err.message : String(err));
-        }
-      }
-    })();
-    return () => {
-      cancelled = true;
+  const { status, statusMsg, backendLabel, engineRef } = useWasmEngine<
+    WasmSmolLm2Module,
+    WasmSmolLm2Handle
+  >({
+    jsFile: "smollm2_core.js",
+    wasmFile: "smollm2_core_bg.wasm",
+    relaxedWasmFile: "smollm2_core_relaxed_bg.wasm",
+    modelFile: "./models/smollm2_135m_instruct_q4.sllm",
+    label: "SmolLM2-135M-Instruct Q4",
+    initialStatus: "Loading WASM + 69.3 MiB Q4 SmolLM2-135M-Instruct weights...",
+    tierLabels: { relaxed: "Relaxed-SIMD SDOT", simd: "SIMD128", scalar: "Scalar" },
+    createEngine: (mod, bytes) => new mod.WasmSmolLm2(bytes),
+    getCapabilities: (mod) => mod.WasmSmolLm2.capabilities_json(),
+    formatReady: ({ backendLabel: tier }) =>
+      `Ready · 69.3 MiB Q4 .sllm · 30L Llama GQA (9Q/3KV) · ${tier}`,
+    onDispose: () => {
       abortRef.current = true;
-      engineRef.current?.free();
-      engineRef.current = null;
-    };
-  }, []);
+    },
+  });
 
   const stopGeneration = useCallback(() => {
     abortRef.current = true;

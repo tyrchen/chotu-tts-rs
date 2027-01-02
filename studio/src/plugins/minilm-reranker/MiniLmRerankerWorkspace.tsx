@@ -9,11 +9,10 @@ import {
   Sparkles,
   Trash2,
 } from "lucide-react";
-import { useCallback, useEffect, useRef, useState } from "react";
-import { selectWasmVariant } from "../../../../crates/tensa-zoo-rt/web/index";
+import { useCallback, useEffect, useState } from "react";
 import { TelemetryChip } from "../../components/TelemetryCard";
 import { usePrefs } from "../../i18n";
-import { loadStudioModelBytes } from "../../lib/modelLoader";
+import { useWasmEngine } from "../../lib/useWasmEngine";
 import type { PluginWorkspaceProps } from "../types";
 
 interface WasmMiniLmRerankerHandle {
@@ -90,11 +89,6 @@ interface RankedPassage {
 
 export function MiniLmRerankerWorkspace(_props: PluginWorkspaceProps) {
   const { t } = usePrefs();
-  const [status, setStatus] = useState<"loading" | "ready" | "error">("loading");
-  const [statusMsg, setStatusMsg] = useState(
-    "Loading 72 KB WASM + 12.3 MiB Q4 MiniLM-L-6-v2 weights...",
-  );
-  const [tierLabel, setTierLabel] = useState("—");
   const [presetId, setPresetId] = useState(RAG_PRESETS[0]!.id);
   const [query, setQuery] = useState(RAG_PRESETS[0]!.query);
   const [passages, setPassages] = useState<string[]>([...RAG_PRESETS[0]!.passages]);
@@ -110,55 +104,25 @@ export function MiniLmRerankerWorkspace(_props: PluginWorkspaceProps) {
     topProb: "—",
   });
 
-  const engineRef = useRef<WasmMiniLmRerankerHandle | null>(null);
-  const modRef = useRef<WasmMiniLmModule | null>(null);
-
-  useEffect(() => {
-    let cancelled = false;
-    (async () => {
-      try {
-        const jsUrl = new URL("./vendor/minilm_reranker_core.js", window.location.href).href;
-        const { target: wasmUrl } = selectWasmVariant(
-          new URL("./vendor/minilm_reranker_core_bg.wasm", window.location.href).href,
-          new URL("./vendor/minilm_reranker_core_relaxed_bg.wasm", window.location.href).href,
-        );
-        const mod = (await import(/* @vite-ignore */ jsUrl)) as WasmMiniLmModule;
-        await mod.default({ module_or_path: wasmUrl });
-        const { bytes } = await loadStudioModelBytes("./models/minilm_l6_reranker_q4.rerank", {
-          label: "MiniLM-L6 Reranker Q4",
-          onStatus: (msg) => {
-            if (!cancelled) setStatusMsg(msg);
-          },
-        });
-        if (cancelled) return;
-        const handle = new mod.WasmMiniLmReranker(bytes);
-        modRef.current = mod;
-        engineRef.current = handle;
-        const caps = JSON.parse(mod.WasmMiniLmReranker.capabilities_json()) as {
-          simd128?: boolean;
-          relaxedSimd?: boolean;
-        };
-        const tier = caps.relaxedSimd
-          ? "Relaxed-SIMD SDOT"
-          : caps.simd128
-            ? "WASM SIMD128"
-            : "WASM Scalar";
-        setTierLabel(tier);
-        setStatus("ready");
-        setStatusMsg(`Ready · 12.3 MiB Q4 RRK1 · 6L/384d Cross-Encoder · ${tier}`);
-      } catch (err) {
-        if (!cancelled) {
-          setStatus("error");
-          setStatusMsg(err instanceof Error ? err.message : String(err));
-        }
-      }
-    })();
-    return () => {
-      cancelled = true;
-      engineRef.current?.free();
-      engineRef.current = null;
-    };
-  }, []);
+  const {
+    status,
+    statusMsg,
+    backendLabel: tierLabel,
+    engineRef,
+    modRef,
+  } = useWasmEngine<WasmMiniLmModule, WasmMiniLmRerankerHandle>({
+    jsFile: "minilm_reranker_core.js",
+    wasmFile: "minilm_reranker_core_bg.wasm",
+    relaxedWasmFile: "minilm_reranker_core_relaxed_bg.wasm",
+    modelFile: "./models/minilm_l6_reranker_q4.rerank",
+    label: "MiniLM-L6 Reranker Q4",
+    initialStatus: "Loading 72 KB WASM + 12.3 MiB Q4 MiniLM-L-6-v2 weights...",
+    tierLabels: { relaxed: "Relaxed-SIMD SDOT" },
+    createEngine: (mod, bytes) => new mod.WasmMiniLmReranker(bytes),
+    getCapabilities: (mod) => mod.WasmMiniLmReranker.capabilities_json(),
+    formatReady: ({ backendLabel }) =>
+      `Ready · 12.3 MiB Q4 RRK1 · 6L/384d Cross-Encoder · ${backendLabel}`,
+  });
 
   const runRerank = useCallback((qText: string, docs: string[], seqLimit: number) => {
     const eng = engineRef.current;

@@ -8,14 +8,19 @@ import {
   Upload,
 } from "lucide-react";
 import { useCallback, useEffect, useRef, useState } from "react";
-import { selectWasmVariant } from "../../../../crates/tensa-zoo-rt/web/index";
 import {
   type DepthColormap,
   colorizeDepthToRgba,
 } from "../../../../models/depth-anything/web/src/colormap";
 import { TelemetryChip } from "../../components/TelemetryCard";
 import { usePrefs } from "../../i18n";
-import { loadStudioModelBytes } from "../../lib/modelLoader";
+import {
+  canvasToPngDownload,
+  drawFileToCanvas,
+  drawRgbaToCanvas,
+  readCanvasRgba,
+} from "../../lib/canvas";
+import { useWasmEngine } from "../../lib/useWasmEngine";
 import type { PluginWorkspaceProps } from "../types";
 
 interface WasmDepthAnythingHandle {
@@ -174,10 +179,6 @@ function drawSynthetic3dScene(canvas: HTMLCanvasElement, w: number, h: number) {
 
 export function DepthAnythingWorkspace(_props: PluginWorkspaceProps) {
   const { t } = usePrefs();
-  const [status, setStatus] = useState<"loading" | "ready" | "error">("loading");
-  const [statusMsg, setStatusMsg] = useState(
-    "Loading pure-Rust WASM + 14.8 MiB Q4 Depth Anything V2 weights...",
-  );
   const [resolution, setResolution] = useState<(typeof RESOLUTIONS)[number]>(224);
   const [colormap, setColormap] = useState<DepthColormap>("inferno");
   const [viewMode, setViewMode] = useState<ViewMode>("side-by-side");
@@ -192,7 +193,6 @@ export function DepthAnythingWorkspace(_props: PluginWorkspaceProps) {
     loadMs: "—",
   });
 
-  const engineRef = useRef<WasmDepthAnythingHandle | null>(null);
   const srcCanvasRef = useRef<HTMLCanvasElement | null>(null);
   const outCanvasRef = useRef<HTMLCanvasElement | null>(null);
   const splitSrcCanvasRef = useRef<HTMLCanvasElement | null>(null);
@@ -204,76 +204,34 @@ export function DepthAnythingWorkspace(_props: PluginWorkspaceProps) {
     h: number;
   } | null>(null);
 
-  useEffect(() => {
-    let cancelled = false;
-    (async () => {
-      try {
-        const t0 = performance.now();
-        const { bytes } = await loadStudioModelBytes("./models/depth_anything_v2_small_q4.dpt", {
-          label: "Depth-Anything V2 Q4",
-          onStatus: (msg) => {
-            if (!cancelled) setStatusMsg(msg);
-          },
-        });
-        if (cancelled) return;
-
-        const jsUrl = new URL("./vendor/depth_anything_core.js", window.location.href).href;
-        const { target: wasmUrl } = selectWasmVariant(
-          new URL("./vendor/depth_anything_core_bg.wasm", window.location.href).href,
-          new URL("./vendor/depth_anything_core_relaxed_bg.wasm", window.location.href).href,
-        );
-        const mod = (await import(/* @vite-ignore */ jsUrl)) as WasmDepthAnythingModule;
-        await mod.default({ module_or_path: wasmUrl });
-        if (cancelled) return;
-
-        const handle = new mod.WasmDepthAnything(bytes);
-        engineRef.current = handle;
-        const caps = JSON.parse(mod.WasmDepthAnything.capabilities_json()) as {
-          simd128?: boolean;
-          relaxedSimd?: boolean;
-        };
-        const tierLabel = caps.relaxedSimd
-          ? "WASM Relaxed-SIMD (SDOT Q4 + 4×8 FMA)"
-          : caps.simd128
-            ? "WASM SIMD128 (Q4 + 4×8 GEMM)"
-            : "WASM Scalar";
-        const loadMs = performance.now() - t0;
-        setMetrics((m) => ({ ...m, loadMs: `${loadMs.toFixed(0)} ms` }));
-        setStatus("ready");
-        setStatusMsg(`Ready · 14.8 MiB Q4 .dpt · ${tierLabel}`);
-      } catch (err) {
-        if (!cancelled) {
-          setStatus("error");
-          setStatusMsg(err instanceof Error ? err.message : String(err));
-        }
-      }
-    })();
-    return () => {
-      cancelled = true;
-      engineRef.current?.free();
-      engineRef.current = null;
-    };
-  }, []);
+  const { status, statusMsg, engineRef } = useWasmEngine<
+    WasmDepthAnythingModule,
+    WasmDepthAnythingHandle
+  >({
+    jsFile: "depth_anything_core.js",
+    wasmFile: "depth_anything_core_bg.wasm",
+    relaxedWasmFile: "depth_anything_core_relaxed_bg.wasm",
+    modelFile: "./models/depth_anything_v2_small_q4.dpt",
+    label: "Depth-Anything V2 Q4",
+    initialStatus: "Loading pure-Rust WASM + 14.8 MiB Q4 Depth Anything V2 weights...",
+    tierLabels: {
+      relaxed: "WASM Relaxed-SIMD (SDOT Q4 + 4×8 FMA)",
+      simd: "WASM SIMD128 (Q4 + 4×8 GEMM)",
+      scalar: "WASM Scalar",
+    },
+    createEngine: (mod, bytes) => new mod.WasmDepthAnything(bytes),
+    getCapabilities: (mod) => mod.WasmDepthAnything.capabilities_json(),
+    formatReady: ({ backendLabel }) => `Ready · 14.8 MiB Q4 .dpt · ${backendLabel}`,
+    onReady: ({ loadMs }) => setMetrics((m) => ({ ...m, loadMs: `${loadMs.toFixed(0)} ms` })),
+  });
 
   const renderCanvases = useCallback(
     (srcRgba: Uint8ClampedArray, depth: Float32Array, w: number, h: number, map: DepthColormap) => {
       const colored = colorizeDepthToRgba(depth, map);
-
-      const paintImageData = (canvas: HTMLCanvasElement | null, rgba: Uint8ClampedArray) => {
-        if (!canvas) return;
-        canvas.width = w;
-        canvas.height = h;
-        const ctx = canvas.getContext("2d");
-        if (!ctx) return;
-        const img = ctx.createImageData(w, h);
-        img.data.set(rgba);
-        ctx.putImageData(img, 0, 0);
-      };
-
-      paintImageData(srcCanvasRef.current, srcRgba);
-      paintImageData(outCanvasRef.current, colored);
-      paintImageData(splitSrcCanvasRef.current, srcRgba);
-      paintImageData(splitOutCanvasRef.current, colored);
+      drawRgbaToCanvas(srcCanvasRef.current, srcRgba, w, h);
+      drawRgbaToCanvas(outCanvasRef.current, colored, w, h);
+      drawRgbaToCanvas(splitSrcCanvasRef.current, srcRgba, w, h);
+      drawRgbaToCanvas(splitOutCanvasRef.current, colored, w, h);
     },
     [],
   );
@@ -288,19 +246,11 @@ export function DepthAnythingWorkspace(_props: PluginWorkspaceProps) {
   const runOnSourceCanvas = useCallback(
     (w: number, h: number) => {
       const eng = engineRef.current;
-      const src = srcCanvasRef.current;
-      if (!eng || !src) return;
-      const ctx = src.getContext("2d");
-      if (!ctx) return;
-      const imgData = ctx.getImageData(0, 0, w, h);
-      const rgba = new Uint8Array(
-        imgData.data.buffer,
-        imgData.data.byteOffset,
-        imgData.data.byteLength,
-      );
+      const frame = readCanvasRgba(srcCanvasRef.current, w, h);
+      if (!eng || !frame) return;
 
       const t0 = performance.now();
-      const depth = eng.predict_rgba(rgba, w, h);
+      const depth = eng.predict_rgba(frame.rgba, w, h);
       const dt = performance.now() - t0;
 
       let minV = Infinity;
@@ -314,13 +264,13 @@ export function DepthAnythingWorkspace(_props: PluginWorkspaceProps) {
       const ph = h / 14;
       const pw = w / 14;
       lastDepthRef.current = {
-        srcRgba: new Uint8ClampedArray(imgData.data),
+        srcRgba: new Uint8ClampedArray(frame.clamped),
         depth,
         w,
         h,
       };
       setHasResult(true);
-      renderCanvases(imgData.data, depth, w, h, colormap);
+      renderCanvases(frame.clamped, depth, w, h, colormap);
       setMetrics((m) => ({
         ...m,
         res: `${w}×${h}`,
@@ -350,40 +300,27 @@ export function DepthAnythingWorkspace(_props: PluginWorkspaceProps) {
 
   const handleUpload = useCallback(
     (file: File) => {
-      const img = new Image();
-      const url = URL.createObjectURL(file);
-      img.onload = () => {
-        const src = srcCanvasRef.current;
-        if (!src) return;
-        const scale = resolution / Math.max(img.width, img.height);
-        const w = Math.max(56, Math.round((img.width * scale) / 14) * 14);
-        const h = Math.max(56, Math.round((img.height * scale) / 14) * 14);
-        src.width = w;
-        src.height = h;
-        const ctx = src.getContext("2d");
-        ctx?.drawImage(img, 0, 0, w, h);
-        URL.revokeObjectURL(url);
-        setIsBusy(true);
-        setTimeout(() => {
-          try {
-            runOnSourceCanvas(w, h);
-          } finally {
-            setIsBusy(false);
-          }
-        }, 16);
-      };
-      img.src = url;
+      const src = srcCanvasRef.current;
+      if (!src) return;
+      void drawFileToCanvas(file, src, { maxDim: resolution, multipleOf: 14, minDim: 56 }).then(
+        ({ width, height }) => {
+          setIsBusy(true);
+          setTimeout(() => {
+            try {
+              runOnSourceCanvas(width, height);
+            } finally {
+              setIsBusy(false);
+            }
+          }, 16);
+        },
+      );
     },
     [resolution, runOnSourceCanvas],
   );
 
   const downloadPng = useCallback(() => {
-    const out = outCanvasRef.current;
-    if (!out || !hasResult) return;
-    const a = document.createElement("a");
-    a.href = out.toDataURL("image/png");
-    a.download = `depth-anything-${colormap}.png`;
-    a.click();
+    if (!hasResult) return;
+    canvasToPngDownload(outCanvasRef.current, `depth-anything-${colormap}.png`);
   }, [colormap, hasResult]);
 
   return (

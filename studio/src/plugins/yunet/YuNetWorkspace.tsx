@@ -1,19 +1,10 @@
-import {
-  Camera,
-  CameraOff,
-  Eye,
-  EyeOff,
-  Loader2,
-  ScanFace,
-  ShieldCheck,
-  ShieldOff,
-  Sparkles,
-  Upload,
-} from "lucide-react";
+import { Eye, EyeOff, Loader2, ScanFace, ShieldCheck, ShieldOff, Sparkles } from "lucide-react";
 import { useCallback, useEffect, useRef, useState } from "react";
+import { ImageSourcePanel } from "../../components/ImageSourcePanel";
 import { TelemetryChip } from "../../components/TelemetryCard";
 import { usePrefs } from "../../i18n";
-import { loadStudioModelBytes } from "../../lib/modelLoader";
+import { drawFileToCanvas, readCanvasRgba, useWebcamLoop } from "../../lib/canvas";
+import { useWasmEngine } from "../../lib/useWasmEngine";
 import type { PluginWorkspaceProps } from "../types";
 
 interface WasmYuNetHandle {
@@ -60,13 +51,10 @@ const LANDMARK_META = [
 
 export function YuNetWorkspace(_props: PluginWorkspaceProps) {
   const { t } = usePrefs();
-  const [status, setStatus] = useState<"loading" | "ready" | "error">("loading");
-  const [statusMsg, setStatusMsg] = useState("Loading WASM + 107 KiB FP16 YuNet weights...");
   const [scoreThresh, setScoreThresh] = useState(0.6);
   const [nmsThresh, setNmsThresh] = useState(0.3);
   const [privacyBlur, setPrivacyBlur] = useState(false);
   const [showLandmarks, setShowLandmarks] = useState(true);
-  const [isCamOn, setIsCamOn] = useState(false);
   const [isBusy, setIsBusy] = useState(false);
   const [faces, setFaces] = useState<FaceBox[]>([]);
   const [metrics, setMetrics] = useState({
@@ -77,13 +65,9 @@ export function YuNetWorkspace(_props: PluginWorkspaceProps) {
     loadMs: "—",
   });
 
-  const engineRef = useRef<WasmYuNetHandle | null>(null);
   const srcCanvasRef = useRef<HTMLCanvasElement | null>(null);
   const overlayCanvasRef = useRef<HTMLCanvasElement | null>(null);
   const blurCanvasRef = useRef<HTMLCanvasElement | null>(null);
-  const videoRef = useRef<HTMLVideoElement | null>(null);
-  const camStreamRef = useRef<MediaStream | null>(null);
-  const rafRef = useRef<number | null>(null);
   const lastFrameRef = useRef<{ rgba: Uint8Array; w: number; h: number } | null>(null);
   const lastFacesRef = useRef<FaceBox[]>([]);
   const paramsRef = useRef({
@@ -102,53 +86,17 @@ export function YuNetWorkspace(_props: PluginWorkspaceProps) {
     };
   }, [scoreThresh, nmsThresh, privacyBlur, showLandmarks]);
 
-  useEffect(() => {
-    let cancelled = false;
-    (async () => {
-      try {
-        const t0 = performance.now();
-        const { bytes } = await loadStudioModelBytes("./models/yunet_2023mar_fp16.ynet", {
-          label: "YuNet FP16",
-          onStatus: (msg) => {
-            if (!cancelled) setStatusMsg(msg);
-          },
-        });
-        if (cancelled) return;
-
-        const jsUrl = new URL("./vendor/yunet_core.js", window.location.href).href;
-        const wasmUrl = new URL("./vendor/yunet_core_bg.wasm", window.location.href).href;
-        const mod = (await import(/* @vite-ignore */ jsUrl)) as WasmYuNetModule;
-        await mod.default({ module_or_path: wasmUrl });
-        if (cancelled) return;
-
-        const handle = new mod.WasmYuNet(bytes);
-        engineRef.current = handle;
-        const caps = JSON.parse(mod.WasmYuNet.capabilities_json()) as {
-          simd128?: boolean;
-          relaxedSimd?: boolean;
-        };
-        const tierLabel = caps.relaxedSimd
-          ? "WASM Relaxed-SIMD"
-          : caps.simd128
-            ? "WASM SIMD128"
-            : "WASM Scalar";
-        const loadMs = performance.now() - t0;
-        setMetrics((m) => ({ ...m, loadMs: `${loadMs.toFixed(0)} ms` }));
-        setStatus("ready");
-        setStatusMsg(`Ready · 107 KiB FP16 .ynet · ${tierLabel}`);
-      } catch (err) {
-        if (!cancelled) {
-          setStatus("error");
-          setStatusMsg(err instanceof Error ? err.message : String(err));
-        }
-      }
-    })();
-    return () => {
-      cancelled = true;
-      engineRef.current?.free();
-      engineRef.current = null;
-    };
-  }, []);
+  const { status, statusMsg, engineRef } = useWasmEngine<WasmYuNetModule, WasmYuNetHandle>({
+    jsFile: "yunet_core.js",
+    wasmFile: "yunet_core_bg.wasm",
+    modelFile: "./models/yunet_2023mar_fp16.ynet",
+    label: "YuNet FP16",
+    initialStatus: "Loading WASM + 107 KiB FP16 YuNet weights...",
+    createEngine: (mod, bytes) => new mod.WasmYuNet(bytes),
+    getCapabilities: (mod) => mod.WasmYuNet.capabilities_json(),
+    formatReady: ({ backendLabel }) => `Ready · 107 KiB FP16 .ynet · ${backendLabel}`,
+    onReady: ({ loadMs }) => setMetrics((m) => ({ ...m, loadMs: `${loadMs.toFixed(0)} ms` })),
+  });
 
   const drawOverlay = useCallback(
     (w: number, h: number, detected: FaceBox[], blurEnabled: boolean, landmarksEnabled: boolean) => {
@@ -272,6 +220,37 @@ export function YuNetWorkspace(_props: PluginWorkspaceProps) {
     [drawOverlay],
   );
 
+  const captureAndRun = useCallback(
+    (w: number, h: number) => {
+      const frame = readCanvasRgba(srcCanvasRef.current, w, h);
+      if (!frame) return;
+      lastFrameRef.current = { rgba: frame.rgba, w, h };
+      const { score, nms } = paramsRef.current;
+      runDetection(frame.rgba, w, h, score, nms);
+    },
+    [runDetection],
+  );
+
+  const {
+    isCamOn,
+    videoRef,
+    toggle: toggleWebcam,
+    stop: stopWebcam,
+  } = useWebcamLoop({
+    facingMode: "user",
+    onFrame: (video, w, h) => {
+      const src = srcCanvasRef.current;
+      if (!src) return;
+      src.width = w;
+      src.height = h;
+      const ctx = src.getContext("2d");
+      if (ctx) {
+        ctx.drawImage(video, 0, 0, w, h);
+        captureAndRun(w, h);
+      }
+    },
+  });
+
   // Re-run detection when thresholds change on a static image
   useEffect(() => {
     if (isCamOn || status !== "ready") return;
@@ -287,37 +266,6 @@ export function YuNetWorkspace(_props: PluginWorkspaceProps) {
     if (!frame) return;
     drawOverlay(frame.w, frame.h, lastFacesRef.current, privacyBlur, showLandmarks);
   }, [privacyBlur, showLandmarks, isCamOn, drawOverlay]);
-
-  const captureAndRun = useCallback(
-    (w: number, h: number) => {
-      const src = srcCanvasRef.current;
-      if (!src) return;
-      const ctx = src.getContext("2d");
-      if (!ctx) return;
-      const imgData = ctx.getImageData(0, 0, w, h);
-      const rgba = new Uint8Array(
-        imgData.data.buffer,
-        imgData.data.byteOffset,
-        imgData.data.byteLength,
-      );
-      lastFrameRef.current = { rgba, w, h };
-      const { score, nms } = paramsRef.current;
-      runDetection(rgba, w, h, score, nms);
-    },
-    [runDetection],
-  );
-
-  const stopWebcam = useCallback(() => {
-    if (rafRef.current !== null) {
-      cancelAnimationFrame(rafRef.current);
-      rafRef.current = null;
-    }
-    camStreamRef.current?.getTracks().forEach((tr) => tr.stop());
-    camStreamRef.current = null;
-    setIsCamOn(false);
-  }, []);
-
-  useEffect(() => stopWebcam, [stopWebcam]);
 
   const runSamplePortrait = useCallback(() => {
     stopWebcam();
@@ -410,65 +358,18 @@ export function YuNetWorkspace(_props: PluginWorkspaceProps) {
     }, 10);
   }, [captureAndRun, stopWebcam]);
 
-  const toggleWebcam = useCallback(async () => {
-    if (isCamOn) {
-      stopWebcam();
-      return;
-    }
-    const stream = await navigator.mediaDevices.getUserMedia({
-      video: { width: { ideal: 640 }, height: { ideal: 480 }, facingMode: "user" },
-      audio: false,
-    });
-    camStreamRef.current = stream;
-    const video = videoRef.current;
-    if (!video) return;
-    video.srcObject = stream;
-    await video.play();
-    setIsCamOn(true);
-
-    const loop = () => {
-      if (!camStreamRef.current) return;
-      const src = srcCanvasRef.current;
-      if (src && video.readyState >= 2) {
-        const w = video.videoWidth || 640;
-        const h = video.videoHeight || 480;
-        src.width = w;
-        src.height = h;
-        const ctx = src.getContext("2d");
-        if (ctx) {
-          ctx.drawImage(video, 0, 0, w, h);
-          captureAndRun(w, h);
-        }
-      }
-      rafRef.current = requestAnimationFrame(loop);
-    };
-    rafRef.current = requestAnimationFrame(loop);
-  }, [captureAndRun, isCamOn, stopWebcam]);
-
   const handleUpload = useCallback(
     (file: File) => {
       stopWebcam();
-      const img = new Image();
-      const url = URL.createObjectURL(file);
-      img.onload = () => {
-        const src = srcCanvasRef.current;
-        if (!src) return;
-        const maxSide = 960;
-        const scale = Math.min(1, maxSide / Math.max(img.width, img.height));
-        const w = Math.max(32, Math.round(img.width * scale));
-        const h = Math.max(32, Math.round(img.height * scale));
-        src.width = w;
-        src.height = h;
-        const ctx = src.getContext("2d");
-        ctx?.drawImage(img, 0, 0, w, h);
-        URL.revokeObjectURL(url);
+      const src = srcCanvasRef.current;
+      if (!src) return;
+      void drawFileToCanvas(file, src, { maxDim: 960, minDim: 32 }).then(({ width, height }) => {
         setIsBusy(true);
         setTimeout(() => {
-          captureAndRun(w, h);
+          captureAndRun(width, height);
           setIsBusy(false);
         }, 10);
-      };
-      img.src = url;
+      });
     },
     [captureAndRun, stopWebcam],
   );
@@ -494,83 +395,60 @@ export function YuNetWorkspace(_props: PluginWorkspaceProps) {
           </div>
         </div>
 
-        <div className="mt-4 flex flex-wrap items-center gap-2.5">
-          <button
-            type="button"
-            disabled={status !== "ready"}
-            onClick={() => void toggleWebcam()}
-            className={`inline-flex items-center gap-2 rounded-xl px-4 py-2 text-sm font-medium transition disabled:opacity-50 ${
-              isCamOn
-                ? "bg-red-500/90 text-white hover:bg-red-500"
-                : "bg-accent text-white hover:opacity-90"
-            }`}
-          >
-            {status === "loading" ? (
-              <Loader2 className="h-4 w-4 animate-spin" />
-            ) : isCamOn ? (
-              <CameraOff className="h-4 w-4" />
-            ) : (
-              <Camera className="h-4 w-4" />
-            )}
-            {isCamOn
-              ? t({ en: "Stop Webcam", zh: "关闭摄像头" })
-              : t({ en: "Live Webcam", zh: "开启实时摄像头" })}
-          </button>
+        <ImageSourcePanel
+          onFile={handleUpload}
+          disabled={status !== "ready"}
+          uploadLabel={t({ en: "Upload Portrait", zh: "上传人像照片" })}
+          dropHint={t({ en: "Drop photo to detect faces", zh: "松手检测人脸" })}
+          webcam={{
+            isOn: isCamOn,
+            onToggle: () => void toggleWebcam(),
+            startLabel: t({ en: "Live Webcam", zh: "开启实时摄像头" }),
+            stopLabel: t({ en: "Stop Webcam", zh: "关闭摄像头" }),
+          }}
+          presets={[
+            {
+              id: "sample",
+              label: t({ en: "Sample Portrait", zh: "示例人像" }),
+              icon: <Sparkles className="h-3.5 w-3.5 text-accent" />,
+              disabled: isBusy,
+              onSelect: runSamplePortrait,
+            },
+          ]}
+          extraActions={
+            <>
+              <button
+                type="button"
+                onClick={() => setPrivacyBlur((v) => !v)}
+                className={`inline-flex items-center gap-1.5 rounded-xl border px-3.5 py-2 text-xs font-medium transition ${
+                  privacyBlur
+                    ? "border-emerald-500/60 bg-emerald-500/15 text-emerald-400"
+                    : "border-hairline bg-surface-soft text-ink hover:border-accent/50"
+                }`}
+              >
+                {privacyBlur ? (
+                  <ShieldCheck className="h-3.5 w-3.5" />
+                ) : (
+                  <ShieldOff className="h-3.5 w-3.5 text-ink-muted" />
+                )}
+                {t({ en: "Privacy Auto-Blur Faces", zh: "一键人脸隐私打码" })}
+              </button>
 
-          <label className="inline-flex cursor-pointer items-center gap-1.5 rounded-xl border border-hairline bg-surface-soft px-3.5 py-2 text-xs font-medium text-ink transition hover:border-accent/50">
-            <Upload className="h-3.5 w-3.5 text-ink-muted" />
-            {t({ en: "Upload Portrait", zh: "上传人像照片" })}
-            <input
-              type="file"
-              accept="image/*"
-              className="hidden"
-              onChange={(e) => {
-                const f = e.target.files?.[0];
-                if (f) handleUpload(f);
-              }}
-            />
-          </label>
-
-          <button
-            type="button"
-            disabled={status !== "ready" || isBusy}
-            onClick={runSamplePortrait}
-            className="inline-flex items-center gap-1.5 rounded-xl border border-hairline bg-surface-soft px-3 py-2 text-xs font-medium text-ink transition hover:border-accent/50 disabled:opacity-50"
-          >
-            <Sparkles className="h-3.5 w-3.5 text-accent" />
-            {t({ en: "Sample Portrait", zh: "示例人像" })}
-          </button>
-
-          <button
-            type="button"
-            onClick={() => setPrivacyBlur((v) => !v)}
-            className={`inline-flex items-center gap-1.5 rounded-xl border px-3.5 py-2 text-xs font-medium transition ${
-              privacyBlur
-                ? "border-emerald-500/60 bg-emerald-500/15 text-emerald-400"
-                : "border-hairline bg-surface-soft text-ink hover:border-accent/50"
-            }`}
-          >
-            {privacyBlur ? (
-              <ShieldCheck className="h-3.5 w-3.5" />
-            ) : (
-              <ShieldOff className="h-3.5 w-3.5 text-ink-muted" />
-            )}
-            {t({ en: "Privacy Auto-Blur Faces", zh: "一键人脸隐私打码" })}
-          </button>
-
-          <button
-            type="button"
-            onClick={() => setShowLandmarks((v) => !v)}
-            className="inline-flex items-center gap-1.5 rounded-xl border border-hairline bg-surface-soft px-3 py-2 text-xs font-medium text-ink transition hover:border-accent/50"
-          >
-            {showLandmarks ? (
-              <Eye className="h-3.5 w-3.5 text-accent" />
-            ) : (
-              <EyeOff className="h-3.5 w-3.5 text-ink-muted" />
-            )}
-            {t({ en: "5 Landmarks", zh: "5 点关键点" })}
-          </button>
-        </div>
+              <button
+                type="button"
+                onClick={() => setShowLandmarks((v) => !v)}
+                className="inline-flex items-center gap-1.5 rounded-xl border border-hairline bg-surface-soft px-3 py-2 text-xs font-medium text-ink transition hover:border-accent/50"
+              >
+                {showLandmarks ? (
+                  <Eye className="h-3.5 w-3.5 text-accent" />
+                ) : (
+                  <EyeOff className="h-3.5 w-3.5 text-ink-muted" />
+                )}
+                {t({ en: "5 Landmarks", zh: "5 点关键点" })}
+              </button>
+            </>
+          }
+        />
 
         {/* Confidence & NMS sliders */}
         <div className="mt-4 grid gap-4 sm:grid-cols-2">

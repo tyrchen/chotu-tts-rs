@@ -10,11 +10,11 @@ import {
   Undo2,
   Upload,
 } from "lucide-react";
-import { type MouseEvent, useCallback, useEffect, useRef, useState } from "react";
-import { selectWasmVariant } from "../../../../crates/tensa-zoo-rt/web/index";
+import { type MouseEvent, useCallback, useRef, useState } from "react";
 import { TelemetryChip } from "../../components/TelemetryCard";
 import { usePrefs } from "../../i18n";
-import { loadStudioModelBytes } from "../../lib/modelLoader";
+import { canvasToPngDownload, drawFileToCanvas, readCanvasRgba } from "../../lib/canvas";
+import { useWasmEngine } from "../../lib/useWasmEngine";
 import type { PluginWorkspaceProps } from "../types";
 
 interface WasmMobileSamHandle {
@@ -98,8 +98,6 @@ function drawDemoScene(canvas: HTMLCanvasElement, w: number, h: number) {
 
 export function MobileSamWorkspace(_props: PluginWorkspaceProps) {
   const { t } = usePrefs();
-  const [status, setStatus] = useState<"loading" | "ready" | "error">("loading");
-  const [statusMsg, setStatusMsg] = useState("Loading WASM + 5.91 MiB Q4 MobileSAM weights...");
   const [isEncoding, setIsEncoding] = useState(false);
   const [hasEncoded, setHasEncoded] = useState(false);
   const [pointMode, setPointMode] = useState<1 | 0>(1);
@@ -112,10 +110,28 @@ export function MobileSamWorkspace(_props: PluginWorkspaceProps) {
     loadMs: "—",
   });
 
-  const engineRef = useRef<WasmMobileSamHandle | null>(null);
   const interactiveCanvasRef = useRef<HTMLCanvasElement | null>(null);
   const cutoutCanvasRef = useRef<HTMLCanvasElement | null>(null);
   const baseImageRef = useRef<{ rgba: Uint8ClampedArray; w: number; h: number } | null>(null);
+
+  const { status, statusMsg, engineRef } = useWasmEngine<WasmMobileSamModule, WasmMobileSamHandle>({
+    jsFile: "mobilesam_core.js",
+    wasmFile: "mobilesam_core_bg.wasm",
+    relaxedWasmFile: "mobilesam_core_relaxed_bg.wasm",
+    modelFile: "./models/mobilesam_q4.msam",
+    label: "MobileSAM Q4",
+    initialStatus: "Loading WASM + 5.91 MiB Q4 MobileSAM weights...",
+    tierLabels: {
+      relaxed: "WASM Relaxed-SIMD (SDOT Q4)",
+      simd: "WASM SIMD128 (Q4)",
+      scalar: "WASM Scalar",
+    },
+    createEngine: (mod, bytes) => new mod.WasmMobileSam(bytes),
+    getCapabilities: (mod) => mod.WasmMobileSam.capabilities_json(),
+    formatReady: ({ engine, backendLabel }) =>
+      `Ready · 5.91 MiB Q4 .msam (${engine.input_size}px encoder) · ${backendLabel}`,
+    onReady: ({ loadMs }) => setMetrics((m) => ({ ...m, loadMs: `${loadMs.toFixed(0)} ms` })),
+  });
 
   const renderOverlay = useCallback(
     (mask: Float32Array | null, pts: readonly ClickPoint[]) => {
@@ -230,22 +246,14 @@ export function MobileSamWorkspace(_props: PluginWorkspaceProps) {
   const encodeCanvas = useCallback(
     (canvas: HTMLCanvasElement, initialClick?: ClickPoint) => {
       const eng = engineRef.current;
-      if (!eng) return;
-      const ctx = canvas.getContext("2d");
-      if (!ctx) return;
-      const w = canvas.width;
-      const h = canvas.height;
-      const imgData = ctx.getImageData(0, 0, w, h);
-      baseImageRef.current = { rgba: new Uint8ClampedArray(imgData.data), w, h };
+      const frame = readCanvasRgba(canvas);
+      if (!eng || !frame) return;
+      const { width: w, height: h, rgba, clamped } = frame;
+      baseImageRef.current = { rgba: new Uint8ClampedArray(clamped), w, h };
       setPoints([]);
       setIsEncoding(true);
       setTimeout(() => {
         try {
-          const rgba = new Uint8Array(
-            imgData.data.buffer,
-            imgData.data.byteOffset,
-            imgData.data.byteLength,
-          );
           const t0 = performance.now();
           eng.encode_image_rgba(rgba, w, h);
           const dt = performance.now() - t0;
@@ -272,59 +280,6 @@ export function MobileSamWorkspace(_props: PluginWorkspaceProps) {
     [renderOverlay, runDecode],
   );
 
-  useEffect(() => {
-    let cancelled = false;
-    (async () => {
-      try {
-        const t0 = performance.now();
-        const { bytes } = await loadStudioModelBytes("./models/mobilesam_q4.msam", {
-          label: "MobileSAM Q4",
-          onStatus: (msg) => {
-            if (!cancelled) setStatusMsg(msg);
-          },
-        });
-        if (cancelled) return;
-
-        const jsUrl = new URL("./vendor/mobilesam_core.js", window.location.href).href;
-        const { target: wasmUrl } = selectWasmVariant(
-          new URL("./vendor/mobilesam_core_bg.wasm", window.location.href).href,
-          new URL("./vendor/mobilesam_core_relaxed_bg.wasm", window.location.href).href,
-        );
-        const mod = (await import(/* @vite-ignore */ jsUrl)) as WasmMobileSamModule;
-        await mod.default({ module_or_path: wasmUrl });
-        if (cancelled) return;
-
-        const handle = new mod.WasmMobileSam(bytes);
-        engineRef.current = handle;
-        const caps = JSON.parse(mod.WasmMobileSam.capabilities_json()) as {
-          simd128?: boolean;
-          relaxedSimd?: boolean;
-        };
-        const tierLabel = caps.relaxedSimd
-          ? "WASM Relaxed-SIMD (SDOT Q4)"
-          : caps.simd128
-            ? "WASM SIMD128 (Q4)"
-            : "WASM Scalar";
-        const loadMs = performance.now() - t0;
-        setMetrics((m) => ({ ...m, loadMs: `${loadMs.toFixed(0)} ms` }));
-        setStatus("ready");
-        setStatusMsg(
-          `Ready · 5.91 MiB Q4 .msam (${handle.input_size}px encoder) · ${tierLabel}`,
-        );
-      } catch (err) {
-        if (!cancelled) {
-          setStatus("error");
-          setStatusMsg(err instanceof Error ? err.message : String(err));
-        }
-      }
-    })();
-    return () => {
-      cancelled = true;
-      engineRef.current?.free();
-      engineRef.current = null;
-    };
-  }, []);
-
   const runDemoScene = useCallback(() => {
     const canvas = interactiveCanvasRef.current;
     if (!canvas) return;
@@ -336,23 +291,11 @@ export function MobileSamWorkspace(_props: PluginWorkspaceProps) {
 
   const handleUpload = useCallback(
     (file: File) => {
-      const img = new Image();
-      const url = URL.createObjectURL(file);
-      img.onload = () => {
-        const canvas = interactiveCanvasRef.current;
-        if (!canvas) return;
-        const maxSide = 640;
-        const scale = Math.min(1, maxSide / Math.max(img.width, img.height));
-        const w = Math.max(32, Math.round(img.width * scale));
-        const h = Math.max(32, Math.round(img.height * scale));
-        canvas.width = w;
-        canvas.height = h;
-        const ctx = canvas.getContext("2d");
-        ctx?.drawImage(img, 0, 0, w, h);
-        URL.revokeObjectURL(url);
+      const canvas = interactiveCanvasRef.current;
+      if (!canvas) return;
+      void drawFileToCanvas(file, canvas, { maxDim: 640, minDim: 32 }).then(() => {
         encodeCanvas(canvas);
-      };
-      img.src = url;
+      });
     },
     [encodeCanvas],
   );
@@ -387,12 +330,7 @@ export function MobileSamWorkspace(_props: PluginWorkspaceProps) {
   }, [runDecode]);
 
   const downloadCutoutPng = useCallback(() => {
-    const cutout = cutoutCanvasRef.current;
-    if (!cutout) return;
-    const a = document.createElement("a");
-    a.href = cutout.toDataURL("image/png");
-    a.download = "mobilesam-cutout.png";
-    a.click();
+    canvasToPngDownload(cutoutCanvasRef.current, "mobilesam-cutout.png");
   }, []);
 
   return (

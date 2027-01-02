@@ -1,9 +1,8 @@
 import { Braces, Grid3x3, Loader2, Plus, Sparkles, Trash2 } from "lucide-react";
-import { useCallback, useEffect, useRef, useState } from "react";
-import { selectWasmVariant } from "../../../../crates/tensa-zoo-rt/web/index";
+import { useCallback, useEffect, useState } from "react";
 import { TelemetryChip } from "../../components/TelemetryCard";
 import { usePrefs } from "../../i18n";
-import { loadStudioModelBytes } from "../../lib/modelLoader";
+import { useWasmEngine } from "../../lib/useWasmEngine";
 import type { PluginWorkspaceProps } from "../types";
 
 interface WasmEttinHandle {
@@ -67,8 +66,6 @@ function heatCellStyle(score: number, isDiag: boolean): string {
 
 export function EttinWorkspace(_props: PluginWorkspaceProps) {
   const { t } = usePrefs();
-  const [status, setStatus] = useState<"loading" | "ready" | "error">("loading");
-  const [statusMsg, setStatusMsg] = useState("Loading 100 KB WASM + 11.5 MiB Ettin-17M weights...");
   const [activeTab, setActiveTab] = useState<TabId>("fill-mask");
 
   // Tab 1: Fill-Mask state
@@ -98,56 +95,19 @@ export function EttinWorkspace(_props: PluginWorkspaceProps) {
     maxOffDiag: "—",
   });
 
-  const engineRef = useRef<WasmEttinHandle | null>(null);
-  const modRef = useRef<WasmEttinModule | null>(null);
-
-  useEffect(() => {
-    let cancelled = false;
-    (async () => {
-      try {
-        const jsUrl = new URL("./vendor/ettin_core.js", window.location.href).href;
-        const { target: wasmUrl } = selectWasmVariant(
-          new URL("./vendor/ettin_core_bg.wasm", window.location.href).href,
-          new URL("./vendor/ettin_core_relaxed_bg.wasm", window.location.href).href,
-        );
-        const mod = (await import(/* @vite-ignore */ jsUrl)) as WasmEttinModule;
-        await mod.default({ module_or_path: wasmUrl });
-        const { bytes } = await loadStudioModelBytes("./models/ettin_encoder_17m_q4.ettin", {
-          label: "Ettin-17M Q4",
-          onStatus: (msg) => {
-            if (!cancelled) setStatusMsg(msg);
-          },
-        });
-        if (cancelled) return;
-        const handle = new mod.WasmEttin(bytes);
-        modRef.current = mod;
-        engineRef.current = handle;
-        const caps = JSON.parse(mod.WasmEttin.capabilities_json()) as {
-          simd128?: boolean;
-          relaxedSimd?: boolean;
-        };
-        const tierLabel = caps.relaxedSimd
-          ? "WASM Relaxed-SIMD (SDOT)"
-          : caps.simd128
-            ? "WASM SIMD128"
-            : "WASM Scalar";
-        setStatus("ready");
-        setStatusMsg(
-          `Ready · 11.5 MiB .ettin · ${handle.num_layers()}L ModernBERT · ${handle.hidden_size()}-dim · ${tierLabel}`,
-        );
-      } catch (err) {
-        if (!cancelled) {
-          setStatus("error");
-          setStatusMsg(err instanceof Error ? err.message : String(err));
-        }
-      }
-    })();
-    return () => {
-      cancelled = true;
-      engineRef.current?.free();
-      engineRef.current = null;
-    };
-  }, []);
+  const { status, statusMsg, engineRef, modRef } = useWasmEngine<WasmEttinModule, WasmEttinHandle>({
+    jsFile: "ettin_core.js",
+    wasmFile: "ettin_core_bg.wasm",
+    relaxedWasmFile: "ettin_core_relaxed_bg.wasm",
+    modelFile: "./models/ettin_encoder_17m_q4.ettin",
+    label: "Ettin-17M Q4",
+    initialStatus: "Loading 100 KB WASM + 11.5 MiB Ettin-17M weights...",
+    tierLabels: { relaxed: "WASM Relaxed-SIMD (SDOT)" },
+    createEngine: (mod, bytes) => new mod.WasmEttin(bytes),
+    getCapabilities: (mod) => mod.WasmEttin.capabilities_json(),
+    formatReady: ({ engine, backendLabel }) =>
+      `Ready · 11.5 MiB .ettin · ${engine.num_layers()}L ModernBERT · ${engine.hidden_size()}-dim · ${backendLabel}`,
+  });
 
   const runFillMask = useCallback((text: string) => {
     const eng = engineRef.current;

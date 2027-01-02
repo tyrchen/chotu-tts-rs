@@ -10,11 +10,11 @@ import {
   Volume2,
 } from "lucide-react";
 import { useCallback, useEffect, useRef, useState } from "react";
-import { selectWasmVariant } from "../../../../crates/tensa-zoo-rt/web/index";
 import { TelemetryChip, WaveformCanvas } from "../../components/TelemetryCard";
 import { usePrefs } from "../../i18n";
-import { computeRms, decodeAudioBlobTo16k, resampleTo16k } from "../../lib/audio";
-import { loadStudioModelBytes } from "../../lib/modelLoader";
+import { computeRms, decodeAudioBlobTo16k, useAudioPlayback } from "../../lib/audio";
+import { useMicCapture } from "../../lib/useMicCapture";
+import { useWasmEngine } from "../../lib/useWasmEngine";
 import type { PluginWorkspaceProps } from "../types";
 
 interface AudioEventPrediction {
@@ -208,12 +208,8 @@ function SpectrogramCanvas({ mel, nFrames }: { mel: Float32Array | null; nFrames
 
 export function CedTinyWorkspace(_props: PluginWorkspaceProps) {
   const { t } = usePrefs();
-  const [status, setStatus] = useState<"loading" | "ready" | "error">("loading");
-  const [statusMsg, setStatusMsg] = useState("Loading WASM + 3.13 MiB Q4 CED-Tiny weights...");
-  const [simdTier, setSimdTier] = useState("—");
   const [numClasses, setNumClasses] = useState(527);
   const [windowSec, setWindowSec] = useState<1.5 | 2.0>(2.0);
-  const [isLive, setIsLive] = useState(false);
   const [busy, setBusy] = useState(false);
   const [sourceLabel, setSourceLabel] = useState("");
   const [pcm, setPcm] = useState<Float32Array | null>(null);
@@ -223,14 +219,31 @@ export function CedTinyWorkspace(_props: PluginWorkspaceProps) {
   const [latencyMs, setLatencyMs] = useState<number | null>(null);
   const [rmsLevel, setRmsLevel] = useState(0);
 
-  const engineRef = useRef<WasmCedTinyHandle | null>(null);
-  const micCtxRef = useRef<AudioContext | null>(null);
-  const micStreamRef = useRef<MediaStream | null>(null);
   const ringRef = useRef<Float32Array>(new Float32Array(SAMPLE_RATE * 2));
   const ringWriteRef = useRef(0);
   const ringFilledRef = useRef(0);
   const radarTimerRef = useRef<ReturnType<typeof setInterval> | null>(null);
-  const playCtxRef = useRef<AudioContext | null>(null);
+  const playback = useAudioPlayback<"clip">();
+
+  const {
+    status,
+    statusMsg,
+    backendLabel: simdTier,
+    engineRef,
+  } = useWasmEngine<WasmCedTinyModule, WasmCedTinyHandle>({
+    jsFile: "ced_tiny_core.js",
+    wasmFile: "ced_tiny_core_bg.wasm",
+    relaxedWasmFile: "ced_tiny_core_relaxed_bg.wasm",
+    modelFile: "./models/ced_tiny_q4.ced",
+    label: "CED-Tiny Q4",
+    initialStatus: "Loading WASM + 3.13 MiB Q4 CED-Tiny weights...",
+    tierLabels: { relaxed: "Relaxed-SIMD (SDOT)" },
+    createEngine: (mod, bytes) => new mod.WasmCedTiny(bytes),
+    getCapabilities: (mod) => mod.WasmCedTiny.capabilities_json(),
+    formatReady: ({ engine, backendLabel }) =>
+      `Ready · 3.13 MiB Q4 .ced · ${engine.num_classes} AudioSet classes · ${backendLabel}`,
+    onReady: ({ engine }) => setNumClasses(engine.num_classes),
+  });
 
   const runClassification = useCallback((clip: Float32Array, label: string) => {
     const eng = engineRef.current;
@@ -260,67 +273,31 @@ export function CedTinyWorkspace(_props: PluginWorkspaceProps) {
     [runClassification],
   );
 
-  useEffect(() => {
-    let cancelled = false;
-    (async () => {
-      try {
-        const jsUrl = new URL("./vendor/ced_tiny_core.js", window.location.href).href;
-        const { target: wasmUrl } = selectWasmVariant(
-          new URL("./vendor/ced_tiny_core_bg.wasm", window.location.href).href,
-          new URL("./vendor/ced_tiny_core_relaxed_bg.wasm", window.location.href).href,
-        );
-        const mod = (await import(/* @vite-ignore */ jsUrl)) as WasmCedTinyModule;
-        await mod.default({ module_or_path: wasmUrl });
-        const { bytes } = await loadStudioModelBytes("./models/ced_tiny_q4.ced", {
-          label: "CED-Tiny Q4",
-          onStatus: (msg) => {
-            if (!cancelled) setStatusMsg(msg);
-          },
-        });
-        if (cancelled) return;
-
-        const handle = new mod.WasmCedTiny(bytes);
-        engineRef.current = handle;
-        setNumClasses(handle.num_classes);
-        const caps = JSON.parse(mod.WasmCedTiny.capabilities_json()) as {
-          simd128?: boolean;
-          relaxedSimd?: boolean;
-        };
-        const tierLabel = caps.relaxedSimd
-          ? "Relaxed-SIMD (SDOT)"
-          : caps.simd128
-            ? "WASM SIMD128"
-            : "WASM Scalar";
-        setSimdTier(tierLabel);
-        setStatus("ready");
-        setStatusMsg(
-          `Ready · 3.13 MiB Q4 .ced · ${handle.num_classes} AudioSet classes · ${tierLabel}`,
-        );
-      } catch (err) {
-        if (!cancelled) {
-          setStatus("error");
-          setStatusMsg(err instanceof Error ? err.message : String(err));
-        }
+  const mic = useMicCapture({
+    targetSampleRate: SAMPLE_RATE,
+    bufferSize: 2048,
+    audioConstraints: { echoCancellation: false, noiseSuppression: false, autoGainControl: false },
+    onChunk: (chunk) => {
+      const ring = ringRef.current;
+      const cap = ring.length;
+      let wp = ringWriteRef.current;
+      for (let i = 0; i < chunk.length; i++) {
+        ring[wp] = chunk[i]!;
+        wp = (wp + 1) % cap;
       }
-    })();
-    return () => {
-      cancelled = true;
-      engineRef.current?.free();
-      engineRef.current = null;
-    };
-  }, []);
+      ringWriteRef.current = wp;
+      ringFilledRef.current = Math.min(cap, ringFilledRef.current + chunk.length);
+    },
+  });
+  const isLive = mic.isRecording;
 
   const stopLiveMic = useCallback(() => {
     if (radarTimerRef.current) {
       clearInterval(radarTimerRef.current);
       radarTimerRef.current = null;
     }
-    micStreamRef.current?.getTracks().forEach((tr) => tr.stop());
-    micStreamRef.current = null;
-    void micCtxRef.current?.close();
-    micCtxRef.current = null;
-    setIsLive(false);
-  }, []);
+    mic.stop({ emitComplete: false });
+  }, [mic.stop]);
 
   useEffect(() => () => stopLiveMic(), [stopLiveMic]);
 
@@ -334,31 +311,8 @@ export function CedTinyWorkspace(_props: PluginWorkspaceProps) {
     ringWriteRef.current = 0;
     ringFilledRef.current = 0;
 
-    const stream = await navigator.mediaDevices.getUserMedia({
-      audio: { echoCancellation: false, noiseSuppression: false, autoGainControl: false },
-    });
-    const ctx = new AudioContext();
-    const src = ctx.createMediaStreamSource(stream);
-    const proc = ctx.createScriptProcessor(2048, 1, 1);
-
-    proc.onaudioprocess = (ev) => {
-      const chunk = resampleTo16k(ev.inputBuffer.getChannelData(0), ctx.sampleRate);
-      const ring = ringRef.current;
-      const cap = ring.length;
-      let wp = ringWriteRef.current;
-      for (let i = 0; i < chunk.length; i++) {
-        ring[wp] = chunk[i];
-        wp = (wp + 1) % cap;
-      }
-      ringWriteRef.current = wp;
-      ringFilledRef.current = Math.min(cap, ringFilledRef.current + chunk.length);
-    };
-
-    src.connect(proc);
-    proc.connect(ctx.destination);
-    micStreamRef.current = stream;
-    micCtxRef.current = ctx;
-    setIsLive(true);
+    const ok = await mic.start();
+    if (!ok) return;
 
     radarTimerRef.current = setInterval(() => {
       const filled = ringFilledRef.current;
@@ -375,7 +329,7 @@ export function CedTinyWorkspace(_props: PluginWorkspaceProps) {
       }
       runClassification(snap, `Live Mic (${windowSec.toFixed(1)}s window)`);
     }, 380);
-  }, [isLive, runClassification, stopLiveMic, windowSec]);
+  }, [isLive, mic.start, runClassification, stopLiveMic, windowSec]);
 
   const handleUpload = useCallback(
     async (file: File) => {
@@ -406,16 +360,8 @@ export function CedTinyWorkspace(_props: PluginWorkspaceProps) {
   );
 
   const playCurrent = useCallback(() => {
-    if (!pcm || pcm.length === 0) return;
-    const ctx = playCtxRef.current ?? new AudioContext({ sampleRate: SAMPLE_RATE });
-    playCtxRef.current = ctx;
-    const ab = ctx.createBuffer(1, pcm.length, SAMPLE_RATE);
-    ab.getChannelData(0).set(pcm);
-    const node = ctx.createBufferSource();
-    node.buffer = ab;
-    node.connect(ctx.destination);
-    node.start();
-  }, [pcm]);
+    playback.play(pcm, SAMPLE_RATE, "clip", { toggle: false });
+  }, [pcm, playback.play]);
 
   const topEvent = predictions[0] ?? null;
 

@@ -1,9 +1,8 @@
 import { Activity, Loader2, Play, TrendingUp } from "lucide-react";
-import { useCallback, useEffect, useMemo, useRef, useState } from "react";
-import { selectWasmVariant } from "../../../../crates/tensa-zoo-rt/web/index";
+import { useCallback, useEffect, useMemo, useState } from "react";
 import { TelemetryChip } from "../../components/TelemetryCard";
 import { usePrefs } from "../../i18n";
-import { loadStudioModelBytes } from "../../lib/modelLoader";
+import { useWasmEngine } from "../../lib/useWasmEngine";
 import type { PluginWorkspaceProps } from "../types";
 
 interface WasmChronosBoltHandle {
@@ -93,16 +92,10 @@ function parseCsvSeries(raw: string): number[] {
 
 export function ChronosBoltWorkspace(_props: PluginWorkspaceProps) {
   const { t } = usePrefs();
-  const [status, setStatus] = useState<"loading" | "ready" | "error">("loading");
-  const [statusMsg, setStatusMsg] = useState(
-    "Loading 81 KB WASM + 5.87 MiB Q4 Chronos-Bolt-Tiny weights...",
-  );
   const [preset, setPreset] = useState<PresetKey>("seasonal");
   const [customCsv, setCustomCsv] = useState<string>(DEFAULT_CUSTOM_CSV);
   const [forecast, setForecast] = useState<ForecastState | null>(null);
   const [hoverIdx, setHoverIdx] = useState<number | null>(null);
-
-  const engineRef = useRef<WasmChronosBoltHandle | null>(null);
 
   const history = useMemo(() => {
     if (preset === "custom") {
@@ -111,50 +104,26 @@ export function ChronosBoltWorkspace(_props: PluginWorkspaceProps) {
     return generatePresetSeries(preset);
   }, [preset, customCsv]);
 
-  useEffect(() => {
-    let cancelled = false;
-    (async () => {
-      try {
-        const jsUrl = new URL("./vendor/chronos_bolt_core.js", window.location.href).href;
-        const { target: wasmUrl } = selectWasmVariant(
-          new URL("./vendor/chronos_bolt_core_bg.wasm", window.location.href).href,
-          new URL("./vendor/chronos_bolt_core_relaxed_bg.wasm", window.location.href).href,
-        );
-        const mod = (await import(/* @vite-ignore */ jsUrl)) as WasmChronosBoltModule;
-        await mod.default({ module_or_path: wasmUrl });
-        const { bytes } = await loadStudioModelBytes("./models/chronos_bolt_tiny_q4.cbolt", {
-          label: "Chronos-Bolt-Tiny Q4",
-          onStatus: (msg) => {
-            if (!cancelled) setStatusMsg(msg);
-          },
-        });
-        if (cancelled) return;
-        const handle = new mod.WasmChronosBolt(bytes);
-        engineRef.current = handle;
-        const caps = JSON.parse(mod.WasmChronosBolt.capabilities_json()) as {
-          simd128?: boolean;
-          relaxedSimd?: boolean;
-        };
-        const tierLabel = caps.relaxedSimd
-          ? "WASM Relaxed-SIMD (SDOT)"
-          : caps.simd128
-            ? "WASM SIMD128 (4×8 Packed)"
-            : "WASM Scalar";
-        setStatus("ready");
-        setStatusMsg(`Ready · 5.87 MiB Q4 .cbolt · 9 Quantiles × 64 Steps · ${tierLabel}`);
-      } catch (err) {
-        if (!cancelled) {
-          setStatus("error");
-          setStatusMsg(err instanceof Error ? err.message : String(err));
-        }
-      }
-    })();
-    return () => {
-      cancelled = true;
-      engineRef.current?.free();
-      engineRef.current = null;
-    };
-  }, []);
+  const { status, statusMsg, engineRef } = useWasmEngine<
+    WasmChronosBoltModule,
+    WasmChronosBoltHandle
+  >({
+    jsFile: "chronos_bolt_core.js",
+    wasmFile: "chronos_bolt_core_bg.wasm",
+    relaxedWasmFile: "chronos_bolt_core_relaxed_bg.wasm",
+    modelFile: "./models/chronos_bolt_tiny_q4.cbolt",
+    label: "Chronos-Bolt-Tiny Q4",
+    initialStatus: "Loading 81 KB WASM + 5.87 MiB Q4 Chronos-Bolt-Tiny weights...",
+    tierLabels: {
+      relaxed: "WASM Relaxed-SIMD (SDOT)",
+      simd: "WASM SIMD128 (4×8 Packed)",
+      scalar: "WASM Scalar",
+    },
+    createEngine: (mod, bytes) => new mod.WasmChronosBolt(bytes),
+    getCapabilities: (mod) => mod.WasmChronosBolt.capabilities_json(),
+    formatReady: ({ backendLabel }) =>
+      `Ready · 5.87 MiB Q4 .cbolt · 9 Quantiles × 64 Steps · ${backendLabel}`,
+  });
 
   const runForecast = useCallback((series: number[]) => {
     const eng = engineRef.current;
