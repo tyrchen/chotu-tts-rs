@@ -1,14 +1,16 @@
-/** Audio waveform inspection & interactive chat console for the On-Device Voice Agent. */
+/** Audio waveform inspection & interactive chat console for On-Device Voice Agent 2.0. */
 
-import { Bot, Download, Play, Send, Square, Volume2 } from "lucide-react";
+import { Bot, Download, Lock, Play, Send, ShieldCheck, Square, Volume2 } from "lucide-react";
 import { WaveformCanvas } from "../../components/TelemetryCard";
 import { usePrefs } from "../../i18n";
 import { computeRms } from "../../lib/audio";
 import {
+  PII_CHIP_STYLES,
   QUICK_PROMPTS,
   SAMPLE_RATE_16K,
   TTS_SAMPLE_RATE,
   type ChatMessage,
+  type PrivacyRedactionReport,
 } from "./pipeline";
 
 export type VoiceTrackId = "input" | "denoised" | "reply";
@@ -26,7 +28,9 @@ export interface VoiceConsolePanelProps {
   textInput: string;
   onTextInputChange: (v: string) => void;
   isPipelineBusy: boolean;
-  onRunTextTurn: (customText?: string) => void;
+  privacyGuardEnabled: boolean;
+  lastPrivacyReport: PrivacyRedactionReport | null;
+  onRunTextTurn: (customText?: string, forceEnablePrivacy?: boolean) => void;
 }
 
 export function VoiceConsolePanel({
@@ -42,6 +46,8 @@ export function VoiceConsolePanel({
   textInput,
   onTextInputChange,
   isPipelineBusy,
+  privacyGuardEnabled,
+  lastPrivacyReport,
   onRunTextTurn,
 }: VoiceConsolePanelProps) {
   const { t } = usePrefs();
@@ -82,7 +88,7 @@ export function VoiceConsolePanel({
       titleClass: "text-accent",
       subtitle: replyPcm
         ? `${(replyPcm.length / TTS_SAMPLE_RATE).toFixed(2)}s · ${ttsSpeed}`
-        : t({ en: "Waiting for Stage 7...", zh: "等待第 7 级语音合成..." }),
+        : t({ en: "Waiting for Stage 8...", zh: "等待第 8 级语音合成..." }),
       pcm: replyPcm,
       sampleRate: TTS_SAMPLE_RATE,
       btnClass: "border-accent/40 bg-accent/10 text-accent hover:bg-accent/20",
@@ -140,25 +146,80 @@ export function VoiceConsolePanel({
         })}
       </div>
 
-      {/* Right: Interactive Conversation Console & Quick Text/Voice Prompt */}
+      {/* Right: Interactive Conversation Console & Privacy Guard Telemetry */}
       <div className="flex flex-col rounded-2xl border border-hairline bg-surface p-5 lg:col-span-7">
-        <div className="mb-3 flex items-center justify-between">
+        <div className="mb-3 flex flex-wrap items-center justify-between gap-2">
           <span className="text-xs font-semibold uppercase tracking-wider text-ink-muted">
             {t({ en: "Voice Agent Transcript & Spoken Reply", zh: "语音智能体对话记录与实时回复" })}
           </span>
-          <span className="font-mono text-xs text-ink-faint">
-            {messages.length / 2} {t({ en: "turns", zh: "轮对话" })}
-          </span>
+          <div className="flex items-center gap-2 font-mono text-xs text-ink-faint">
+            {privacyGuardEnabled && (
+              <span className="inline-flex items-center gap-1 rounded-md border border-emerald-brand/35 bg-emerald-brand/10 px-2 py-0.5 text-[10px] font-medium text-emerald-brand">
+                <Lock className="h-2.5 w-2.5" />
+                {t({ en: "Zero PII leaves browser", zh: "零 PII 离开浏览器" })}
+              </span>
+            )}
+            <span>
+              {Math.floor(messages.length / 2)} {t({ en: "turns", zh: "轮对话" })}
+            </span>
+          </div>
         </div>
 
-        <div className="min-h-[260px] max-h-[360px] flex-1 space-y-3 overflow-y-auto rounded-xl border border-hairline bg-surface-soft/40 p-3.5">
+        {/* Turn Privacy Guard Redaction Card */}
+        {lastPrivacyReport?.enabled && (
+          <div className="mb-3 rounded-xl border border-emerald-brand/35 bg-emerald-brand/5 p-3">
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <span className="inline-flex items-center gap-1.5 text-[11px] font-semibold text-emerald-brand">
+                <ShieldCheck className="h-3.5 w-3.5" />
+                {t({
+                  en: "Privacy Guard (OpenMed-PII 33M) · Zero PII leaves browser",
+                  zh: "隐私守卫（OpenMed-PII 33M）· 零 PII 离开浏览器",
+                })}
+              </span>
+              <span className="rounded-md border border-emerald-brand/30 bg-surface px-2 py-0.5 font-mono text-[10px] font-semibold text-emerald-brand">
+                {lastPrivacyReport.redactedCount > 0
+                  ? `${lastPrivacyReport.redactedCount} masked`
+                  : "Clean (0 PII)"}
+                {lastPrivacyReport.latencyMs !== null
+                  ? ` · ${lastPrivacyReport.latencyMs.toFixed(1)} ms`
+                  : ""}
+              </span>
+            </div>
+
+            {lastPrivacyReport.entityChips.length > 0 && (
+              <div className="mt-2 flex flex-wrap items-center gap-1.5">
+                <span className="text-[10px] font-medium text-ink-faint">
+                  {t({ en: "Detected PII:", zh: "已拦截敏感实体：" })}
+                </span>
+                {lastPrivacyReport.entityChips.map((chip) => (
+                  <span
+                    key={chip.label}
+                    className={`inline-flex items-center gap-1 rounded-md border px-1.5 py-0.5 font-mono text-[10px] font-semibold ${PII_CHIP_STYLES[chip.category]}`}
+                  >
+                    {chip.chip}
+                    {chip.count > 1 && <span className="opacity-75">×{chip.count}</span>}
+                  </span>
+                ))}
+              </div>
+            )}
+
+            <div className="mt-2 rounded-lg border border-hairline bg-surface px-2.5 py-1.5 font-mono text-[11px] text-ink-muted">
+              <span className="mr-1.5 font-semibold text-emerald-brand">
+                {t({ en: "Redacted Prompt → LLM:", zh: "脱敏后送入 LLM：" })}
+              </span>
+              <span className="text-ink">{lastPrivacyReport.redactedPrompt}</span>
+            </div>
+          </div>
+        )}
+
+        <div className="min-h-[240px] max-h-[360px] flex-1 space-y-3 overflow-y-auto rounded-xl border border-hairline bg-surface-soft/40 p-3.5">
           {messages.length === 0 ? (
             <div className="flex h-full flex-col items-center justify-center py-8 text-center">
               <Bot className="h-8 w-8 text-ink-faint/60" />
               <p className="mt-2.5 max-w-sm text-xs leading-relaxed text-ink-muted">
                 {t({
-                  en: 'Click "One-Click Demo Turn" to test all 7 pure-Rust WASM models without a microphone, enable Live Mic, or type a prompt below.',
-                  zh: "点击上方「一键全链路演示」即可无麦克风体验 7 级纯 Rust WASM 语音流水线，也可开启实时麦克风或在下方直接输入文字对话。",
+                  en: 'Click "One-Click Demo (EN)" or "(ZH)" to test bilingual Moonshine/TinyASR without a microphone, toggle Privacy Guard (OpenMed-PII 33M), or try a quick utterance below.',
+                  zh: "点击上方「一键英文/中文演示」即可无麦克风体验 Moonshine 与 TinyASR 双语语音流水线，也可开启 OpenMed-PII 隐私守卫或直接点击下方快捷语句测试。",
                 })}
               </p>
             </div>
@@ -168,10 +229,24 @@ export function VoiceConsolePanel({
                 key={msg.id}
                 className={`flex flex-col ${msg.role === "user" ? "items-end" : "items-start"}`}
               >
-                <div className="mb-1 flex items-center gap-1.5 font-mono text-[10px] text-ink-faint">
+                <div className="mb-1 flex flex-wrap items-center gap-1.5 font-mono text-[10px] text-ink-faint">
                   <span>{msg.role === "user" ? "USER" : "TENSA AGENT"}</span>
                   <span>·</span>
                   <span>{msg.sourceBadge}</span>
+                  {msg.privacyReport?.enabled && (
+                    <>
+                      <span>·</span>
+                      <span className="inline-flex items-center gap-0.5 text-emerald-brand">
+                        <ShieldCheck className="h-2.5 w-2.5" />
+                        {msg.privacyReport.redactedCount > 0
+                          ? `PII Masked (${msg.privacyReport.redactedCount})`
+                          : "PII Clean"}
+                        {msg.privacyReport.latencyMs !== null
+                          ? ` · ${msg.privacyReport.latencyMs.toFixed(1)} ms`
+                          : ""}
+                      </span>
+                    </>
+                  )}
                   {msg.latencyLabel && (
                     <>
                       <span>·</span>
@@ -187,11 +262,31 @@ export function VoiceConsolePanel({
                   }`}
                 >
                   <span>{msg.text || "…"}</span>
+                  {msg.role === "user" &&
+                    msg.privacyReport?.enabled &&
+                    msg.privacyReport.entityChips.length > 0 && (
+                      <div className="mt-2 flex flex-wrap items-center gap-1 border-t border-white/20 pt-1.5">
+                        <span className="font-mono text-[10px] text-white/80">
+                          {t({ en: "Redacted locally:", zh: "本地已脱敏：" })}
+                        </span>
+                        {msg.privacyReport.entityChips.map((chip) => (
+                          <span
+                            key={chip.label}
+                            className="rounded bg-white/15 px-1.5 py-0.5 font-mono text-[10px] font-semibold text-white"
+                          >
+                            {chip.chip}
+                            {chip.count > 1 ? `×${chip.count}` : ""}
+                          </span>
+                        ))}
+                      </div>
+                    )}
                   {msg.role === "assistant" && msg.ttsPcm && (
                     <div className="mt-2 flex items-center gap-2 border-t border-hairline pt-2">
                       <button
                         type="button"
-                        onClick={() => msg.ttsPcm && onPlayTrack(msg.ttsPcm, TTS_SAMPLE_RATE, "reply")}
+                        onClick={() =>
+                          msg.ttsPcm && onPlayTrack(msg.ttsPcm, TTS_SAMPLE_RATE, "reply")
+                        }
                         className="inline-flex items-center gap-1 rounded-md bg-emerald-brand/10 px-2 py-0.5 text-[11px] font-medium text-emerald-brand hover:bg-emerald-brand/20"
                       >
                         <Volume2 className="h-3 w-3" />
@@ -212,9 +307,14 @@ export function VoiceConsolePanel({
               key={qp.id}
               type="button"
               disabled={isPipelineBusy}
-              onClick={() => onRunTextTurn(qp.text)}
-              className="rounded-lg border border-hairline bg-surface-soft px-2.5 py-1 text-[11px] text-ink-muted transition hover:border-accent/50 hover:text-ink disabled:opacity-40"
+              onClick={() => onRunTextTurn(qp.text, qp.containsPii)}
+              className={`inline-flex items-center gap-1 rounded-lg border px-2.5 py-1 text-[11px] transition disabled:opacity-40 ${
+                qp.containsPii
+                  ? "border-emerald-brand/35 bg-emerald-brand/10 font-medium text-emerald-brand hover:bg-emerald-brand/20"
+                  : "border-hairline bg-surface-soft text-ink-muted hover:border-accent/50 hover:text-ink"
+              }`}
             >
+              {qp.containsPii && <ShieldCheck className="h-3 w-3" />}
               {t(qp.label)}
             </button>
           ))}
@@ -233,8 +333,12 @@ export function VoiceConsolePanel({
             disabled={isPipelineBusy}
             onChange={(e) => onTextInputChange(e.target.value)}
             placeholder={t({
-              en: "Type an English or Chinese prompt to test Local LLM + Chotu-TTS...",
-              zh: "输入中英文消息，直接测试本地大模型 + Chotu-TTS 语音回复...",
+              en: privacyGuardEnabled
+                ? "Type a message (OpenMed-PII will redact sensitive data locally before LLM)..."
+                : "Type an English or Chinese prompt to test Local LLM + Chotu-TTS...",
+              zh: privacyGuardEnabled
+                ? "输入中英文消息（OpenMed-PII 将在本地先脱敏再送入大模型）..."
+                : "输入中英文消息，直接测试本地大模型 + Chotu-TTS 语音回复...",
             })}
             className="flex-1 rounded-xl border border-hairline bg-surface-soft px-3.5 py-2 text-sm text-ink outline-none focus:border-accent disabled:opacity-60"
           />
