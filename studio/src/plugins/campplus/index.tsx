@@ -43,6 +43,6 @@ export const campplusPlugin: ZooModelPlugin = {
     },
   ],
   trainCommand:
-    "uv run --with onnx --with numpy python3 models/campplus/tools/convert_campplus.py --onnx voxceleb_CAM++.onnx --out studio/public/models/campplus_voxceleb_i8.camp --download",
+    "curl -fsSL https://huggingface.co/mlpupil/tensa-zoo-models/resolve/main/campplus_voxceleb_i8.camp -o studio/public/models/campplus_voxceleb_i8.camp",
   Component: CamPlusPlusWorkspace,
 };

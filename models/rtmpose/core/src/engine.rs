@@ -6,11 +6,14 @@ use core::fmt::Write as _;
 
 use tensa_zoo_rt::BinaryReader;
 use tensa_zoo_rt::attn::{RopeMode, rope_inplace_f32};
-use tensa_zoo_rt::conv::{Conv2dParams, conv2d_f32, conv2d_f32_fused};
+use tensa_zoo_rt::conv::{
+    Conv2dParams, conv2d_1x1_prepacked_fused, conv2d_f32_fused, conv2d_winograd_3x3_prepacked,
+    prepack_conv2d_1x1_weight, prepack_winograd_3x3_filter, winograd_3x3_packed_filter_len,
+};
 use tensa_zoo_rt::norm::rms_norm_inplace;
 use tensa_zoo_rt::simd::{
     EpilogueAct, add_slice_f32, dot_f32, hard_sigmoid_inplace, linear_batch, linear_vec,
-    scale_slice_f32, silu_inplace, squared_relu_inplace,
+    packed_rhs_len, scale_slice_f32, silu_inplace, squared_relu_inplace,
 };
 use tensa_zoo_rt::vision::{
     ResizeMode, bilinear_resize_2d_f32, concat_channels_f32, global_avg_pool_2d_f32,
@@ -64,6 +67,13 @@ pub struct Keypoint {
 }
 
 #[derive(Debug, Clone)]
+enum ConvWeight {
+    Unpacked(Vec<f32>),
+    Pointwise1x1(Vec<f32>),
+    Winograd3x3(Vec<f32>),
+}
+
+#[derive(Debug, Clone)]
 struct ConvLayer {
     in_c: usize,
     out_c: usize,
@@ -71,7 +81,7 @@ struct ConvLayer {
     stride: usize,
     pad: usize,
     groups: usize,
-    weight: Vec<f32>,
+    weight: ConvWeight,
     bias: Vec<f32>,
 }
 
@@ -88,8 +98,19 @@ impl ConvLayer {
         groups: usize,
     ) -> Result<Self, &'static str> {
         let cols = (in_c / groups) * k * k;
-        let weight = read_matrix(r, prec, out_c, cols)?;
+        let raw = read_matrix(r, prec, out_c, cols)?;
         let bias = r.vec_f32(out_c)?;
+        let weight = if groups == 1 && k == 1 && stride == 1 && pad == 0 {
+            let mut packed = vec![0.0f32; packed_rhs_len(out_c, in_c)];
+            prepack_conv2d_1x1_weight(&raw, out_c, in_c, &mut packed);
+            ConvWeight::Pointwise1x1(packed)
+        } else if groups == 1 && k == 3 && stride == 1 && pad == 1 && in_c >= 8 && out_c >= 8 {
+            let mut packed = vec![0.0f32; winograd_3x3_packed_filter_len(out_c, in_c)];
+            prepack_winograd_3x3_filter(&raw, out_c, in_c, &mut packed);
+            ConvWeight::Winograd3x3(packed)
+        } else {
+            ConvWeight::Unpacked(raw)
+        };
         Ok(Self {
             in_c,
             out_c,
@@ -120,6 +141,62 @@ impl ConvLayer {
         }
     }
 
+    fn forward_into(
+        &self,
+        input: &[f32],
+        in_h: usize,
+        in_w: usize,
+        act: EpilogueAct,
+        out: &mut Vec<f32>,
+        scratch: &mut Vec<f32>,
+    ) -> (usize, usize) {
+        let p = self.params(in_h, in_w);
+        let (oh, ow) = p.out_hw();
+        let need = self.out_c * oh * ow;
+        out.resize(need, 0.0);
+        match &self.weight {
+            ConvWeight::Pointwise1x1(pw) => {
+                conv2d_1x1_prepacked_fused(
+                    input,
+                    pw,
+                    Some(&self.bias),
+                    self.in_c,
+                    self.out_c,
+                    oh * ow,
+                    act,
+                    &mut out[..need],
+                    scratch,
+                );
+            }
+            ConvWeight::Winograd3x3(pw) => {
+                conv2d_winograd_3x3_prepacked(
+                    input,
+                    pw,
+                    Some(&self.bias),
+                    self.in_c,
+                    self.out_c,
+                    in_h,
+                    in_w,
+                    act,
+                    &mut out[..need],
+                    scratch,
+                );
+            }
+            ConvWeight::Unpacked(w) => {
+                conv2d_f32_fused(
+                    input,
+                    w,
+                    Some(&self.bias),
+                    p,
+                    act,
+                    &mut out[..need],
+                    scratch,
+                );
+            }
+        }
+        (oh, ow)
+    }
+
     fn forward_silu_into(
         &self,
         input: &[f32],
@@ -128,20 +205,7 @@ impl ConvLayer {
         out: &mut Vec<f32>,
         scratch: &mut Vec<f32>,
     ) -> (usize, usize) {
-        let p = self.params(in_h, in_w);
-        let (oh, ow) = p.out_hw();
-        let need = self.out_c * oh * ow;
-        out.resize(need, 0.0);
-        conv2d_f32_fused(
-            input,
-            &self.weight,
-            Some(&self.bias),
-            p,
-            EpilogueAct::Silu,
-            &mut out[..need],
-            scratch,
-        );
-        (oh, ow)
+        self.forward_into(input, in_h, in_w, EpilogueAct::Silu, out, scratch)
     }
 
     fn forward_raw_into(
@@ -152,19 +216,7 @@ impl ConvLayer {
         out: &mut Vec<f32>,
         scratch: &mut Vec<f32>,
     ) -> (usize, usize) {
-        let p = self.params(in_h, in_w);
-        let (oh, ow) = p.out_hw();
-        let need = self.out_c * oh * ow;
-        out.resize(need, 0.0);
-        conv2d_f32(
-            input,
-            &self.weight,
-            Some(&self.bias),
-            p,
-            &mut out[..need],
-            scratch,
-        );
-        (oh, ow)
+        self.forward_into(input, in_h, in_w, EpilogueAct::None, out, scratch)
     }
 }
 

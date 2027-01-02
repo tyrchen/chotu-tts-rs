@@ -3,6 +3,7 @@ import { useCallback, useEffect, useRef, useState } from "react";
 import { selectWasmVariant } from "../../../../crates/tensa-zoo-rt/web/index";
 import { TelemetryChip } from "../../components/TelemetryCard";
 import { usePrefs } from "../../i18n";
+import { loadStudioModelBytes } from "../../lib/modelLoader";
 import type { PluginWorkspaceProps } from "../types";
 
 interface WasmTinyStoriesHandle {
@@ -116,11 +117,12 @@ export function TinyStoriesWorkspace(_props: PluginWorkspaceProps) {
         );
         const mod = (await import(/* @vite-ignore */ jsUrl)) as WasmTinyStoriesModule;
         await mod.default({ module_or_path: wasmUrl });
-        const res = await fetch("./models/tinystories_33m_q4.tllm");
-        if (!res.ok) {
-          throw new Error(`HTTP ${res.status} loading tinystories_33m_q4.tllm`);
-        }
-        const bytes = new Uint8Array(await res.arrayBuffer());
+        const { bytes } = await loadStudioModelBytes("./models/tinystories_33m_q4.tllm", {
+          label: "TinyStories-33M Q4",
+          onStatus: (msg) => {
+            if (!cancelled) setStatusMsg(msg);
+          },
+        });
         if (cancelled) return;
         const handle = new mod.WasmTinyStories(bytes);
         engineRef.current = handle;

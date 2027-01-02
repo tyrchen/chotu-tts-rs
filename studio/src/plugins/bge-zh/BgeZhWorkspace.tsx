@@ -3,6 +3,7 @@ import { useCallback, useEffect, useRef, useState } from "react";
 import { selectWasmVariant } from "../../../../crates/tensa-zoo-rt/web/index";
 import { TelemetryChip } from "../../components/TelemetryCard";
 import { usePrefs } from "../../i18n";
+import { loadStudioModelBytes } from "../../lib/modelLoader";
 import type { PluginWorkspaceProps } from "../types";
 
 interface WasmBgeZhHandle {
@@ -75,9 +76,12 @@ export function BgeZhWorkspace(_props: PluginWorkspaceProps) {
         );
         const mod = (await import(/* @vite-ignore */ jsUrl)) as WasmBgeModule;
         await mod.default({ module_or_path: wasmUrl });
-        const res = await fetch("./models/bge_small_zh_v15_q4.bge");
-        if (!res.ok) throw new Error(`HTTP ${res.status} loading bge_small_zh_v15_q4.bge`);
-        const bytes = new Uint8Array(await res.arrayBuffer());
+        const { bytes } = await loadStudioModelBytes("./models/bge_small_zh_v15_q4.bge", {
+          label: "BGE-Small-ZH Q4",
+          onStatus: (msg) => {
+            if (!cancelled) setStatusMsg(msg);
+          },
+        });
         if (cancelled) return;
         const handle = new mod.WasmBgeZh(bytes);
         modRef.current = mod;

@@ -43,6 +43,6 @@ export const realesrganPlugin: ZooModelPlugin = {
     },
   ],
   trainCommand:
-    "uv run --with numpy --with safetensors models/realesrgan/tools/convert_realesrgan.py model.safetensors studio/public/models/realesrgan_general_x4v3_i8.esr --verify",
+    "curl -fsSL https://huggingface.co/mlpupil/tensa-zoo-models/resolve/main/realesrgan_general_x4v3_i8.esr -o studio/public/models/realesrgan_general_x4v3_i8.esr",
   Component: RealEsrganWorkspace,
 };

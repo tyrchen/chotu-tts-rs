@@ -1,4 +1,4 @@
-.PHONY: check check-chotu check-tinyasr check-vad check-train test clippy fmt \
+.PHONY: check check-chotu check-tinyasr check-vad check-train check-release pack-inspect test clippy fmt \
 	build-wasm build-asr-wasm build-vad-wasm build-bge-wasm build-modnet-wasm \
 	build-gtcrn-wasm build-smart-turn-wasm build-yolox-wasm build-depth-wasm \
 	build-tinyclip-wasm build-chronos-wasm build-mobilesam-wasm build-ppocr-wasm \
@@ -6,7 +6,7 @@
 	build-rtmpose-wasm build-ced-wasm build-snac-wasm build-minilm-wasm build-ettin-wasm \
 	build-openwakeword-wasm \
 	build-all-wasm build-rt-web build-all-web build-studio studio studio-dev demo demo-tinyasr \
-	pack-lexicon fetch-weights publish-crate
+	pack-lexicon fetch-weights fetch-all-weights publish-crate
 
 WASM_BINDGEN ?= wasm-bindgen
 STUDIO_VENDOR := studio/public/vendor
@@ -198,12 +198,45 @@ check-train:
 pack-lexicon:
 	bun models/chotu-tts/web/scripts/pack-lexicon.ts
 
+HF_MODELS_BASE ?= https://huggingface.co/mlpupil/tensa-zoo-models/resolve/main
+ALL_HF_MODEL_FILES := \
+	bge_small_zh_v15_q4.bge \
+	campplus_voxceleb_i8.camp \
+	ced_tiny_q4.ced \
+	chronos_bolt_tiny_q4.cbolt \
+	depth_anything_v2_small_q4.dpt \
+	ettin_encoder_17m_q4.ettin \
+	gtcrn_fp16.gtcrn \
+	minilm_l6_reranker_q4.rerank \
+	mobilesam_q4.msam \
+	modnet_i8.mnet \
+	pp_ocrv5_mobile_i8.pocr \
+	realesrgan_general_x4v3_i8.esr \
+	rtmpose_t_i8.rpose \
+	silero_vad_v5_fp16.svad \
+	silero_vad_v5_i8.svad \
+	smart_turn_v3_q4.sturn \
+	snac_24khz_i8.snac \
+	tinyasr_zh_rvq3b.tzf.gz \
+	tinyasr_zh_mixed23b.tzf.gz \
+	tinyclip_vit8m_q4.tclip \
+	tinystories_33m_q4.tllm \
+	yolox_nano_i8.yolox \
+	yunet_2023mar_fp16.ynet
+
 fetch-weights:
 	mkdir -p $(STUDIO_MODELS)
 	curl -fsSL https://huggingface.co/mlpupil/chotu-v03-bilingual-ckpt/resolve/main/wasm/chotu_v0_3_stream_i8.ctts \
 		-o $(STUDIO_MODELS)/chotu_v0_3_stream_i8.ctts
 	curl -fsSL https://huggingface.co/mlpupil/chotu-v03-bilingual-ckpt/resolve/main/wasm/chotu_v0_3_stream_fp32.ctts \
 		-o $(STUDIO_MODELS)/chotu_v0_3_stream_fp32.ctts
+
+fetch-all-weights: fetch-weights
+	mkdir -p $(STUDIO_MODELS)
+	@set -e; for f in $(ALL_HF_MODEL_FILES); do \
+		echo "Fetching $$f..."; \
+		curl -fsSL "$(HF_MODELS_BASE)/$$f" -o "$(STUDIO_MODELS)/$$f"; \
+	done
 
 studio: build-all-wasm build-studio
 	bun studio/serve.ts
@@ -220,3 +253,14 @@ check: fmt clippy build-all-web build-studio test
 publish-crate:
 	cargo publish -p tensa-zoo-rt
 	cargo publish -p chotu-tts-core
+
+check-release:
+	cargo package --allow-dirty -p tensa-zoo-rt
+	cargo test -p tensa-zoo-pack
+
+pack-inspect:
+	@if [ -z "$(FILE)" ]; then \
+		echo "Usage: make pack-inspect FILE=path/to/model.tzf"; \
+		exit 1; \
+	fi
+	cargo run --release -p tensa-zoo-pack -- inspect "$(FILE)"

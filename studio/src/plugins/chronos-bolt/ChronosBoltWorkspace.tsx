@@ -3,6 +3,7 @@ import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { selectWasmVariant } from "../../../../crates/tensa-zoo-rt/web/index";
 import { TelemetryChip } from "../../components/TelemetryCard";
 import { usePrefs } from "../../i18n";
+import { loadStudioModelBytes } from "../../lib/modelLoader";
 import type { PluginWorkspaceProps } from "../types";
 
 interface WasmChronosBoltHandle {
@@ -121,11 +122,12 @@ export function ChronosBoltWorkspace(_props: PluginWorkspaceProps) {
         );
         const mod = (await import(/* @vite-ignore */ jsUrl)) as WasmChronosBoltModule;
         await mod.default({ module_or_path: wasmUrl });
-        const res = await fetch("./models/chronos_bolt_tiny_q4.cbolt");
-        if (!res.ok) {
-          throw new Error(`HTTP ${res.status} loading chronos_bolt_tiny_q4.cbolt`);
-        }
-        const bytes = new Uint8Array(await res.arrayBuffer());
+        const { bytes } = await loadStudioModelBytes("./models/chronos_bolt_tiny_q4.cbolt", {
+          label: "Chronos-Bolt-Tiny Q4",
+          onStatus: (msg) => {
+            if (!cancelled) setStatusMsg(msg);
+          },
+        });
         if (cancelled) return;
         const handle = new mod.WasmChronosBolt(bytes);
         engineRef.current = handle;

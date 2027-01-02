@@ -13,6 +13,7 @@ import { useCallback, useEffect, useRef, useState } from "react";
 import { TelemetryChip, WaveformCanvas } from "../../components/TelemetryCard";
 import { usePrefs } from "../../i18n";
 import { computeRms, decodeAudioBlobTo16k, encodeWav } from "../../lib/audio";
+import { loadStudioModelBytes } from "../../lib/modelLoader";
 import type { PluginWorkspaceProps } from "../types";
 
 interface WasmGtcrnHandle {
@@ -190,9 +191,12 @@ export function GtcrnWorkspace(_props: PluginWorkspaceProps) {
         const wasmUrl = new URL("./vendor/gtcrn_core_bg.wasm", window.location.href).href;
         const mod = (await import(/* @vite-ignore */ jsUrl)) as WasmGtcrnModule;
         await mod.default({ module_or_path: wasmUrl });
-        const res = await fetch(MODEL_URL);
-        if (!res.ok) throw new Error(`HTTP ${res.status} fetching ${MODEL_URL}`);
-        const bytes = new Uint8Array(await res.arrayBuffer());
+        const { bytes } = await loadStudioModelBytes(MODEL_URL, {
+          label: "GTCRN FP16",
+          onStatus: (msg) => {
+            if (!cancelled) setStatusMsg(msg);
+          },
+        });
         if (cancelled) return;
         const handle = new mod.WasmGtcrn(bytes);
         engineRef.current = handle;

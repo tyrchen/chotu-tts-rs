@@ -11,18 +11,19 @@ permissions:
 
 jobs:
   release:
-    name: Build 64 KB WASM & Publish chotu-tts-web
+    name: Build 22 WASM Engines, Verify Crates & Publish Release
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
 
-      - name: Verify tag matches package.json version
+      - name: Verify tag matches Cargo workspace and package.json versions
         run: |
           TAG_VER="${GITHUB_REF_NAME#v}"
           PKG_VER=$(node -p "require('./models/chotu-tts/web/package.json').version")
-          echo "Tag version: ${TAG_VER} | package.json version: ${PKG_VER}"
-          if [ "${TAG_VER}" != "${PKG_VER}" ]; then
-            echo "::error::Tag version (${TAG_VER}) does not match models/chotu-tts/web/package.json (${PKG_VER})"
+          CARGO_VER=$(node -e "const fs = require('fs'); const m = fs.readFileSync('Cargo.toml', 'utf8').match(/\[workspace\.package\][\s\S]*?^version\s*=\s*\"([^\"]+)\"/m); if (!m) process.exit(1); console.log(m[1]);")
+          echo "Tag version: ${TAG_VER} | Cargo workspace: ${CARGO_VER} | chotu-tts-web: ${PKG_VER}"
+          if [ "${TAG_VER}" != "${PKG_VER}" ] || [ "${TAG_VER}" != "${CARGO_VER}" ]; then
+            echo "::error::Version mismatch: tag=${TAG_VER}, Cargo.toml=${CARGO_VER}, models/chotu-tts/web/package.json=${PKG_VER}"
             exit 1
           fi
 
@@ -55,10 +56,35 @@ jobs:
           wasm-bindgen --version
           wasm-opt --version
 
-      - name: Run Rust tests & build 64 KB wasm32+simd128 runtime
+      - name: Run Rust tests & verify tensa-zoo-rt crates.io package
         run: |
           cargo test --workspace
-          make build-wasm
+          cargo package --locked -p tensa-zoo-rt
+
+      - name: Build all 22 pure-Rust wasm32+simd128 (+ relaxed-simd) engines
+        run: make build-all-wasm
+
+      - name: Bundle all WASM + JS artifacts & generate SHA256SUMS.txt
+        run: |
+          ARCHIVE="tensa-zoo-${GITHUB_REF_NAME}-wasm.tar.gz"
+          (
+            cd studio/public/vendor
+            shopt -s nullglob
+            files=(*_core*.wasm *_core*.js)
+            if [ "${#files[@]}" -eq 0 ]; then
+              echo "::error::No WASM/JS artifacts found in studio/public/vendor"
+              exit 1
+            fi
+            mapfile -t sorted < <(printf '%s\n' "${files[@]}" | sort)
+            echo "Bundling ${#sorted[@]} WASM/JS artifacts into ${ARCHIVE}"
+            tar -czf "../../../${ARCHIVE}" "${sorted[@]}"
+          )
+          {
+            sha256sum "${ARCHIVE}"
+            (cd models/chotu-tts/web/wasm && sha256sum chotu_tts_core_bg.wasm chotu_tts_core.js)
+          } > SHA256SUMS.txt
+          ls -lh "${ARCHIVE}" SHA256SUMS.txt
+          cat SHA256SUMS.txt
 
       - name: Build, test, and inspect chotu-tts-web npm package
         working-directory: models/chotu-tts/web
@@ -90,6 +116,8 @@ jobs:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
           gh release create "${GITHUB_REF_NAME}" \
+            "tensa-zoo-${GITHUB_REF_NAME}-wasm.tar.gz" \
+            SHA256SUMS.txt \
             models/chotu-tts/web/wasm/chotu_tts_core_bg.wasm \
             models/chotu-tts/web/wasm/chotu_tts_core.js \
             --title "tensa-zoo ${GITHUB_REF_NAME}" \

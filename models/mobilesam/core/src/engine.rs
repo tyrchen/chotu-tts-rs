@@ -6,7 +6,9 @@ use core::f32::consts::TAU;
 use tensa_zoo_rt::BinaryReader;
 use tensa_zoo_rt::attn::{MhaSdpaParams, sdpa_mha_strided_f32};
 use tensa_zoo_rt::conv::{
-    Conv2dParams, ConvTranspose2dParams, conv_transpose_2d_f32, conv2d_f32, conv2d_f32_fused,
+    Conv2dParams, ConvTranspose2dParams, conv_transpose_2d_f32, conv2d_1x1_prepacked_fused,
+    conv2d_f32_fused, conv2d_winograd_3x3_prepacked, prepack_conv2d_1x1_weight,
+    prepack_winograd_3x3_filter, winograd_3x3_packed_filter_len,
 };
 use tensa_zoo_rt::math::sin_cos_fast;
 use tensa_zoo_rt::norm::{layer_norm_2d_chw_inplace, layer_norm_inplace};
@@ -15,7 +17,7 @@ use tensa_zoo_rt::quant::{
     linear_q8_per_channel_batch_with_scratch, prepare_q4_activations_i8,
 };
 use tensa_zoo_rt::simd::{
-    EpilogueAct, add_slice_f32, gelu_exact_inplace, relu_inplace, sigmoid_inplace,
+    EpilogueAct, add_slice_f32, gelu_exact_inplace, packed_rhs_len, relu_inplace, sigmoid_inplace,
 };
 use tensa_zoo_rt::vision::{
     ResizeMode, bilinear_resize_2d_f32, window_partition_2d_f32, window_unpartition_2d_f32,
@@ -289,6 +291,13 @@ impl LayerNormParams {
 }
 
 #[derive(Debug, Clone)]
+enum ConvWeight {
+    Unpacked(Vec<f32>),
+    Pointwise1x1(Vec<f32>),
+    Winograd3x3(Vec<f32>),
+}
+
+#[derive(Debug, Clone)]
 struct ConvLayer {
     in_c: usize,
     out_c: usize,
@@ -296,7 +305,7 @@ struct ConvLayer {
     stride: usize,
     pad: usize,
     groups: usize,
-    weight: Vec<f32>,
+    weight: ConvWeight,
     bias: Option<Vec<f32>>,
 }
 
@@ -320,11 +329,22 @@ impl ConvLayer {
             .checked_mul(k)
             .and_then(|v| v.checked_mul(k))
             .ok_or("msam: conv weight dims overflow")?;
-        let weight = read_conv_matrix(r, prec, out_c, cols)?;
+        let raw = read_conv_matrix(r, prec, out_c, cols)?;
         let bias = if has_bias {
             Some(r.vec_f32(out_c)?)
         } else {
             None
+        };
+        let weight = if groups == 1 && k == 1 && stride == 1 && pad == 0 {
+            let mut packed = vec![0.0f32; packed_rhs_len(out_c, in_c)];
+            prepack_conv2d_1x1_weight(&raw, out_c, in_c, &mut packed);
+            ConvWeight::Pointwise1x1(packed)
+        } else if groups == 1 && k == 3 && stride == 1 && pad == 1 && in_c >= 8 && out_c >= 8 {
+            let mut packed = vec![0.0f32; winograd_3x3_packed_filter_len(out_c, in_c)];
+            prepack_winograd_3x3_filter(&raw, out_c, in_c, &mut packed);
+            ConvWeight::Winograd3x3(packed)
+        } else {
+            ConvWeight::Unpacked(raw)
         };
         Ok(Self {
             in_c,
@@ -363,25 +383,37 @@ impl ConvLayer {
         };
         let (oh, ow) = p.out_hw();
         let mut out = vec![0.0f32; self.out_c * oh * ow];
-        if act == EpilogueAct::None {
-            conv2d_f32(
-                input,
-                &self.weight,
-                self.bias.as_deref(),
-                p,
-                &mut out,
-                scratch,
-            );
-        } else {
-            conv2d_f32_fused(
-                input,
-                &self.weight,
-                self.bias.as_deref(),
-                p,
-                act,
-                &mut out,
-                scratch,
-            );
+        match &self.weight {
+            ConvWeight::Pointwise1x1(pw) => {
+                conv2d_1x1_prepacked_fused(
+                    input,
+                    pw,
+                    self.bias.as_deref(),
+                    self.in_c,
+                    self.out_c,
+                    oh * ow,
+                    act,
+                    &mut out,
+                    scratch,
+                );
+            }
+            ConvWeight::Winograd3x3(pw) => {
+                conv2d_winograd_3x3_prepacked(
+                    input,
+                    pw,
+                    self.bias.as_deref(),
+                    self.in_c,
+                    self.out_c,
+                    in_h,
+                    in_w,
+                    act,
+                    &mut out,
+                    scratch,
+                );
+            }
+            ConvWeight::Unpacked(w) => {
+                conv2d_f32_fused(input, w, self.bias.as_deref(), p, act, &mut out, scratch);
+            }
         }
         (out, oh, ow)
     }
