@@ -46,7 +46,7 @@ WASM_BUILD_SPECS := \
 ALL_WASM_TARGETS := $(foreach s,$(WASM_BUILD_SPECS),$(word 1,$(subst :, ,$(s))))
 
 .PHONY: check check-chotu check-tinyasr check-vad check-glossa check-glossa-cli check-train check-native-ffi check-release \
-	pack-inspect test clippy fmt build-all-wasm build-chotu-wasm build-tinyasr-wasm build-silero-wasm \
+	pack-inspect test test-browser clippy fmt build-all-wasm build-chotu-wasm build-tinyasr-wasm build-silero-wasm \
 	$(ALL_WASM_TARGETS) build-rt-web build-all-web build-studio studio studio-dev demo demo-tinyasr \
 	build-glossa-extension check-glossa-extension package-glossa-extension install-glossa \
 	pack-lexicon fetch-weights fetch-all-weights publish-crate pack-npm-dry-run
@@ -123,6 +123,9 @@ test:
 		echo "bun test: models/$$m/web"; \
 		(cd models/$$m/web && bun test); \
 	done
+
+test-browser:
+	bun studio/tests/browser-e2e.ts
 
 build-rt-web:
 	cd crates/tensa-zoo-rt/web && bun install

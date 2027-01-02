@@ -1,0 +1,32 @@
+[package]
+name = "tensa-zoo-cli"
+description = "Unified pure-Rust, zero-third-party-dependency edge AI CLI (tz) for local ASR, PII redaction, translation, OCR, embeddings, and streaming LLM chat"
+version.workspace = true
+authors.workspace = true
+edition.workspace = true
+license-file.workspace = true
+readme = "README.md"
+repository.workspace = true
+homepage.workspace = true
+rust-version.workspace = true
+keywords = ["tensa", "edge-ai", "cli", "asr", "llm"]
+categories = ["command-line-utilities", "science"]
+
+[[bin]]
+name = "tz"
+path = "src/main.rs"
+
+[dependencies]
+bge-zh-core = { path = "../../models/bge-zh/core" }
+glossa-core = { path = "../../models/glossa/core" }
+moonshine-tiny-core = { path = "../../models/moonshine-tiny/core" }
+openmed-pii-core = { path = "../../models/openmed-pii/core" }
+opus-mt-core = { path = "../../models/opus-mt/core" }
+pp-ocrv5-core = { path = "../../models/pp-ocrv5/core" }
+smollm2-core = { path = "../../models/smollm2/core" }
+tensa-zoo-pack = { path = "../tensa-zoo-pack" }
+tensa-zoo-rt = { path = "../tensa-zoo-rt" }
+tinyasr-core = { path = "../../models/tinyasr/core" }
+
+[lints]
+workspace = true
