@@ -9,7 +9,10 @@ import {
   User,
 } from "lucide-react";
 import { type PointerEvent, useCallback, useEffect, useRef, useState } from "react";
-import { selectWasmVariant } from "../../../../crates/tensa-zoo-rt/web/index";
+import {
+  WebGpuRealEsrganEngine,
+  selectWasmVariant,
+} from "../../../../crates/tensa-zoo-rt/web/index";
 import { TelemetryChip } from "../../components/TelemetryCard";
 import { usePrefs } from "../../i18n";
 import { loadStudioModelBytes } from "../../lib/modelLoader";
@@ -257,6 +260,9 @@ export function RealEsrganWorkspace(_props: PluginWorkspaceProps) {
   const [splitPct, setSplitPct] = useState(50);
   const [isBusy, setIsBusy] = useState(false);
   const [hasOutput, setHasOutput] = useState(false);
+  const [activeBackend, setActiveBackend] = useState<
+    "WebGPU" | "WASM Relaxed-SIMD" | "WASM SIMD128" | null
+  >(null);
   const [metrics, setMetrics] = useState({
     latency: "—",
     dims: "64×64 → 256×256",
@@ -266,6 +272,8 @@ export function RealEsrganWorkspace(_props: PluginWorkspaceProps) {
   });
 
   const engineRef = useRef<WasmRealEsrganHandle | null>(null);
+  const webgpuRef = useRef<WebGpuRealEsrganEngine | null>(null);
+  const mountedRef = useRef(true);
   const lrCanvasRef = useRef<HTMLCanvasElement | null>(null);
   const beforeCanvasRef = useRef<HTMLCanvasElement | null>(null);
   const afterCanvasRef = useRef<HTMLCanvasElement | null>(null);
@@ -300,11 +308,12 @@ export function RealEsrganWorkspace(_props: PluginWorkspaceProps) {
   }, [baselineMode, hasOutput, renderBeforeCanvas]);
 
   const runUpscaleFromLrCanvas = useCallback(
-    (w: number, h: number) => {
+    async (w: number, h: number) => {
+      const gpu = webgpuRef.current;
       const engine = engineRef.current;
       const lr = lrCanvasRef.current;
       const after = afterCanvasRef.current;
-      if (!engine || !lr || !after) return;
+      if ((!gpu && !engine) || !lr || !after) return;
 
       const lrCtx = lr.getContext("2d");
       if (!lrCtx) return;
@@ -316,10 +325,20 @@ export function RealEsrganWorkspace(_props: PluginWorkspaceProps) {
       );
 
       const t0 = performance.now();
-      const outRgba = engine.upscale_rgba(rgba, w, h);
+      let outRgba: Uint8Array;
+      let scale: number;
+      if (gpu) {
+        outRgba = await gpu.upscaleRgba(rgba, w, h);
+        scale = gpu.scale;
+      } else if (engine) {
+        outRgba = engine.upscale_rgba(rgba, w, h);
+        scale = engine.upscale_factor();
+      } else {
+        return;
+      }
+      if (!mountedRef.current) return;
       const elapsedMs = performance.now() - t0;
 
-      const scale = engine.upscale_factor();
       const ow = w * scale;
       const oh = h * scale;
       lastLrRef.current = { w, h };
@@ -347,19 +366,21 @@ export function RealEsrganWorkspace(_props: PluginWorkspaceProps) {
   const runSample = useCallback(
     (kind: SampleKind) => {
       const lr = lrCanvasRef.current;
-      if (!lr || !engineRef.current) return;
+      if (!lr || (!webgpuRef.current && !engineRef.current)) return;
       setActiveSample(kind);
       const { w, h } = drawSampleScene(lr, kind);
       setIsBusy(true);
       setTimeout(() => {
-        runUpscaleFromLrCanvas(w, h);
-        setIsBusy(false);
+        void runUpscaleFromLrCanvas(w, h).finally(() => {
+          if (mountedRef.current) setIsBusy(false);
+        });
       }, 12);
     },
     [runUpscaleFromLrCanvas],
   );
 
   useEffect(() => {
+    mountedRef.current = true;
     let cancelled = false;
     (async () => {
       try {
@@ -372,34 +393,53 @@ export function RealEsrganWorkspace(_props: PluginWorkspaceProps) {
         });
         if (cancelled) return;
 
-        const jsUrl = new URL("./vendor/realesrgan_core.js", window.location.href).href;
-        const { target: wasmUrl } = selectWasmVariant(
-          new URL("./vendor/realesrgan_core_bg.wasm", window.location.href).href,
-          new URL("./vendor/realesrgan_core_relaxed_bg.wasm", window.location.href).href,
-        );
-        const mod = (await import(/* @vite-ignore */ jsUrl)) as WasmRealEsrganModule;
-        await mod.default({ module_or_path: wasmUrl });
-        if (cancelled) return;
+        // Tier 1: Lean zero-dependency WebGPU Compute (34-layer single-submit SRVGGNetCompact)
+        const gpu = await WebGpuRealEsrganEngine.create(bytes);
+        if (cancelled) {
+          gpu?.dispose();
+          return;
+        }
+        if (gpu) {
+          webgpuRef.current = gpu;
+          const loadMs = performance.now() - t0;
+          setActiveBackend("WebGPU");
+          setMetrics((m) => ({
+            ...m,
+            loadMs: `${loadMs.toFixed(0)} ms`,
+            backend: "WebGPU",
+          }));
+          setStatus("ready");
+          setStatusMsg("Ready · 1.23 MiB INT8 .esr · WebGPU Compute (34-layer WGSL ping-pong)");
+        } else {
+          // Tier 2/3: WASM Relaxed-SIMD Winograd -> Baseline SIMD128
+          const jsUrl = new URL("./vendor/realesrgan_core.js", window.location.href).href;
+          const { target: wasmUrl } = selectWasmVariant(
+            new URL("./vendor/realesrgan_core_bg.wasm", window.location.href).href,
+            new URL("./vendor/realesrgan_core_relaxed_bg.wasm", window.location.href).href,
+          );
+          const mod = (await import(/* @vite-ignore */ jsUrl)) as WasmRealEsrganModule;
+          await mod.default({ module_or_path: wasmUrl });
+          if (cancelled) return;
 
-        const handle = new mod.WasmRealEsrgan(bytes);
-        engineRef.current = handle;
-        const caps = JSON.parse(mod.WasmRealEsrgan.capabilities_json()) as {
-          simd128?: boolean;
-          relaxedSimd?: boolean;
-        };
-        const tierLabel = caps.relaxedSimd
-          ? "Relaxed-SIMD FMA"
-          : caps.simd128
-            ? "WASM SIMD128"
-            : "WASM Scalar";
-        const loadMs = performance.now() - t0;
-        setMetrics((m) => ({
-          ...m,
-          loadMs: `${loadMs.toFixed(0)} ms`,
-          backend: tierLabel,
-        }));
-        setStatus("ready");
-        setStatusMsg(`Ready · 1.23 MiB INT8 .esr · Winograd F(2×2, 3×3) · ${tierLabel}`);
+          const handle = new mod.WasmRealEsrgan(bytes);
+          engineRef.current = handle;
+          const caps = JSON.parse(mod.WasmRealEsrgan.capabilities_json()) as {
+            simd128?: boolean;
+            relaxedSimd?: boolean;
+          };
+          const badge: "WASM Relaxed-SIMD" | "WASM SIMD128" = caps.relaxedSimd
+            ? "WASM Relaxed-SIMD"
+            : "WASM SIMD128";
+          const loadMs = performance.now() - t0;
+          setActiveBackend(badge);
+          setMetrics((m) => ({
+            ...m,
+            loadMs: `${loadMs.toFixed(0)} ms`,
+            backend: badge,
+          }));
+          setStatus("ready");
+          setStatusMsg(`Ready · 1.23 MiB INT8 .esr · Winograd F(2×2, 3×3) · ${badge}`);
+        }
 
         // Auto-run default 64x64 pixel-art scene immediately
         const lr = lrCanvasRef.current;
@@ -408,8 +448,9 @@ export function RealEsrganWorkspace(_props: PluginWorkspaceProps) {
           setIsBusy(true);
           setTimeout(() => {
             if (!cancelled) {
-              runUpscaleFromLrCanvas(w, h);
-              setIsBusy(false);
+              void runUpscaleFromLrCanvas(w, h).finally(() => {
+                if (!cancelled) setIsBusy(false);
+              });
             }
           }, 16);
         }
@@ -421,7 +462,10 @@ export function RealEsrganWorkspace(_props: PluginWorkspaceProps) {
       }
     })();
     return () => {
+      mountedRef.current = false;
       cancelled = true;
+      webgpuRef.current?.dispose();
+      webgpuRef.current = null;
       engineRef.current?.free();
       engineRef.current = null;
     };
@@ -429,7 +473,7 @@ export function RealEsrganWorkspace(_props: PluginWorkspaceProps) {
 
   const handleUpload = useCallback(
     (file: File) => {
-      if (!engineRef.current) return;
+      if (!webgpuRef.current && !engineRef.current) return;
       const img = new Image();
       const url = URL.createObjectURL(file);
       img.onload = () => {
@@ -450,8 +494,9 @@ export function RealEsrganWorkspace(_props: PluginWorkspaceProps) {
         URL.revokeObjectURL(url);
         setIsBusy(true);
         setTimeout(() => {
-          runUpscaleFromLrCanvas(w, h);
-          setIsBusy(false);
+          void runUpscaleFromLrCanvas(w, h).finally(() => {
+            if (mountedRef.current) setIsBusy(false);
+          });
         }, 12);
       };
       img.src = url;
@@ -507,12 +552,27 @@ export function RealEsrganWorkspace(_props: PluginWorkspaceProps) {
           <div className="flex items-center gap-2.5">
             <Sparkles className="h-5 w-5 text-accent" />
             <div>
-              <h2 className="text-base font-semibold text-ink">
-                {t({
-                  en: "Real-ESRGAN General x4v3 · Local 4× Super-Resolution",
-                  zh: "Real-ESRGAN General x4v3 · 浏览器纯本地 4× 超分辨率",
-                })}
-              </h2>
+              <div className="flex flex-wrap items-center gap-2">
+                <h2 className="text-base font-semibold text-ink">
+                  {t({
+                    en: "Real-ESRGAN General x4v3 · Local 4× Super-Resolution",
+                    zh: "Real-ESRGAN General x4v3 · 浏览器纯本地 4× 超分辨率",
+                  })}
+                </h2>
+                {activeBackend && (
+                  <span
+                    className={`inline-flex items-center rounded-full px-2.5 py-0.5 font-mono text-[11px] font-semibold ${
+                      activeBackend === "WebGPU"
+                        ? "bg-emerald-500/15 text-emerald-600 ring-1 ring-emerald-500/30 dark:text-emerald-400"
+                        : activeBackend === "WASM Relaxed-SIMD"
+                          ? "bg-accent/15 text-accent ring-1 ring-accent/30"
+                          : "bg-surface-soft text-ink-muted ring-1 ring-hairline"
+                    }`}
+                  >
+                    {activeBackend}
+                  </span>
+                )}
+              </div>
               <p className="text-xs text-ink-muted">{statusMsg}</p>
             </div>
           </div>
@@ -607,7 +667,7 @@ export function RealEsrganWorkspace(_props: PluginWorkspaceProps) {
           />
           <TelemetryChip label={t({ en: "Scale", zh: "倍率" })} value={metrics.scale} />
           <TelemetryChip
-            label={t({ en: "SIMD Backend", zh: "SIMD 后端" })}
+            label={t({ en: "Active Backend", zh: "推理后端" })}
             value={metrics.backend}
             accent="metal"
           />

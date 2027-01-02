@@ -253,6 +253,105 @@ describe("Real-ESRGAN General x4v3 binary & WASM SIMD128", () => {
     expect(alphaRes.rgba[3]).toBe(0);
     expect(alphaRes.rgba[alphaRes.rgba.length - 1]).toBe(255);
 
+    // Unified async API matches synchronous WASM output bit-for-bit
+    const asyncRes = await upscaler.upscaleRgbaAsync(smallAlpha, 8, 8);
+    expect(asyncRes.backend).toBe(upscaler.backend);
+    expect(asyncRes.rgba).toEqual(alphaRes.rgba);
+
+    // Explicit "webgpu" preference rejects cleanly when navigator.gpu is absent
+    if (typeof navigator === "undefined" || !("gpu" in navigator)) {
+      await expect(
+        RealEsrganUpscaler.create({
+          preferredBackend: "webgpu",
+          modelBytes: new Uint8Array(readFileSync(I8_MODEL)),
+        }),
+      ).rejects.toThrow(/WebGPU/);
+    }
+
     upscaler.dispose();
+  });
+
+  it("supports preferredBackend auto/wasm fallback and rejects explicit webgpu when unavailable", async () => {
+    if (!existsSync(WASM_PATH)) {
+      return;
+    }
+
+    // Build a minimal valid synthetic ESRG v1 Int8PerChannel binary (numFeat=4, numConv=0, upscale=4)
+    const numFeat = 4;
+    const upscale = 4;
+    const lastOutC = 3 * upscale * upscale;
+    const chunks: Uint8Array[] = [];
+    const pushU16 = (v: number) => {
+      const b = new Uint8Array(2);
+      new DataView(b.buffer).setUint16(0, v, true);
+      chunks.push(b);
+    };
+    const pushF32 = (v: number) => {
+      const b = new Uint8Array(4);
+      new DataView(b.buffer).setFloat32(0, v, true);
+      chunks.push(b);
+    };
+    chunks.push(new Uint8Array([0x45, 0x53, 0x52, 0x47]));
+    pushU16(1);
+    pushU16(2); // Int8PerChannel
+    pushU16(upscale);
+    pushU16(numFeat);
+    pushU16(0); // numConv
+    pushU16(0);
+    // firstConv: 3 -> 4 + PReLU
+    for (let i = 0; i < numFeat; i++) pushF32(1.0);
+    chunks.push(new Uint8Array(numFeat * 3 * 9));
+    for (let i = 0; i < numFeat; i++) pushF32(0.0);
+    for (let i = 0; i < numFeat; i++) pushF32(0.25);
+    // lastConv: 4 -> 48
+    for (let i = 0; i < lastOutC; i++) pushF32(1.0);
+    chunks.push(new Uint8Array(lastOutC * numFeat * 9));
+    for (let i = 0; i < lastOutC; i++) pushF32(0.0);
+    const totalLen = chunks.reduce((s, c) => s + c.byteLength, 0);
+    const syntheticEsr = new Uint8Array(totalLen);
+    let off = 0;
+    for (const c of chunks) {
+      syntheticEsr.set(c, off);
+      off += c.byteLength;
+    }
+
+    const wasmBytes = new Uint8Array(readFileSync(WASM_PATH));
+    const relaxedBytes = existsSync(RELAXED_WASM_PATH)
+      ? new Uint8Array(readFileSync(RELAXED_WASM_PATH))
+      : undefined;
+
+    const autoUpscaler = await RealEsrganUpscaler.create({
+      preferredBackend: "auto",
+      wasmUrl: wasmBytes,
+      relaxedWasmUrl: relaxedBytes,
+      modelBytes: syntheticEsr,
+    });
+    expect(["wasm-relaxed-simd", "wasm-simd128"]).toContain(autoUpscaler.backend);
+
+    const rgba = new Uint8Array(4 * 4 * 4).fill(120);
+    const syncRes = autoUpscaler.upscaleRgba(rgba, 4, 4);
+    const asyncRes = await autoUpscaler.upscaleRgbaAsync(rgba, 4, 4);
+    expect(asyncRes.width).toBe(16);
+    expect(asyncRes.height).toBe(16);
+    expect(asyncRes.rgba).toEqual(syncRes.rgba);
+    autoUpscaler.dispose();
+
+    const wasmOnly = await RealEsrganUpscaler.create({
+      preferredBackend: "wasm",
+      wasmUrl: wasmBytes,
+      relaxedWasmUrl: relaxedBytes,
+      modelBytes: syntheticEsr,
+    });
+    expect(["wasm-relaxed-simd", "wasm-simd128"]).toContain(wasmOnly.backend);
+    wasmOnly.dispose();
+
+    if (typeof navigator === "undefined" || !("gpu" in navigator)) {
+      await expect(
+        RealEsrganUpscaler.create({
+          preferredBackend: "webgpu",
+          modelBytes: syntheticEsr,
+        }),
+      ).rejects.toThrow(/WebGPU/);
+    }
   });
 });

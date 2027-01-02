@@ -1,4 +1,5 @@
 import {
+  WebGpuRealEsrganEngine,
   isRelaxedSimdEnabled,
   isSimdEnabled,
   mergeImageTilesRgba,
@@ -7,16 +8,19 @@ import {
   type ProcessedImageTile,
 } from "tensa-zoo-rt-web";
 
-export { isRelaxedSimdEnabled, isSimdEnabled };
+export { WebGpuRealEsrganEngine, isRelaxedSimdEnabled, isSimdEnabled };
 
 const DEFAULT_ASSET_BASE = "https://tyrchen.github.io/tensa-zoo";
 
 export type RealEsrganPrecision = "i8" | "fp16";
-export type ActiveRealEsrganBackend = "wasm-relaxed-simd" | "wasm-simd128";
+export type RealEsrganBackendPreference = "auto" | "webgpu" | "wasm";
+export type ActiveRealEsrganBackend = "webgpu" | "wasm-relaxed-simd" | "wasm-simd128";
 
 export interface RealEsrganOptions {
   /** Weight precision (`"i8"` = 1.23 MiB group-36 INT8, `"fp16"` = 2.32 MiB). */
   precision?: RealEsrganPrecision;
+  /** Execution backend preference (`"auto"` tries WebGPU -> Relaxed-SIMD -> SIMD128). */
+  preferredBackend?: RealEsrganBackendPreference;
   /** Pre-loaded `.esr` binary blob (skips `fetch`). */
   modelBytes?: Uint8Array | ArrayBuffer;
   /** Explicit URL to a `.esr` checkpoint. */
@@ -87,28 +91,34 @@ interface WasmRealEsrganModule {
 
 /**
  * High-level browser/Bun SDK for Real-ESRGAN General x4v3 (`SRVGGNetCompact`, 4× real-world
- * super-resolution) powered by pure-Rust WASM Winograd `F(2×2, 3×3)` (auto-selecting
- * `+relaxed-simd` FMA when supported).
+ * super-resolution) supporting tiered acceleration:
+ * WebGPU Compute (34-layer single-submit WGSL pipeline) -> WASM Relaxed-SIMD Winograd -> WASM SIMD128.
  */
 export class RealEsrganUpscaler {
-  private handle: WasmRealEsrganHandle;
+  private handle: WasmRealEsrganHandle | null;
+  private webgpuEngine: WebGpuRealEsrganEngine | null;
   public readonly scale: number;
   public readonly backend: ActiveRealEsrganBackend;
   public readonly capabilities: Record<string, unknown>;
 
   private constructor(
-    handle: WasmRealEsrganHandle,
+    handle: WasmRealEsrganHandle | null,
+    webgpuEngine: WebGpuRealEsrganEngine | null,
     scale: number,
     backend: ActiveRealEsrganBackend,
     capabilities: Record<string, unknown>,
   ) {
     this.handle = handle;
+    this.webgpuEngine = webgpuEngine;
     this.scale = scale;
     this.backend = backend;
     this.capabilities = capabilities;
   }
 
-  /** Loads `.esr` weights and initializes the WASM SIMD128 / Relaxed-SIMD upscaler. */
+  /**
+   * Loads `.esr` weights and initializes WebGPU (when `preferredBackend` is `"auto"` or
+   * `"webgpu"` and supported) or falls back cleanly to WASM Relaxed-SIMD / SIMD128.
+   */
   static async create(options: RealEsrganOptions = {}): Promise<RealEsrganUpscaler> {
     let bytes: Uint8Array;
     if (options.modelBytes) {
@@ -127,6 +137,22 @@ export class RealEsrganUpscaler {
       bytes = new Uint8Array(await res.arrayBuffer());
     }
 
+    const pref = options.preferredBackend ?? "auto";
+    if (pref === "auto" || pref === "webgpu") {
+      const gpu = await WebGpuRealEsrganEngine.create(bytes);
+      if (gpu) {
+        return new RealEsrganUpscaler(null, gpu, gpu.scale, "webgpu", {
+          runtime: "tensa-zoo-rt",
+          webgpu: true,
+          simd128: isSimdEnabled(),
+          relaxedSimd: isRelaxedSimdEnabled(),
+        });
+      }
+      if (pref === "webgpu") {
+        throw new Error("WebGPU backend requested, but navigator.gpu is unavailable");
+      }
+    }
+
     const mod = (await import("../wasm/realesrgan_core.js" as string)) as WasmRealEsrganModule;
     let wasmInput = options.wasmUrl;
     if (options.relaxedWasmUrl && options.wasmUrl) {
@@ -140,16 +166,24 @@ export class RealEsrganUpscaler {
     const scale = handle.upscale_factor();
     const caps = JSON.parse(mod.WasmRealEsrgan.capabilities_json()) as Record<string, unknown>;
     const backend: ActiveRealEsrganBackend = caps.relaxedSimd ? "wasm-relaxed-simd" : "wasm-simd128";
-    return new RealEsrganUpscaler(handle, scale, backend, caps);
+    return new RealEsrganUpscaler(handle, null, scale, backend, caps);
   }
 
-  /** Upscales an RGBA8 image buffer by `scale` (`4×`) using tiled Winograd inference. */
+  /**
+   * Synchronous WASM RGBA8 upscaling (`4×`). Throws if the active backend is async `"webgpu"` —
+   * use {@link upscaleRgbaAsync} or {@link upscaleRgbaTiled} for unified WebGPU + WASM execution.
+   */
   upscaleRgba(
     rgba: Uint8Array | Uint8ClampedArray,
     width: number,
     height: number,
     options?: UpscaleOptions,
   ): UpscaleResult {
+    if (!this.handle) {
+      throw new Error(
+        "Active Real-ESRGAN backend is WebGPU; call upscaleRgbaAsync() or upscaleRgbaTiled() instead",
+      );
+    }
     const view =
       rgba instanceof Uint8Array
         ? rgba
@@ -178,9 +212,43 @@ export class RealEsrganUpscaler {
     };
   }
 
+  /** Unified async RGBA8 upscaling running seamlessly on WebGPU or WASM. */
+  async upscaleRgbaAsync(
+    rgba: Uint8Array | Uint8ClampedArray,
+    width: number,
+    height: number,
+    options?: UpscaleOptions,
+  ): Promise<UpscaleResult> {
+    if (this.webgpuEngine) {
+      if (
+        options?.tileSize &&
+        options.tileSize > 0 &&
+        (width > options.tileSize || height > options.tileSize)
+      ) {
+        return this.upscaleRgbaTiled(rgba, width, height, {
+          tileSize: options.tileSize,
+          overlap: options.tilePad ?? 8,
+        });
+      }
+      const t0 = performance.now();
+      const out = await this.webgpuEngine.upscaleRgba(rgba, width, height);
+      return {
+        rgba: out,
+        width: width * this.scale,
+        height: height * this.scale,
+        inputWidth: width,
+        inputHeight: height,
+        scale: this.scale,
+        elapsedMs: performance.now() - t0,
+        backend: "webgpu",
+      };
+    }
+    return this.upscaleRgba(rgba, width, height, options);
+  }
+
   /**
    * Asynchronously upscales an RGBA8 image by `scale` (`4×`) using JS-orchestrated overlapping
-   * tiles (`splitImageTilesRgba` + `mergeImageTilesRgba`).
+   * tiles (`splitImageTilesRgba` + `mergeImageTilesRgba`) on either WebGPU or WASM.
    *
    * Yields to the event loop between tiles whenever an image spans multiple tiles so browser UIs
    * remain responsive and can paint incremental `onProgress` updates without requiring
@@ -206,9 +274,11 @@ export class RealEsrganUpscaler {
 
     for (let i = 0; i < total; i++) {
       const tile = tiles[i]!;
-      // Disable inner Rust tiling (`tileSize = 0, tilePad = 0`) because `splitImageTilesRgba`
-      // already extracted each tile with its full overlap receptive-field context.
-      const tileOut = this.handle.upscale_rgba_tiled(tile.rgba, tile.width, tile.height, 0, 0);
+      // Disable inner tiling because `splitImageTilesRgba` already extracted each tile with
+      // its full overlap receptive-field context.
+      const tileOut = this.webgpuEngine
+        ? await this.webgpuEngine.upscaleRgba(tile.rgba, tile.width, tile.height)
+        : this.handle!.upscale_rgba_tiled(tile.rgba, tile.width, tile.height, 0, 0);
       processed[i] = {
         tile,
         rgba: tileOut,
@@ -245,8 +315,9 @@ export class RealEsrganUpscaler {
     };
   }
 
-  /** Releases underlying WASM memory. */
+  /** Releases underlying WebGPU or WASM memory. */
   dispose(): void {
-    this.handle.free();
+    this.handle?.free();
+    this.webgpuEngine?.dispose();
   }
 }
