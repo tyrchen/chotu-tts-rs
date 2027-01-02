@@ -12,7 +12,8 @@ use alloc::string::String;
 use alloc::vec::Vec;
 
 use crate::anchor::{
-    DocumentAnalyzer, anchor_clause_channel_b_only, should_passthrough_clause, split_clauses,
+    DocumentAnalyzer, anchor_clause_channel_b_only, is_cjk_ideograph, is_non_ascii_letter,
+    should_passthrough_clause, split_clauses,
 };
 use crate::lexicon::{GlossaLexicon, UserGlossary};
 use crate::markdown::{
@@ -20,18 +21,21 @@ use crate::markdown::{
     has_fenced_code_block, normalize_title_case_heading, parse_markdown_document, shield_inline,
 };
 use crate::simd::{
-    add_scaled_slice_f32, add_slice_f32, apply_rope_head_table, axpy_f32, axpy4_f32,
-    dequant_row_q4_g64, dot_f32, dot4_f32, ln_fast, matmul_batch_f32, matmul_batch_i8_prequant,
-    matmul_batch_q4_g64_prequant, matvec_f32, matvec_i8_prequant, matvec_q4_g64_prequant,
-    powf_fast, quantize_vec_i8, rmsnorm_f32, shortlist_logits_f32, shortlist_logits_i8,
-    shortlist_logits_pair_i8, shortlist_logits_pair_q4_g64, shortlist_logits_q4_g64, sigmoid_fast,
-    silu_mul_inplace, sin_cos_fast, softmax_inplace, ssru_step_inplace,
+    add_scaled_slice_f32, add_slice_f32, apply_rope_head_table, axpy_f32, axpy4_f32, dot_f32,
+    dot4_f32, ln_fast, matmul_batch_i8_prequant, matvec_i8_prequant, powf_fast, quantize_vec_i8,
+    rmsnorm_f32, shortlist_logits_i8, shortlist_logits_pair_i8, sigmoid_fast, silu_mul_inplace,
+    sin_cos_fast, softmax_inplace, ssru_step_inplace,
+};
+#[cfg(not(target_arch = "wasm32"))]
+use crate::simd::{
+    dequant_row_q4_g64, matmul_batch_f32, matmul_batch_q4_g64_prequant, matvec_f32,
+    matvec_q4_g64_prequant, shortlist_logits_f32, shortlist_logits_pair_q4_g64,
+    shortlist_logits_q4_g64,
 };
 use crate::tokenizer::{GlossaTokenizer, special};
-use crate::weights::{
-    Direction, GlossaWeights, ModelConfig, PackedGlossaWeights, Q4_GROUP_SIZE, WeightMatrix,
-    WeightsError,
-};
+use crate::weights::{Direction, ModelConfig, PackedGlossaWeights, WeightMatrix, WeightsError};
+#[cfg(not(target_arch = "wasm32"))]
+use crate::weights::{GlossaWeights, Q4_GROUP_SIZE};
 
 const RMS_EPS: f32 = 1e-6;
 const ROPE_THETA: f32 = 10_000.0;
@@ -246,6 +250,7 @@ pub struct GlossaEngine {
 
 impl GlossaEngine {
     /// Creates a new engine from in-memory FP32 `GlossaWeights`, tokenizer, and `.glx` lexicon.
+    #[cfg(not(target_arch = "wasm32"))]
     #[must_use]
     pub fn new(weights: GlossaWeights, tokenizer: GlossaTokenizer, lexicon: GlossaLexicon) -> Self {
         Self::from_packed(
@@ -1105,11 +1110,6 @@ impl GlossaEngine {
         let cfg = self.weights.config;
         let d = cfg.d_model;
         let r = cfg.embed_rank;
-        let h = cfg.n_heads;
-        let hd = cfg.head_dim();
-        let ff = cfg.d_ff;
-        let inv_sqrt_hd = 1.0 / (hd as f32).sqrt();
-        let inv_h = 1.0 / (h as f32);
         let has_copy_weights = cfg.has_copy_gate && !self.weights.copy_gate_w.is_empty();
         let is_uni = self.tokenizer.is_unigram();
 
@@ -1202,20 +1202,7 @@ impl GlossaEngine {
         let max_slots = batch_n * 2;
 
         // Reusable lockstep workspace sized for up to `2 * batch_n` simultaneous beams.
-        let mut bx = alloc::vec![0.0f32; max_slots * d];
-        let mut bprev_emb = alloc::vec![0.0f32; max_slots * d];
-        let mut bnormed = alloc::vec![0.0f32; max_slots * d];
-        let mut bf_gate = alloc::vec![0.0f32; max_slots * d];
-        let mut bc_cand = alloc::vec![0.0f32; max_slots * d];
-        let mut bq_vec = alloc::vec![0.0f32; max_slots * d];
-        let mut bctx_vec = alloc::vec![0.0f32; max_slots * d];
-        let mut bproj_tmp = alloc::vec![0.0f32; max_slots * d];
-        let mut blast_ctx = alloc::vec![0.0f32; max_slots * d];
-        let mut bgate_tmp = alloc::vec![0.0f32; max_slots * ff];
-        let mut bup_tmp = alloc::vec![0.0f32; max_slots * ff];
-        let mut bu = alloc::vec![0.0f32; max_slots * r];
-        let mut bx_q = alloc::vec![0i8; max_slots * d.max(ff).max(r)];
-        let mut bx_scales = alloc::vec![1.0f32; max_slots];
+        let mut ws = BatchDecodeWorkspace::new(cfg, max_slots);
         let mut bu_q = alloc::vec![0i8; max_slots * r];
         let mut bu_scales = alloc::vec![1.0f32; max_slots];
         let mut slot_probs = alloc::vec![0.0f32; max_slots * max_av_len];
@@ -1226,8 +1213,74 @@ impl GlossaEngine {
         let mut active_slots: Vec<(usize, usize)> = Vec::with_capacity(max_slots);
         let mut slot_toks: Vec<u16> = Vec::with_capacity(max_slots);
         let mut slot_idx_seq: Vec<usize> = Vec::with_capacity(max_slots);
+        let mut slot_encoded: Vec<&EncodedClause> = Vec::with_capacity(max_slots);
+        let mut slot_record_copy: Vec<bool> = Vec::with_capacity(max_slots);
         let mut cands_per_clause: Vec<Vec<Candidate>> =
             (0..batch_n).map(|_| Vec::with_capacity(4)).collect();
+
+        let push_top2_candidates = |cands: &mut Vec<Candidate>,
+                                    parent: usize,
+                                    beam_score: f32,
+                                    beam_gen: &[u16],
+                                    av: &[u16],
+                                    probs: &[f32],
+                                    enc: &EncodedClause,
+                                    spans: &[(usize, usize)],
+                                    span_consumed: &[bool],
+                                    spans_live: bool,
+                                    copy_mass: &[f32]| {
+            let mut top = [(None::<u16>, f32::NEG_INFINITY); 2];
+            for (idx, &p) in probs.iter().enumerate() {
+                if p <= top[1].1 {
+                    continue;
+                }
+                let tok = av[idx];
+                if !is_allowed_output_token(tok, is_uni) {
+                    continue;
+                }
+                if tok != special::EOS && would_trigger_loop(beam_gen, tok, &self.tokenizer) {
+                    continue;
+                }
+                if p > top[0].1 {
+                    top[1] = top[0];
+                    top[0] = (Some(tok), p);
+                } else {
+                    top[1] = (Some(tok), p);
+                }
+            }
+            let mut emitted_any = false;
+            for (maybe_tok, p) in top {
+                let Some(tok) = maybe_tok else {
+                    continue;
+                };
+                emitted_any = true;
+                let new_score = beam_score + ln_fast(p.max(1e-12));
+                let new_len = if tok == special::EOS {
+                    beam_gen.len()
+                } else {
+                    beam_gen.len() + 1
+                };
+                let trigger_span = if tok != special::EOS && spans_live {
+                    find_triggered_gloss_span(enc, spans, span_consumed, copy_mass, tok)
+                } else {
+                    None
+                };
+                cands.push(Candidate {
+                    parent,
+                    score: new_score,
+                    norm_score: beam_norm_score(new_score, new_len),
+                    action: BeamAction::EmitToken { tok, trigger_span },
+                });
+            }
+            if !emitted_any {
+                cands.push(Candidate {
+                    parent,
+                    score: beam_score,
+                    norm_score: beam_norm_score(beam_score, beam_gen.len()),
+                    action: BeamAction::KeepFinished,
+                });
+            }
+        };
 
         for step in 0..global_max_steps {
             let mut any_live = false;
@@ -1308,265 +1361,55 @@ impl GlossaEngine {
                     false,
                 );
                 let av = &active_vocabs[c];
-                let probs = scratch.probs(av.len());
-                let mut top = [(None::<u16>, f32::NEG_INFINITY); 2];
-                for (idx, &p) in probs.iter().enumerate() {
-                    if p <= top[1].1 {
-                        continue;
-                    }
-                    let tok = av[idx];
-                    if !is_allowed_output_token(tok, is_uni) {
-                        continue;
-                    }
-                    if tok != special::EOS
-                        && would_trigger_loop(&beam.generated, tok, &self.tokenizer)
-                    {
-                        continue;
-                    }
-                    if p > top[0].1 {
-                        top[1] = top[0];
-                        top[0] = (Some(tok), p);
-                    } else {
-                        top[1] = (Some(tok), p);
-                    }
-                }
-                let mut emitted_any = false;
-                for (maybe_tok, p) in top {
-                    let Some(tok) = maybe_tok else {
-                        continue;
-                    };
-                    emitted_any = true;
-                    let new_score = beam.score + ln_fast(p.max(1e-12));
-                    let new_len = if tok == special::EOS {
-                        beam.generated.len()
-                    } else {
-                        beam.generated.len() + 1
-                    };
-                    let trigger_span = if tok != special::EOS && spans_live {
-                        find_triggered_gloss_span(
-                            encoded[c],
-                            &gloss_spans[c],
-                            &beam.span_consumed,
-                            &slot_copy_mass[..src_len],
-                            tok,
-                        )
-                    } else {
-                        None
-                    };
-                    cands_per_clause[c].push(Candidate {
-                        parent: bi,
-                        score: new_score,
-                        norm_score: beam_norm_score(new_score, new_len),
-                        action: BeamAction::EmitToken { tok, trigger_span },
-                    });
-                }
-                if !emitted_any {
-                    cands_per_clause[c].push(Candidate {
-                        parent: bi,
-                        score: beam.score,
-                        norm_score: beam_norm_score(beam.score, beam.generated.len()),
-                        action: BeamAction::KeepFinished,
-                    });
-                }
+                push_top2_candidates(
+                    &mut cands_per_clause[c],
+                    bi,
+                    beam.score,
+                    &beam.generated,
+                    av,
+                    scratch.probs(av.len()),
+                    encoded[c],
+                    &gloss_spans[c],
+                    &beam.span_consumed,
+                    spans_live,
+                    &slot_copy_mass[..src_len],
+                );
             } else if k >= 2 {
-                let kd = k * d;
-                let kff = k * ff;
                 let kr = k * r;
                 slot_idx_seq.clear();
                 slot_idx_seq.extend(0..k);
+                slot_encoded.clear();
+                slot_record_copy.clear();
+                for &(c, bi) in &active_slots {
+                    slot_encoded.push(encoded[c]);
+                    slot_record_copy
+                        .push(has_copy_weights && beams_per_clause[c][bi].remaining_spans > 0);
+                }
+                let mut slot_ssru: Vec<&mut Vec<Vec<f32>>> = Vec::with_capacity(k);
+                for (c, bvec) in beams_per_clause.iter_mut().enumerate() {
+                    for (bi, beam) in bvec.iter_mut().enumerate() {
+                        if active_slots.contains(&(c, bi)) {
+                            slot_ssru.push(&mut beam.ssru_states);
+                        }
+                    }
+                }
 
-                // 1. Batched embeddings for all `k` active beams.
-                self.embed_tokens_batch(
+                self.run_batch_decoder_layers(
                     &slot_idx_seq,
                     &slot_toks,
-                    &mut bx[..kd],
-                    &mut bx_q,
-                    &mut bx_scales,
+                    &slot_encoded,
+                    &slot_record_copy,
+                    &mut slot_ssru,
+                    &mut slot_cross_attn,
+                    &mut scratch.scores,
+                    &mut ws,
                 );
-                for (slot, &(c, bi)) in active_slots.iter().enumerate() {
-                    if has_copy_weights && beams_per_clause[c][bi].remaining_spans > 0 {
-                        bprev_emb[slot * d..(slot + 1) * d]
-                            .copy_from_slice(&bx[slot * d..(slot + 1) * d]);
-                    }
-                }
 
-                // 2. Lockstep decoder layers (every weight matrix streamed ONCE across all `k` beams!).
-                for (layer_idx, layer) in self.weights.dec_layers.iter().enumerate() {
-                    let is_last = layer_idx + 1 == cfg.dec_layers;
-
-                    for slot in 0..k {
-                        rmsnorm_f32(
-                            &bx[slot * d..(slot + 1) * d],
-                            &layer.norm1_w,
-                            RMS_EPS,
-                            &mut bnormed[slot * d..(slot + 1) * d],
-                        );
-                    }
-                    if layer.ssru_wf.needs_i8_input() || layer.ssru_wc.needs_i8_input() {
-                        quantize_batch_i8(
-                            &bnormed[..kd],
-                            k,
-                            d,
-                            &mut bx_q[..kd],
-                            &mut bx_scales[..k],
-                        );
-                    }
-                    matmul_batch_matrix_prequant(
-                        &layer.ssru_wf,
-                        0,
-                        d,
-                        &bnormed[..kd],
-                        &bx_q,
-                        &bx_scales,
-                        k,
-                        &mut bf_gate[..kd],
-                    );
-                    matmul_batch_matrix_prequant(
-                        &layer.ssru_wc,
-                        0,
-                        d,
-                        &bnormed[..kd],
-                        &bx_q,
-                        &bx_scales,
-                        k,
-                        &mut bc_cand[..kd],
-                    );
-                    for (slot, &(c, bi)) in active_slots.iter().enumerate() {
-                        let s0 = slot * d;
-                        add_slice_f32(&mut bf_gate[s0..s0 + d], &layer.ssru_bf);
-                        ssru_step_inplace(
-                            &bf_gate[s0..s0 + d],
-                            &bc_cand[s0..s0 + d],
-                            &mut beams_per_clause[c][bi].ssru_states[layer_idx][..d],
-                            &mut bx[s0..s0 + d],
-                        );
-                    }
-
-                    // Cross-Attention Q (batched), per-beam K/V attention, O (batched).
-                    for slot in 0..k {
-                        rmsnorm_f32(
-                            &bx[slot * d..(slot + 1) * d],
-                            &layer.norm2_w,
-                            RMS_EPS,
-                            &mut bnormed[slot * d..(slot + 1) * d],
-                        );
-                    }
-                    if layer.cross_q_w.needs_i8_input() {
-                        quantize_batch_i8(
-                            &bnormed[..kd],
-                            k,
-                            d,
-                            &mut bx_q[..kd],
-                            &mut bx_scales[..k],
-                        );
-                    }
-                    matmul_batch_matrix_prequant(
-                        &layer.cross_q_w,
-                        0,
-                        d,
-                        &bnormed[..kd],
-                        &bx_q,
-                        &bx_scales,
-                        k,
-                        &mut bq_vec[..kd],
-                    );
-                    bctx_vec[..kd].fill(0.0);
-
-                    for (slot, &(c, bi)) in active_slots.iter().enumerate() {
-                        let src_len = encoded[c].src_ids.len();
-                        let record_attn = is_last
-                            && has_copy_weights
-                            && beams_per_clause[c][bi].remaining_spans > 0;
-                        if record_attn {
-                            slot_cross_attn[slot][..src_len].fill(0.0);
-                        }
-                        let lk = &encoded[c].cross_k[layer_idx];
-                        let lv = &encoded[c].cross_v[layer_idx];
-                        let s0 = slot * d;
-                        for head in 0..h {
-                            let h_off = head * hd;
-                            let qh = &bq_vec[s0 + h_off..s0 + h_off + hd];
-                            let dst = &mut bctx_vec[s0 + h_off..s0 + h_off + hd];
-                            attend_head_f32(
-                                qh,
-                                lk,
-                                lv,
-                                src_len,
-                                d,
-                                h_off,
-                                hd,
-                                inv_sqrt_hd,
-                                &mut scratch.scores[..src_len],
-                                dst,
-                            );
-                            if record_attn {
-                                for si in 0..src_len {
-                                    slot_cross_attn[slot][si] += scratch.scores[si] * inv_h;
-                                }
-                            }
-                        }
-                    }
-
-                    if layer.cross_o_w.needs_i8_input() {
-                        quantize_batch_i8(
-                            &bctx_vec[..kd],
-                            k,
-                            d,
-                            &mut bx_q[..kd],
-                            &mut bx_scales[..k],
-                        );
-                    }
-                    matmul_batch_matrix_prequant(
-                        &layer.cross_o_w,
-                        0,
-                        d,
-                        &bctx_vec[..kd],
-                        &bx_q,
-                        &bx_scales,
-                        k,
-                        &mut bproj_tmp[..kd],
-                    );
-                    for (slot, &(c, bi)) in active_slots.iter().enumerate() {
-                        let s0 = slot * d;
-                        add_slice_f32(&mut bx[s0..s0 + d], &bproj_tmp[s0..s0 + d]);
-                        if is_last
-                            && has_copy_weights
-                            && beams_per_clause[c][bi].remaining_spans > 0
-                        {
-                            blast_ctx[s0..s0 + d].copy_from_slice(&bproj_tmp[s0..s0 + d]);
-                        }
-                    }
-
-                    // SwiGLU FFN (batched across all `k` beams).
-                    batch_swiglu_ffn_residual(
-                        layer,
-                        &mut bx[..kd],
-                        &mut bnormed[..kd],
-                        &mut bgate_tmp[..kff],
-                        &mut bup_tmp[..kff],
-                        &mut bproj_tmp[..kd],
-                        &mut bx_q,
-                        &mut bx_scales[..k],
-                        k,
-                        d,
-                        ff,
-                    );
-                }
-
-                // 3. Final RMSNorm + batched `embed_proj_t` (`[r, d]`).
-                self.batch_final_norm_proj(
-                    &bx[..kd],
-                    &mut bnormed[..kd],
-                    &mut bu[..kr],
-                    &mut bx_q[..kd],
-                    &mut bx_scales[..k],
-                    k,
-                );
                 if self.weights.embed_low.needs_i8_input() {
-                    quantize_batch_i8(&bu[..kr], k, r, &mut bu_q[..kr], &mut bu_scales[..k]);
+                    quantize_batch_i8(&ws.bu[..kr], k, r, &mut bu_q[..kr], &mut bu_scales[..k]);
                 }
 
-                // 4. Shortlist LM head: pair sibling beams of the same clause to stream `embed_low` ONCE!
+                // Shortlist LM head: pair sibling beams of the same clause to stream `embed_low` ONCE!
                 let mut slot = 0usize;
                 while slot < k {
                     let (c, _) = active_slots[slot];
@@ -1580,10 +1423,10 @@ impl GlossaEngine {
                         shortlist_matrix_pair_prequant(
                             &self.weights.embed_low,
                             &self.weights.out_bias,
-                            &bu[slot * r..(slot + 1) * r],
+                            &ws.bu[slot * r..(slot + 1) * r],
                             &bu_q[slot * r..(slot + 1) * r],
                             bu_scales[slot],
-                            &bu[(slot + 1) * r..(slot + 2) * r],
+                            &ws.bu[(slot + 1) * r..(slot + 2) * r],
                             &bu_q[(slot + 1) * r..(slot + 2) * r],
                             bu_scales[slot + 1],
                             r,
@@ -1597,7 +1440,7 @@ impl GlossaEngine {
                         shortlist_matrix_one_prequant(
                             &self.weights.embed_low,
                             &self.weights.out_bias,
-                            &bu[slot * r..(slot + 1) * r],
+                            &ws.bu[slot * r..(slot + 1) * r],
                             &bu_q[slot * r..(slot + 1) * r],
                             bu_scales[slot],
                             r,
@@ -1608,7 +1451,7 @@ impl GlossaEngine {
                     }
                 }
 
-                // 5. Softmax + Pointer-Copy Gate + top-2 candidate selection per active beam.
+                // Softmax + Pointer-Copy Gate + top-2 candidate selection per active beam.
                 for (slot, &(c, bi)) in active_slots.iter().enumerate() {
                     let av = &active_vocabs[c];
                     let av_len = av.len();
@@ -1629,76 +1472,28 @@ impl GlossaEngine {
                             &slot_cross_attn[slot],
                             Some(beam.suppressed.as_slice()),
                             Some(&mut slot_copy_mass[..src_len]),
-                            &bnormed[s0..s0 + d],
-                            &blast_ctx[s0..s0 + d],
-                            &bprev_emb[s0..s0 + d],
+                            &ws.bnormed[s0..s0 + d],
+                            &ws.blast_ctx[s0..s0 + d],
+                            &ws.bprev_emb[s0..s0 + d],
                             true,
                         )
                     {
                         softmax_inplace(probs);
                     }
 
-                    let mut top = [(None::<u16>, f32::NEG_INFINITY); 2];
-                    for (idx, &p) in probs.iter().enumerate() {
-                        if p <= top[1].1 {
-                            continue;
-                        }
-                        let tok = av[idx];
-                        if !is_allowed_output_token(tok, is_uni) {
-                            continue;
-                        }
-                        if tok != special::EOS
-                            && would_trigger_loop(&beam.generated, tok, &self.tokenizer)
-                        {
-                            continue;
-                        }
-                        if p > top[0].1 {
-                            top[1] = top[0];
-                            top[0] = (Some(tok), p);
-                        } else {
-                            top[1] = (Some(tok), p);
-                        }
-                    }
-
-                    let mut emitted_any = false;
-                    for (maybe_tok, p) in top {
-                        let Some(tok) = maybe_tok else {
-                            continue;
-                        };
-                        emitted_any = true;
-                        let new_score = beam.score + ln_fast(p.max(1e-12));
-                        let new_len = if tok == special::EOS {
-                            beam.generated.len()
-                        } else {
-                            beam.generated.len() + 1
-                        };
-                        let trigger_span = if tok != special::EOS && spans_live {
-                            find_triggered_gloss_span(
-                                encoded[c],
-                                &gloss_spans[c],
-                                &beam.span_consumed,
-                                &slot_copy_mass[..src_len],
-                                tok,
-                            )
-                        } else {
-                            None
-                        };
-                        cands_per_clause[c].push(Candidate {
-                            parent: bi,
-                            score: new_score,
-                            norm_score: beam_norm_score(new_score, new_len),
-                            action: BeamAction::EmitToken { tok, trigger_span },
-                        });
-                    }
-
-                    if !emitted_any {
-                        cands_per_clause[c].push(Candidate {
-                            parent: bi,
-                            score: beam.score,
-                            norm_score: beam_norm_score(beam.score, beam.generated.len()),
-                            action: BeamAction::KeepFinished,
-                        });
-                    }
+                    push_top2_candidates(
+                        &mut cands_per_clause[c],
+                        bi,
+                        beam.score,
+                        &beam.generated,
+                        av,
+                        probs,
+                        encoded[c],
+                        &gloss_spans[c],
+                        &beam.span_consumed,
+                        spans_live,
+                        &slot_copy_mass[..src_len],
+                    );
                 }
             }
 
@@ -1708,11 +1503,14 @@ impl GlossaEngine {
                 if cands.is_empty() {
                     continue;
                 }
-                cands.sort_by(|a, b| {
-                    b.norm_score
-                        .partial_cmp(&a.norm_score)
-                        .unwrap_or(core::cmp::Ordering::Equal)
-                });
+                // `cands.len() <= 4`: inline descending insertion sort avoids pulling std sorting network into WASM.
+                for i in 1..cands.len() {
+                    let mut j = i;
+                    while j > 0 && cands[j].norm_score > cands[j - 1].norm_score {
+                        cands.swap(j, j - 1);
+                        j -= 1;
+                    }
+                }
                 cands.truncate(2);
 
                 let prev_beams = &beams_per_clause[c];
@@ -1871,11 +1669,6 @@ impl GlossaEngine {
         let cfg = self.weights.config;
         let d = cfg.d_model;
         let r = cfg.embed_rank;
-        let h = cfg.n_heads;
-        let hd = cfg.head_dim();
-        let ff = cfg.d_ff;
-        let inv_sqrt_hd = 1.0 / (hd as f32).sqrt();
-        let inv_h = 1.0 / (h as f32);
         let has_copy_weights = cfg.has_copy_gate && !self.weights.copy_gate_w.is_empty();
 
         let mut active_vocabs: Vec<Vec<u16>> = Vec::with_capacity(batch_n);
@@ -1933,24 +1726,13 @@ impl GlossaEngine {
         scratch.ensure(cfg, max_src_len, max_av_len);
 
         // Batch workspace buffers sized for up to `batch_n` active clauses.
-        let mut bx = alloc::vec![0.0f32; batch_n * d];
-        let mut bprev_emb = alloc::vec![0.0f32; batch_n * d];
-        let mut bnormed = alloc::vec![0.0f32; batch_n * d];
-        let mut bf_gate = alloc::vec![0.0f32; batch_n * d];
-        let mut bc_cand = alloc::vec![0.0f32; batch_n * d];
-        let mut bq_vec = alloc::vec![0.0f32; batch_n * d];
-        let mut bctx_vec = alloc::vec![0.0f32; batch_n * d];
-        let mut bproj_tmp = alloc::vec![0.0f32; batch_n * d];
-        let mut blast_ctx = alloc::vec![0.0f32; batch_n * d];
-        let mut bgate_tmp = alloc::vec![0.0f32; batch_n * ff];
-        let mut bup_tmp = alloc::vec![0.0f32; batch_n * ff];
-        let mut bu = alloc::vec![0.0f32; batch_n * r];
-        let mut bx_q = alloc::vec![0i8; batch_n * d.max(ff).max(r)];
-        let mut bx_scales = alloc::vec![1.0f32; batch_n];
-        let mut blast_cross_attn: Vec<Vec<f32>> = (0..batch_n)
-            .map(|b| alloc::vec![0.0f32; encoded[b].src_ids.len()])
+        let mut ws = BatchDecodeWorkspace::new(cfg, batch_n);
+        let mut slot_cross_attn: Vec<Vec<f32>> = (0..batch_n)
+            .map(|_| alloc::vec![0.0f32; max_src_len])
             .collect();
         let mut alive: Vec<usize> = Vec::with_capacity(batch_n);
+        let mut slot_encoded: Vec<&EncodedClause> = Vec::with_capacity(batch_n);
+        let mut slot_record_copy: Vec<bool> = Vec::with_capacity(batch_n);
 
         loop {
             alive.clear();
@@ -1997,177 +1779,32 @@ impl GlossaEngine {
                 continue;
             }
 
-            let kd = k * d;
-            let kff = k * ff;
-            let kr = k * r;
-
-            // 1. Batched token embeddings for all `k` alive clauses.
-            self.embed_tokens_batch(&alive, &prev_toks, &mut bx[..kd], &mut bx_q, &mut bx_scales);
-            for (slot, &b) in alive.iter().enumerate() {
-                if has_copy_weights && remaining_spans[b] > 0 && active_span[b].is_none() {
-                    bprev_emb[slot * d..(slot + 1) * d]
-                        .copy_from_slice(&bx[slot * d..(slot + 1) * d]);
+            slot_encoded.clear();
+            slot_record_copy.clear();
+            for &b in &alive {
+                slot_encoded.push(&encoded[b]);
+                slot_record_copy
+                    .push(has_copy_weights && remaining_spans[b] > 0 && active_span[b].is_none());
+            }
+            let mut slot_ssru: Vec<&mut Vec<Vec<f32>>> = Vec::with_capacity(k);
+            for (b, st) in ssru_states.iter_mut().enumerate() {
+                if alive.contains(&b) {
+                    slot_ssru.push(st);
                 }
             }
 
-            // 2. Batched decoder layers (all 7 matrices streamed ONCE across all `k` clauses).
-            for (layer_idx, layer) in self.weights.dec_layers.iter().enumerate() {
-                let is_last = layer_idx + 1 == cfg.dec_layers;
-
-                for slot in 0..k {
-                    rmsnorm_f32(
-                        &bx[slot * d..(slot + 1) * d],
-                        &layer.norm1_w,
-                        RMS_EPS,
-                        &mut bnormed[slot * d..(slot + 1) * d],
-                    );
-                }
-                if layer.ssru_wf.needs_i8_input() || layer.ssru_wc.needs_i8_input() {
-                    quantize_batch_i8(&bnormed[..kd], k, d, &mut bx_q[..kd], &mut bx_scales[..k]);
-                }
-                matmul_batch_matrix_prequant(
-                    &layer.ssru_wf,
-                    0,
-                    d,
-                    &bnormed[..kd],
-                    &bx_q,
-                    &bx_scales,
-                    k,
-                    &mut bf_gate[..kd],
-                );
-                matmul_batch_matrix_prequant(
-                    &layer.ssru_wc,
-                    0,
-                    d,
-                    &bnormed[..kd],
-                    &bx_q,
-                    &bx_scales,
-                    k,
-                    &mut bc_cand[..kd],
-                );
-                for (slot, &b) in alive.iter().enumerate() {
-                    let s0 = slot * d;
-                    add_slice_f32(&mut bf_gate[s0..s0 + d], &layer.ssru_bf);
-                    ssru_step_inplace(
-                        &bf_gate[s0..s0 + d],
-                        &bc_cand[s0..s0 + d],
-                        &mut ssru_states[b][layer_idx][..d],
-                        &mut bx[s0..s0 + d],
-                    );
-                }
-
-                // Cross-Attention Q (batched), per-clause K/V attention, O (batched).
-                for slot in 0..k {
-                    rmsnorm_f32(
-                        &bx[slot * d..(slot + 1) * d],
-                        &layer.norm2_w,
-                        RMS_EPS,
-                        &mut bnormed[slot * d..(slot + 1) * d],
-                    );
-                }
-                if layer.cross_q_w.needs_i8_input() {
-                    quantize_batch_i8(&bnormed[..kd], k, d, &mut bx_q[..kd], &mut bx_scales[..k]);
-                }
-                matmul_batch_matrix_prequant(
-                    &layer.cross_q_w,
-                    0,
-                    d,
-                    &bnormed[..kd],
-                    &bx_q,
-                    &bx_scales,
-                    k,
-                    &mut bq_vec[..kd],
-                );
-                bctx_vec[..kd].fill(0.0);
-
-                for (slot, &b) in alive.iter().enumerate() {
-                    let src_len = encoded[b].src_ids.len();
-                    let record_attn = is_last
-                        && has_copy_weights
-                        && remaining_spans[b] > 0
-                        && active_span[b].is_none();
-                    if record_attn {
-                        blast_cross_attn[b][..src_len].fill(0.0);
-                    }
-                    let lk = &encoded[b].cross_k[layer_idx];
-                    let lv = &encoded[b].cross_v[layer_idx];
-                    let s0 = slot * d;
-                    for head in 0..h {
-                        let h_off = head * hd;
-                        let qh = &bq_vec[s0 + h_off..s0 + h_off + hd];
-                        let dst = &mut bctx_vec[s0 + h_off..s0 + h_off + hd];
-                        attend_head_f32(
-                            qh,
-                            lk,
-                            lv,
-                            src_len,
-                            d,
-                            h_off,
-                            hd,
-                            inv_sqrt_hd,
-                            &mut scratch.scores[..src_len],
-                            dst,
-                        );
-                        if record_attn {
-                            for si in 0..src_len {
-                                blast_cross_attn[b][si] += scratch.scores[si] * inv_h;
-                            }
-                        }
-                    }
-                }
-
-                if layer.cross_o_w.needs_i8_input() {
-                    quantize_batch_i8(&bctx_vec[..kd], k, d, &mut bx_q[..kd], &mut bx_scales[..k]);
-                }
-                matmul_batch_matrix_prequant(
-                    &layer.cross_o_w,
-                    0,
-                    d,
-                    &bctx_vec[..kd],
-                    &bx_q,
-                    &bx_scales,
-                    k,
-                    &mut bproj_tmp[..kd],
-                );
-                for (slot, &b) in alive.iter().enumerate() {
-                    let s0 = slot * d;
-                    add_slice_f32(&mut bx[s0..s0 + d], &bproj_tmp[s0..s0 + d]);
-                    if is_last
-                        && has_copy_weights
-                        && remaining_spans[b] > 0
-                        && active_span[b].is_none()
-                    {
-                        blast_ctx[s0..s0 + d].copy_from_slice(&bproj_tmp[s0..s0 + d]);
-                    }
-                }
-
-                // SwiGLU FFN (batched).
-                batch_swiglu_ffn_residual(
-                    layer,
-                    &mut bx[..kd],
-                    &mut bnormed[..kd],
-                    &mut bgate_tmp[..kff],
-                    &mut bup_tmp[..kff],
-                    &mut bproj_tmp[..kd],
-                    &mut bx_q,
-                    &mut bx_scales[..k],
-                    k,
-                    d,
-                    ff,
-                );
-            }
-
-            // 3. Final RMSNorm + batched `embed_proj_t` (`[r, d]`).
-            self.batch_final_norm_proj(
-                &bx[..kd],
-                &mut bnormed[..kd],
-                &mut bu[..kr],
-                &mut bx_q[..kd],
-                &mut bx_scales[..k],
-                k,
+            self.run_batch_decoder_layers(
+                &alive,
+                &prev_toks,
+                &slot_encoded,
+                &slot_record_copy,
+                &mut slot_ssru,
+                &mut slot_cross_attn,
+                &mut scratch.scores,
+                &mut ws,
             );
 
-            // 4. Per-clause shortlist projection, lazy copy gate, and greedy selection.
+            // Per-clause shortlist projection, lazy copy gate, and greedy selection.
             for (slot, &b) in alive.iter().enumerate() {
                 if active_span[b].is_some() {
                     if finish_greedy_slot(
@@ -2194,7 +1831,7 @@ impl GlossaEngine {
                 shortlist_matrix_one(
                     &self.weights.embed_low,
                     &self.weights.out_bias,
-                    &bu[slot * r..(slot + 1) * r],
+                    &ws.bu[slot * r..(slot + 1) * r],
                     &mut scratch.x_q[..r],
                     r,
                     av,
@@ -2208,12 +1845,12 @@ impl GlossaEngine {
                         &encoded[b],
                         av,
                         probs,
-                        &blast_cross_attn[b],
+                        &slot_cross_attn[slot],
                         Some(suppressed[b].as_slice()),
                         Some(copy_mass[b].as_mut_slice()),
-                        &bnormed[s0..s0 + d],
-                        &blast_ctx[s0..s0 + d],
-                        &bprev_emb[s0..s0 + d],
+                        &ws.bnormed[s0..s0 + d],
+                        &ws.blast_ctx[s0..s0 + d],
+                        &ws.bprev_emb[s0..s0 + d],
                         false,
                     );
                 }
@@ -2415,7 +2052,13 @@ impl GlossaEngine {
                 for g in &anchored.injected_glosses {
                     gloss_ids.extend(self.tokenizer.encode(g));
                 }
-                gloss_ids.sort_unstable();
+                for i in 1..gloss_ids.len() {
+                    let mut j = i;
+                    while j > 0 && gloss_ids[j] < gloss_ids[j - 1] {
+                        gloss_ids.swap(j, j - 1);
+                        j -= 1;
+                    }
+                }
                 gloss_ids.dedup();
 
                 let max_steps = ((cur_len * 3) / 2 + 12).clamp(16, cfg.max_seq_len);
@@ -2750,6 +2393,214 @@ impl GlossaEngine {
 
     #[inline(never)]
     #[allow(clippy::too_many_arguments)]
+    fn run_batch_decoder_layers(
+        &self,
+        slot_indices: &[usize],
+        prev_toks: &[u16],
+        slot_encoded: &[&EncodedClause],
+        slot_record_copy: &[bool],
+        slot_ssru: &mut [&mut Vec<Vec<f32>>],
+        slot_cross_attn: &mut [Vec<f32>],
+        scores: &mut [f32],
+        ws: &mut BatchDecodeWorkspace,
+    ) {
+        let cfg = self.weights.config;
+        let d = cfg.d_model;
+        let r = cfg.embed_rank;
+        let h = cfg.n_heads;
+        let hd = cfg.head_dim();
+        let ff = cfg.d_ff;
+        let inv_sqrt_hd = 1.0 / (hd as f32).sqrt();
+        let inv_h = 1.0 / (h as f32);
+        let k = slot_indices.len();
+        let kd = k * d;
+        let kff = k * ff;
+        let kr = k * r;
+
+        // 1. Batched token embeddings for all `k` active slots.
+        self.embed_tokens_batch(
+            slot_indices,
+            prev_toks,
+            &mut ws.bx[..kd],
+            &mut ws.bx_q,
+            &mut ws.bx_scales,
+        );
+        for (slot, &rec) in slot_record_copy.iter().enumerate() {
+            if rec {
+                ws.bprev_emb[slot * d..(slot + 1) * d]
+                    .copy_from_slice(&ws.bx[slot * d..(slot + 1) * d]);
+            }
+        }
+
+        // 2. Lockstep decoder layers (every weight matrix streamed ONCE across all `k` slots).
+        for (layer_idx, layer) in self.weights.dec_layers.iter().enumerate() {
+            let is_last = layer_idx + 1 == cfg.dec_layers;
+
+            for slot in 0..k {
+                rmsnorm_f32(
+                    &ws.bx[slot * d..(slot + 1) * d],
+                    &layer.norm1_w,
+                    RMS_EPS,
+                    &mut ws.bnormed[slot * d..(slot + 1) * d],
+                );
+            }
+            if layer.ssru_wf.needs_i8_input() || layer.ssru_wc.needs_i8_input() {
+                quantize_batch_i8(
+                    &ws.bnormed[..kd],
+                    k,
+                    d,
+                    &mut ws.bx_q[..kd],
+                    &mut ws.bx_scales[..k],
+                );
+            }
+            matmul_batch_matrix_prequant(
+                &layer.ssru_wf,
+                0,
+                d,
+                &ws.bnormed[..kd],
+                &ws.bx_q,
+                &ws.bx_scales,
+                k,
+                &mut ws.bf_gate[..kd],
+            );
+            matmul_batch_matrix_prequant(
+                &layer.ssru_wc,
+                0,
+                d,
+                &ws.bnormed[..kd],
+                &ws.bx_q,
+                &ws.bx_scales,
+                k,
+                &mut ws.bc_cand[..kd],
+            );
+            for (slot, st) in slot_ssru.iter_mut().enumerate() {
+                let s0 = slot * d;
+                add_slice_f32(&mut ws.bf_gate[s0..s0 + d], &layer.ssru_bf);
+                ssru_step_inplace(
+                    &ws.bf_gate[s0..s0 + d],
+                    &ws.bc_cand[s0..s0 + d],
+                    &mut st[layer_idx][..d],
+                    &mut ws.bx[s0..s0 + d],
+                );
+            }
+
+            // Cross-Attention Q (batched), per-slot K/V attention, O (batched).
+            for slot in 0..k {
+                rmsnorm_f32(
+                    &ws.bx[slot * d..(slot + 1) * d],
+                    &layer.norm2_w,
+                    RMS_EPS,
+                    &mut ws.bnormed[slot * d..(slot + 1) * d],
+                );
+            }
+            if layer.cross_q_w.needs_i8_input() {
+                quantize_batch_i8(
+                    &ws.bnormed[..kd],
+                    k,
+                    d,
+                    &mut ws.bx_q[..kd],
+                    &mut ws.bx_scales[..k],
+                );
+            }
+            matmul_batch_matrix_prequant(
+                &layer.cross_q_w,
+                0,
+                d,
+                &ws.bnormed[..kd],
+                &ws.bx_q,
+                &ws.bx_scales,
+                k,
+                &mut ws.bq_vec[..kd],
+            );
+            ws.bctx_vec[..kd].fill(0.0);
+
+            for (slot, enc) in slot_encoded.iter().enumerate() {
+                let src_len = enc.src_ids.len();
+                let record_attn = is_last && slot_record_copy[slot];
+                if record_attn {
+                    slot_cross_attn[slot][..src_len].fill(0.0);
+                }
+                let lk = &enc.cross_k[layer_idx];
+                let lv = &enc.cross_v[layer_idx];
+                let s0 = slot * d;
+                for head in 0..h {
+                    let h_off = head * hd;
+                    let qh = &ws.bq_vec[s0 + h_off..s0 + h_off + hd];
+                    let dst = &mut ws.bctx_vec[s0 + h_off..s0 + h_off + hd];
+                    attend_head_f32(
+                        qh,
+                        lk,
+                        lv,
+                        src_len,
+                        d,
+                        h_off,
+                        hd,
+                        inv_sqrt_hd,
+                        &mut scores[..src_len],
+                        dst,
+                    );
+                    if record_attn {
+                        for si in 0..src_len {
+                            slot_cross_attn[slot][si] += scores[si] * inv_h;
+                        }
+                    }
+                }
+            }
+
+            if layer.cross_o_w.needs_i8_input() {
+                quantize_batch_i8(
+                    &ws.bctx_vec[..kd],
+                    k,
+                    d,
+                    &mut ws.bx_q[..kd],
+                    &mut ws.bx_scales[..k],
+                );
+            }
+            matmul_batch_matrix_prequant(
+                &layer.cross_o_w,
+                0,
+                d,
+                &ws.bctx_vec[..kd],
+                &ws.bx_q,
+                &ws.bx_scales,
+                k,
+                &mut ws.bproj_tmp[..kd],
+            );
+            for (slot, &rec) in slot_record_copy.iter().enumerate() {
+                let s0 = slot * d;
+                add_slice_f32(&mut ws.bx[s0..s0 + d], &ws.bproj_tmp[s0..s0 + d]);
+                if is_last && rec {
+                    ws.blast_ctx[s0..s0 + d].copy_from_slice(&ws.bproj_tmp[s0..s0 + d]);
+                }
+            }
+
+            // SwiGLU FFN (batched across all `k` slots).
+            batch_swiglu_ffn_residual(
+                layer,
+                &mut ws.bx[..kd],
+                &mut ws.bnormed[..kd],
+                &mut ws.bgate_tmp[..kff],
+                &mut ws.bup_tmp[..kff],
+                &mut ws.bproj_tmp[..kd],
+                &mut ws.bx_q,
+                &mut ws.bx_scales[..k],
+                k,
+                d,
+                ff,
+            );
+        }
+
+        // 3. Final RMSNorm + batched `embed_proj_t` (`[r, d]`).
+        self.batch_final_norm_proj(
+            &ws.bx[..kd],
+            &mut ws.bnormed[..kd],
+            &mut ws.bu[..kr],
+            &mut ws.bx_q[..kd],
+            &mut ws.bx_scales[..k],
+            k,
+        );
+    }
+
     fn batch_final_norm_proj(
         &self,
         bx: &[f32],
@@ -2881,6 +2732,7 @@ impl GlossaEngine {
                     out,
                 );
             }
+            #[cfg(not(target_arch = "wasm32"))]
             (
                 WeightMatrix::Q4G64 {
                     data: low_q4,
@@ -2924,6 +2776,7 @@ impl GlossaEngine {
                     out,
                 );
             }
+            #[cfg(not(target_arch = "wasm32"))]
             _ => {
                 for (slot, &b) in alive.iter().enumerate() {
                     self.embed_token(prev_toks[b], &mut out[slot * d..(slot + 1) * d]);
@@ -2955,6 +2808,7 @@ impl GlossaEngine {
                 let e_s = low_s[tid];
                 matvec_i8_prequant(proj_q, proj_s, e_q, e_s, None, d, r, out);
             }
+            #[cfg(not(target_arch = "wasm32"))]
             (
                 WeightMatrix::I8 {
                     data: low_q,
@@ -2971,10 +2825,12 @@ impl GlossaEngine {
                 let e_s = low_s[tid];
                 matvec_q4_g64_prequant(proj_q4, proj_s, e_q, e_s, None, d, r, out);
             }
+            #[cfg(not(target_arch = "wasm32"))]
             (WeightMatrix::F32 { data: low, .. }, WeightMatrix::F32 { data: proj, .. }) => {
                 let e_low = &low[tid * r..(tid + 1) * r];
                 matvec_f32(proj, e_low, None, d, r, out);
             }
+            #[cfg(not(target_arch = "wasm32"))]
             (
                 WeightMatrix::I8 {
                     data: low_q,
@@ -2997,6 +2853,7 @@ impl GlossaEngine {
                 }
                 matvec_f32(proj, e_low, None, d, r, out);
             }
+            #[cfg(not(target_arch = "wasm32"))]
             (
                 WeightMatrix::F32 { data: low, .. },
                 WeightMatrix::I8 {
@@ -3016,6 +2873,7 @@ impl GlossaEngine {
                 let e_s = quantize_vec_i8(&low[tid * r..(tid + 1) * r], q_buf);
                 matvec_i8_prequant(proj_q, proj_s, q_buf, e_s, None, d, r, out);
             }
+            #[cfg(not(target_arch = "wasm32"))]
             (
                 WeightMatrix::F32 { data: low, .. },
                 WeightMatrix::Q4G64 {
@@ -3035,6 +2893,7 @@ impl GlossaEngine {
                 let e_s = quantize_vec_i8(&low[tid * r..(tid + 1) * r], q_buf);
                 matvec_q4_g64_prequant(proj_q4, proj_s, q_buf, e_s, None, d, r, out);
             }
+            #[cfg(not(target_arch = "wasm32"))]
             (
                 WeightMatrix::Q4G64 {
                     data: low_q4,
@@ -3069,6 +2928,47 @@ impl GlossaEngine {
                 );
                 matvec_matrix(proj, e_low, q_buf, None, out);
             }
+        }
+    }
+}
+
+struct BatchDecodeWorkspace {
+    bx: Vec<f32>,
+    bprev_emb: Vec<f32>,
+    bnormed: Vec<f32>,
+    bf_gate: Vec<f32>,
+    bc_cand: Vec<f32>,
+    bq_vec: Vec<f32>,
+    bctx_vec: Vec<f32>,
+    bproj_tmp: Vec<f32>,
+    blast_ctx: Vec<f32>,
+    bgate_tmp: Vec<f32>,
+    bup_tmp: Vec<f32>,
+    bu: Vec<f32>,
+    bx_q: Vec<i8>,
+    bx_scales: Vec<f32>,
+}
+
+impl BatchDecodeWorkspace {
+    fn new(cfg: ModelConfig, max_slots: usize) -> Self {
+        let d = cfg.d_model;
+        let ff = cfg.d_ff;
+        let r = cfg.embed_rank;
+        Self {
+            bx: alloc::vec![0.0f32; max_slots * d],
+            bprev_emb: alloc::vec![0.0f32; max_slots * d],
+            bnormed: alloc::vec![0.0f32; max_slots * d],
+            bf_gate: alloc::vec![0.0f32; max_slots * d],
+            bc_cand: alloc::vec![0.0f32; max_slots * d],
+            bq_vec: alloc::vec![0.0f32; max_slots * d],
+            bctx_vec: alloc::vec![0.0f32; max_slots * d],
+            bproj_tmp: alloc::vec![0.0f32; max_slots * d],
+            blast_ctx: alloc::vec![0.0f32; max_slots * d],
+            bgate_tmp: alloc::vec![0.0f32; max_slots * ff],
+            bup_tmp: alloc::vec![0.0f32; max_slots * ff],
+            bu: alloc::vec![0.0f32; max_slots * r],
+            bx_q: alloc::vec![0i8; max_slots * d.max(ff).max(r)],
+            bx_scales: alloc::vec![1.0f32; max_slots],
         }
     }
 }
@@ -3298,7 +3198,7 @@ fn is_placeholder_only_clause(clause: &str) -> bool {
             return false;
         }
         if let Some(ch) = clause.get(i..).and_then(|s| s.chars().next()) {
-            if ch.is_alphabetic() {
+            if is_cjk_ideograph(ch) || is_non_ascii_letter(ch) {
                 return false;
             }
             i += ch.len_utf8();
@@ -3332,6 +3232,7 @@ fn matvec_matrix(
     out: &mut [f32],
 ) {
     match w {
+        #[cfg(not(target_arch = "wasm32"))]
         WeightMatrix::F32 { data, rows, cols } => {
             matvec_f32(data, x, bias, *rows, *cols, out);
         }
@@ -3353,6 +3254,7 @@ fn matvec_matrix(
                 out,
             );
         }
+        #[cfg(not(target_arch = "wasm32"))]
         WeightMatrix::Q4G64 {
             data,
             scales,
@@ -3377,13 +3279,14 @@ fn matvec_matrix(
 #[inline(never)]
 fn matvec_matrix_prequant(
     w: &WeightMatrix,
-    x_f32: &[f32],
+    #[cfg_attr(target_arch = "wasm32", allow(unused_variables))] x_f32: &[f32],
     x_q: &[i8],
     x_scale: f32,
     bias: Option<&[f32]>,
     out: &mut [f32],
 ) {
     match w {
+        #[cfg(not(target_arch = "wasm32"))]
         WeightMatrix::F32 { data, rows, cols } => {
             matvec_f32(data, x_f32, bias, *rows, *cols, out);
         }
@@ -3395,6 +3298,7 @@ fn matvec_matrix_prequant(
         } => {
             matvec_i8_prequant(data, scales, x_q, x_scale, bias, *rows, *cols, out);
         }
+        #[cfg(not(target_arch = "wasm32"))]
         WeightMatrix::Q4G64 {
             data,
             scales,
@@ -3412,13 +3316,14 @@ fn matmul_batch_matrix_prequant(
     w: &WeightMatrix,
     row_start: usize,
     rows: usize,
-    x_f32: &[f32],
+    #[cfg_attr(target_arch = "wasm32", allow(unused_variables))] x_f32: &[f32],
     x_q: &[i8],
     x_scales: &[f32],
     seq: usize,
     out: &mut [f32],
 ) {
     match w {
+        #[cfg(not(target_arch = "wasm32"))]
         WeightMatrix::F32 { data, cols, .. } => {
             let c = *cols;
             let w_slice = &data[row_start * c..(row_start + rows) * c];
@@ -3441,6 +3346,7 @@ fn matmul_batch_matrix_prequant(
                 out,
             );
         }
+        #[cfg(not(target_arch = "wasm32"))]
         WeightMatrix::Q4G64 {
             data, scales, cols, ..
         } => {
@@ -3542,7 +3448,7 @@ fn shortlist_matrix_one(
 fn shortlist_matrix_one_prequant(
     embed_low: &WeightMatrix,
     out_bias: &[f32],
-    u: &[f32],
+    #[cfg_attr(target_arch = "wasm32", allow(unused_variables))] u: &[f32],
     u_q: &[i8],
     u_scale: f32,
     r: usize,
@@ -3553,9 +3459,11 @@ fn shortlist_matrix_one_prequant(
         WeightMatrix::I8 { data, scales, .. } => {
             shortlist_logits_i8(data, scales, out_bias, u_q, u_scale, r, active_vocab, out);
         }
+        #[cfg(not(target_arch = "wasm32"))]
         WeightMatrix::Q4G64 { data, scales, .. } => {
             shortlist_logits_q4_g64(data, scales, out_bias, u_q, u_scale, r, active_vocab, out);
         }
+        #[cfg(not(target_arch = "wasm32"))]
         WeightMatrix::F32 { data, .. } => {
             shortlist_logits_f32(data, out_bias, u, r, active_vocab, out);
         }
@@ -3566,10 +3474,10 @@ fn shortlist_matrix_one_prequant(
 fn shortlist_matrix_pair_prequant(
     embed_low: &WeightMatrix,
     out_bias: &[f32],
-    u0: &[f32],
+    #[cfg_attr(target_arch = "wasm32", allow(unused_variables))] u0: &[f32],
     u_q0: &[i8],
     u_scale0: f32,
-    u1: &[f32],
+    #[cfg_attr(target_arch = "wasm32", allow(unused_variables))] u1: &[f32],
     u_q1: &[i8],
     u_scale1: f32,
     r: usize,
@@ -3593,6 +3501,7 @@ fn shortlist_matrix_pair_prequant(
                 out1,
             );
         }
+        #[cfg(not(target_arch = "wasm32"))]
         WeightMatrix::Q4G64 { data, scales, .. } => {
             shortlist_logits_pair_q4_g64(
                 data,
@@ -3608,6 +3517,7 @@ fn shortlist_matrix_pair_prequant(
                 out1,
             );
         }
+        #[cfg(not(target_arch = "wasm32"))]
         WeightMatrix::F32 { data, .. } => {
             shortlist_logits_f32(data, out_bias, u0, r, active_vocab, out0);
             shortlist_logits_f32(data, out_bias, u1, r, active_vocab, out1);

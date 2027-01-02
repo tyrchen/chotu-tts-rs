@@ -71,6 +71,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "glossa-cli"
+version = "0.3.0"
+dependencies = [
+ "glossa-core",
+]
+
+[[package]]
 name = "glossa-core"
 version = "0.3.0"
 dependencies = [

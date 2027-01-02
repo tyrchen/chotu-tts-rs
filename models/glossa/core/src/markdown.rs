@@ -472,6 +472,8 @@ pub fn extract_prose_for_analysis(units: &[DocumentUnit]) -> String {
 /// placeholder tokens (`XCode0`), and known proper nouns (`Rust`, `Linux`, `Ladybird`, ...)
 /// completely untouched.
 #[must_use]
+#[cold]
+#[inline(never)]
 pub fn normalize_title_case_heading(text: &str) -> String {
     // 1. Collect ASCII alphabetic word spans to test whether this line is genuinely Title-Case.
     let bytes = text.as_bytes();
@@ -567,122 +569,32 @@ fn is_plain_title_word(w: &str) -> bool {
         && b[1..].iter().all(|&c| c.is_ascii_lowercase() || c == b'\'')
 }
 
+const TITLE_STOPWORDS: &str = " a an the of in to for and or by at on is as be it my we no so \
+up do if vs via with from into about ";
+
+const KNOWN_PROPER_NOUNS_HEADING: &str = " I Rust Python Go Java Swift Kotlin Zig Ruby Linux \
+Windows Apple Google Meta Microsoft Amazon Nvidia Cloudflare Anthropic Claude Gemini Ladybird \
+Firefox Chrome Safari Electron Docker Kubernetes Pulumi Git Redis Kafka Nginx Stripe Slack Notion \
+Figma Discord Reddit Twitter Facebook Instagram Zhihu Geekbang Alibaba Tencent Huawei Xiaomi China \
+Chinese English Japan Japanese America American Europe European Glossa Tensa Operon Monday Tuesday \
+Wednesday Thursday Friday Saturday Sunday January February March April June July August September \
+October November December ";
+
 fn is_title_stopword(w: &str) -> bool {
-    matches!(
-        w.to_ascii_lowercase().as_str(),
-        "a" | "an"
-            | "the"
-            | "of"
-            | "in"
-            | "to"
-            | "for"
-            | "and"
-            | "or"
-            | "by"
-            | "at"
-            | "on"
-            | "is"
-            | "as"
-            | "be"
-            | "it"
-            | "my"
-            | "we"
-            | "no"
-            | "so"
-            | "up"
-            | "do"
-            | "if"
-            | "vs"
-            | "via"
-            | "with"
-            | "from"
-            | "into"
-            | "about"
-    )
+    let bytes = w.as_bytes();
+    if bytes.is_empty() || bytes.len() > 8 {
+        return false;
+    }
+    let mut low = [0u8; 8];
+    for (dst, &b) in low.iter_mut().zip(bytes.iter()) {
+        *dst = b.to_ascii_lowercase();
+    }
+    core::str::from_utf8(&low[..bytes.len()]).is_ok_and(|s| in_wordlist(TITLE_STOPWORDS, s))
 }
 
 fn is_known_proper_noun_heading(w: &str) -> bool {
     let stem = w.split('\'').next().unwrap_or(w);
-    matches!(
-        stem,
-        "I" | "Rust"
-            | "Python"
-            | "Go"
-            | "Java"
-            | "Swift"
-            | "Kotlin"
-            | "Zig"
-            | "Ruby"
-            | "Linux"
-            | "Windows"
-            | "Apple"
-            | "Google"
-            | "Meta"
-            | "Microsoft"
-            | "Amazon"
-            | "Nvidia"
-            | "Cloudflare"
-            | "Anthropic"
-            | "Claude"
-            | "Gemini"
-            | "Ladybird"
-            | "Firefox"
-            | "Chrome"
-            | "Safari"
-            | "Electron"
-            | "Docker"
-            | "Kubernetes"
-            | "Pulumi"
-            | "Git"
-            | "Redis"
-            | "Kafka"
-            | "Nginx"
-            | "Stripe"
-            | "Slack"
-            | "Notion"
-            | "Figma"
-            | "Discord"
-            | "Reddit"
-            | "Twitter"
-            | "Facebook"
-            | "Instagram"
-            | "Zhihu"
-            | "Geekbang"
-            | "Alibaba"
-            | "Tencent"
-            | "Huawei"
-            | "Xiaomi"
-            | "China"
-            | "Chinese"
-            | "English"
-            | "Japan"
-            | "Japanese"
-            | "America"
-            | "American"
-            | "Europe"
-            | "European"
-            | "Glossa"
-            | "Tensa"
-            | "Operon"
-            | "Monday"
-            | "Tuesday"
-            | "Wednesday"
-            | "Thursday"
-            | "Friday"
-            | "Saturday"
-            | "Sunday"
-            | "January"
-            | "February"
-            | "March"
-            | "April"
-            | "June"
-            | "July"
-            | "August"
-            | "September"
-            | "October"
-            | "November"
-            | "December"
-    )
+    in_wordlist(KNOWN_PROPER_NOUNS_HEADING, stem)
 }
 
 /// Returns `true` if `units` contain explicit technical Markdown constructs (fenced code blocks
@@ -749,7 +661,9 @@ pub fn shield_inline(text: &str) -> (String, InlineShield) {
         if bytes[i] == b'<'
             && (rem.starts_with("<https://") || rem.starts_with("<http://"))
             && let Some(rel_end) = rem.find('>')
-            && !rem[..rel_end].bytes().any(|b| b.is_ascii_whitespace())
+            && rem
+                .get(..rel_end)
+                .is_some_and(|s| !s.bytes().any(|b| b.is_ascii_whitespace()))
         {
             let full = text.get(i..i + rel_end + 1).unwrap_or("");
             let ph = shield.push(ShieldKind::Url, String::from(full));
@@ -1106,7 +1020,7 @@ fn is_horizontal_rule(line: &str) -> bool {
 
 fn is_table_line(line: &str) -> bool {
     let trimmed = line.trim();
-    trimmed.starts_with('|') && trimmed.len() >= 2 && trimmed[1..].contains('|')
+    trimmed.starts_with('|') && trimmed.get(1..).is_some_and(|s| s.contains('|'))
 }
 
 fn is_table_divider(line: &str) -> bool {

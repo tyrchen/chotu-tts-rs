@@ -1,6 +1,7 @@
 //! Custom GPU-fused differentiable super-ops for `glossa-train` (`tensa 0.21+`):
-//! - [`masked_sdpa`]: Batched 4D SDPA with optional additive padding bias, BF16 Tensor Core GEMMs
-//!   under `AutocastPolicy::Bf16`, and single-kernel FP32 `Tensor::softmax_bwd`.
+//! - [`masked_sdpa_bshd`] / [`fused_encoder_self_attn`]: Zero-transpose `[B, S, H, hd]` SDPA with
+//!   optional additive padding bias, BF16 Tensor Core GEMMs under `AutocastPolicy::Bf16`, and
+//!   single-kernel FP32 `Tensor::softmax_bwd`.
 //! - [`ssru_parallel_scan`]: Single-kernel FP32 fused affine recurrence scan for the Glossa SSRU
 //!   recurrence `s_t = f_t * s_{t-1} + (1 - f_t) * c_t` with exact reverse-scan backward.
 //! - [`chunked_factorized_copy_loss`]: Memory-bounded chunked factorized output head +
@@ -40,129 +41,8 @@ fn ensure_dtype<B: PrimBackend>(t: &Tensor<B>, target: DType) -> tensa_tensor::R
 }
 
 // ================================================================================================
-// 1. Batched Masked SDPA with fused `Tensor::softmax_bwd`
+// 1. Zero-Transpose `[B, S, H, hd]` Masked SDPA & Fused Encoder Self-Attention
 // ================================================================================================
-
-#[derive(Debug)]
-struct MaskedSdpaFn<B: PrimBackend> {
-    attn_bias: Option<Tensor<B>>,
-    scale: f32,
-    save_for_bwd: bool,
-}
-
-impl<B: PrimBackend> CustomFunction<B> for MaskedSdpaFn<B> {
-    fn name(&self) -> &'static str {
-        "GlossaMaskedSdpa"
-    }
-
-    fn forward(
-        &self,
-        ctx: &mut FunctionCtx<B>,
-        inputs: &[Tensor<B>],
-    ) -> tensa_autograd::Result<Tensor<B>> {
-        let q = inputs[0].contiguous()?;
-        let k = inputs[1].contiguous()?;
-        let v = inputs[2].contiguous()?;
-        let is_bf16 =
-            q.dtype() == DType::BF16 && k.dtype() == DType::BF16 && v.dtype() == DType::BF16;
-
-        let mut scores = if is_bf16 {
-            q.matmul_transposed_scaled_f32_out(&k, false, true, self.scale)?
-        } else {
-            q.matmul_transposed_scaled(&k, false, true, self.scale)?
-        };
-        if let Some(bias) = &self.attn_bias {
-            scores = scores.add(bias)?;
-        }
-        let probs_f32 = scores.softmax(-1)?;
-        let probs_mm = if is_bf16 {
-            probs_f32.to_dtype(DType::BF16)?
-        } else {
-            probs_f32.clone()
-        };
-        let out = probs_mm.matmul(&v)?;
-        if self.save_for_bwd {
-            ctx.save_for_backward(vec![q, k, v, probs_f32]);
-        }
-        Ok(out)
-    }
-
-    fn backward(
-        &self,
-        ctx: &FunctionCtx<B>,
-        grad_output: &Variable<B>,
-    ) -> tensa_autograd::Result<Vec<Option<Variable<B>>>> {
-        let saved = ctx.saved_tensors();
-        let q = &saved[0];
-        let k = &saved[1];
-        let v = &saved[2];
-        let probs_f32 = &saved[3];
-        let is_bf16 = q.dtype() == DType::BF16;
-
-        let g = if is_bf16 {
-            ensure_dtype(grad_output.data(), DType::BF16)?
-        } else {
-            grad_output.data().contiguous()?
-        };
-        let probs_mm = if is_bf16 {
-            probs_f32.to_dtype(DType::BF16)?
-        } else {
-            probs_f32.clone()
-        };
-        let dv = probs_mm.matmul_transposed(&g, true, false)?;
-        let dp = if is_bf16 {
-            g.matmul_transposed_scaled_f32_out(v, false, true, 1.0)?
-        } else {
-            g.matmul_transposed(v, false, true)?
-        };
-        let ds_f32 = Tensor::softmax_bwd(&dp, probs_f32, self.scale)?;
-        let ds_mm = if is_bf16 {
-            ds_f32.to_dtype(DType::BF16)?
-        } else {
-            ds_f32
-        };
-        let dq = ds_mm.matmul(k)?;
-        let dk = ds_mm.matmul_transposed(q, true, false)?;
-
-        Ok(vec![
-            Some(Variable::constant(dq)),
-            Some(Variable::constant(dk)),
-            Some(Variable::constant(dv)),
-        ])
-    }
-}
-
-/// Differentiable batched 4D SDPA (`[B, H, S_q, hd]` x `[B, H, S_kv, hd]`) with optional
-/// additive padding bias `[B, 1, 1, S_kv]` and fused `Tensor::softmax_bwd`.
-#[allow(dead_code)]
-pub fn masked_sdpa<B: PrimBackend>(
-    q: &Variable<B>,
-    k: &Variable<B>,
-    v: &Variable<B>,
-    attn_bias: Option<&Tensor<B>>,
-    scale: f32,
-) -> TrainResult<Variable<B>> {
-    let (q_in, k_in, v_in) = if autocast_compute_dtype() == Some(DType::BF16) {
-        (
-            autocast_var(q, DType::BF16).map_err(map_err)?,
-            autocast_var(k, DType::BF16).map_err(map_err)?,
-            autocast_var(v, DType::BF16).map_err(map_err)?,
-        )
-    } else {
-        (q.clone(), k.clone(), v.clone())
-    };
-    let save_for_bwd =
-        is_grad_enabled() && (q_in.requires_grad() || k_in.requires_grad() || v_in.requires_grad());
-    apply_custom(
-        MaskedSdpaFn {
-            attn_bias: attn_bias.cloned(),
-            scale,
-            save_for_bwd,
-        },
-        &[&q_in, &k_in, &v_in],
-    )
-    .map_err(map_err)
-}
 
 #[derive(Debug)]
 struct MaskedSdpaBshdFn<B: PrimBackend> {
@@ -2188,102 +2068,28 @@ mod tests {
         Ok(())
     }
 
-    #[test]
-    fn masked_sdpa_matches_naive_forward_and_backward() -> TrainResult<()> {
-        let dev = cpu_dev();
-        let (b, h, sq, sk, hd) = (2, 3, 5, 7, 4);
-        let scale = 1.0 / (hd as f32).sqrt();
-        let mk = |n: usize, seed: usize| -> Vec<f32> {
-            (0..n)
-                .map(|i| (((i * 29 + seed * 13) % 101) as f32 / 50.5) - 1.0)
-                .collect()
-        };
-        let qd = mk(b * h * sq * hd, 1);
-        let kd = mk(b * h * sk * hd, 2);
-        let vd = mk(b * h * sk * hd, 3);
-        let gd = mk(b * h * sq * hd, 4);
-        let bias_d = vec![
-            0.0, 0.0, 0.0, 0.0, -1e9, -1e9, -1e9, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, -1e9,
-        ];
-        let bias_t = Tensor::from_slice_f32(&dev, &bias_d, [b, 1, 1, sk]).map_err(map_err)?;
-        let g_v =
-            Variable::constant(Tensor::from_slice_f32(&dev, &gd, [b, h, sq, hd]).map_err(map_err)?);
-
-        let q1 = Variable::new(
-            Tensor::from_slice_f32(&dev, &qd, [b, h, sq, hd]).map_err(map_err)?,
-            true,
-        );
-        let k1 = Variable::new(
-            Tensor::from_slice_f32(&dev, &kd, [b, h, sk, hd]).map_err(map_err)?,
-            true,
-        );
-        let v1 = Variable::new(
-            Tensor::from_slice_f32(&dev, &vd, [b, h, sk, hd]).map_err(map_err)?,
-            true,
-        );
-        let out1 = q1
-            .matmul_transposed(&k1, false, true)
+    fn naive_masked_sdpa<B: PrimBackend>(
+        q: &Variable<B>,
+        k: &Variable<B>,
+        v: &Variable<B>,
+        attn_bias: Option<&Tensor<B>>,
+        scale: f32,
+    ) -> TrainResult<Variable<B>> {
+        let mut scores = q
+            .matmul_transposed(k, false, true)
             .map_err(map_err)?
             .mul_scalar(scale)
-            .map_err(map_err)?
-            .add(&Variable::constant(bias_t.clone()))
-            .map_err(map_err)?
+            .map_err(map_err)?;
+        if let Some(bias) = attn_bias {
+            scores = scores
+                .add(&Variable::constant(bias.clone()))
+                .map_err(map_err)?;
+        }
+        scores
             .softmax(-1)
             .map_err(map_err)?
-            .matmul(&v1)
-            .map_err(map_err)?;
-        out1.mul(&g_v)
-            .map_err(map_err)?
-            .sum_all()
-            .map_err(map_err)?
-            .backward()
-            .map_err(map_err)?;
-
-        let q2 = Variable::new(
-            Tensor::from_slice_f32(&dev, &qd, [b, h, sq, hd]).map_err(map_err)?,
-            true,
-        );
-        let k2 = Variable::new(
-            Tensor::from_slice_f32(&dev, &kd, [b, h, sk, hd]).map_err(map_err)?,
-            true,
-        );
-        let v2 = Variable::new(
-            Tensor::from_slice_f32(&dev, &vd, [b, h, sk, hd]).map_err(map_err)?,
-            true,
-        );
-        let out2 = masked_sdpa(&q2, &k2, &v2, Some(&bias_t), scale)?;
-        out2.mul(&g_v)
-            .map_err(map_err)?
-            .sum_all()
-            .map_err(map_err)?
-            .backward()
-            .map_err(map_err)?;
-
-        assert!(
-            max_abs_diff(
-                &out1.data().to_vec_f32().map_err(map_err)?,
-                &out2.data().to_vec_f32().map_err(map_err)?
-            ) < 1e-5
-        );
-        assert!(
-            max_abs_diff(
-                &q1.grad().expect("q1").to_vec_f32().map_err(map_err)?,
-                &q2.grad().expect("q2").to_vec_f32().map_err(map_err)?
-            ) < 1e-5
-        );
-        assert!(
-            max_abs_diff(
-                &k1.grad().expect("k1").to_vec_f32().map_err(map_err)?,
-                &k2.grad().expect("k2").to_vec_f32().map_err(map_err)?
-            ) < 1e-5
-        );
-        assert!(
-            max_abs_diff(
-                &v1.grad().expect("v1").to_vec_f32().map_err(map_err)?,
-                &v2.grad().expect("v2").to_vec_f32().map_err(map_err)?
-            ) < 1e-5
-        );
-        Ok(())
+            .matmul(v)
+            .map_err(map_err)
     }
 
     #[test]
@@ -2537,7 +2343,7 @@ mod tests {
             .map_err(map_err)?
             .transpose(1, 2)
             .map_err(map_err)?;
-        let ctx1 = masked_sdpa(&q1, &k1, &v1, Some(&bias), scale)?
+        let ctx1 = naive_masked_sdpa(&q1, &k1, &v1, Some(&bias), scale)?
             .transpose(1, 2)
             .map_err(map_err)?
             .reshape([b, s, d])
@@ -3164,7 +2970,7 @@ mod tests {
         let g_v =
             Variable::constant(Tensor::from_slice_f32(&dev, &gd, [b, t, h, hd]).map_err(map_err)?);
 
-        // Reference via [B, H, T, hd] masked_sdpa.
+        // Reference via [B, H, T, hd] naive_masked_sdpa.
         let q1 = Variable::new(
             Tensor::from_slice_f32(&dev, &qd, [b, t, h, hd]).map_err(map_err)?,
             true,
@@ -3177,7 +2983,7 @@ mod tests {
             Tensor::from_slice_f32(&dev, &vd, [b, s, h, hd]).map_err(map_err)?,
             true,
         );
-        let out1 = masked_sdpa(
+        let out1 = naive_masked_sdpa(
             &q1.transpose(1, 2).map_err(map_err)?,
             &k1.transpose(1, 2).map_err(map_err)?,
             &v1.transpose(1, 2).map_err(map_err)?,

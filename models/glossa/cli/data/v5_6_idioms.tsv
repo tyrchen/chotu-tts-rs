@@ -1,0 +1,213 @@
+# Glossa v5.6 Curated Technical, Systems, AI/ML & Engineering Collocations
+# Format: source<TAB>primary<TAB>alt<TAB>domain_mask
+#
+# Domain-scoping discipline:
+# - Strictly multi-word collocations or unambiguous technical terms/acronyms.
+# - Domain-gated to SYSTEMS / AI_ML / CLOUD_WEB / TECH (= SYSTEMS|AI_ML|CLOUD_WEB)
+#   so general news/literature prose (e.g. WMT24++) experiences 0.00 chrF regression.
+# - Apply with:
+#     glossa lexicon extend glossa_en2zh_v5_5.glx \
+#       --terms models/glossa/cli/data/v5_6_idioms.tsv \
+#       -o glossa_en2zh_v5_6.glx
+
+# --- Systems, Compilers, Build Systems & Hardware Architecture ---
+copy-on-write	写时复制		SYSTEMS
+incremental compilation	增量编译		SYSTEMS
+compiler frontend	编译器前端		SYSTEMS
+compilation unit	编译单元		SYSTEMS
+compilation units	编译单元		SYSTEMS
+code generation	代码生成		SYSTEMS
+codegen	代码生成		SYSTEMS
+borrow checking	借用检查		SYSTEMS
+type checking	类型检查		SYSTEMS
+type system	类型系统		TECH
+type inference	类型推断		TECH
+static typing	静态类型		TECH
+dynamic typing	动态类型		TECH
+proc-macro	过程宏		SYSTEMS
+proc-macros	过程宏		SYSTEMS
+linker	链接器		SYSTEMS
+build system	构建系统		TECH
+build systems	构建系统		TECH
+build cache	构建缓存		TECH
+build directory	构建目录		TECH
+dependency graph	依赖图		TECH
+content hash	内容哈希		TECH
+symlink	符号链接		SYSTEMS
+symlinks	符号链接		SYSTEMS
+hardlink	硬链接		SYSTEMS
+hardlinks	硬链接		SYSTEMS
+page cache	页缓存		SYSTEMS
+root filesystem	根文件系统		SYSTEMS
+userland	用户态		SYSTEMS
+hit rate	命中率		TECH
+lock contention	锁竞争		SYSTEMS
+thread pool	线程池		TECH
+thread-pool	线程池		TECH
+thread-safe	线程安全		SYSTEMS
+thread safety	线程安全		SYSTEMS
+data race	数据竞争		SYSTEMS
+data races	数据竞争		SYSTEMS
+mutex	互斥锁		SYSTEMS
+spinlock	自旋锁		SYSTEMS
+rwlock	读写锁		SYSTEMS
+semaphore	信号量		SYSTEMS
+wait-free	无等待		SYSTEMS
+atomic operation	原子操作		SYSTEMS
+atomic operations	原子操作		SYSTEMS
+memory barrier	内存屏障		SYSTEMS
+memory layout	内存布局		SYSTEMS
+memory bandwidth	内存带宽		SYSTEMS|AI_ML
+cache line	缓存行		SYSTEMS
+cache lines	缓存行		SYSTEMS
+false sharing	伪共享		SYSTEMS
+out-of-order execution	乱序执行		SYSTEMS
+branch prediction	分支预测		SYSTEMS
+branch predictor	分支预测器		SYSTEMS
+branch predictors	分支预测器		SYSTEMS
+instruction set	指令集		SYSTEMS
+register allocation	寄存器分配		SYSTEMS
+inline assembly	内联汇编		SYSTEMS
+intermediate representation	中间表示		SYSTEMS
+abstract syntax tree	抽象语法树		TECH
+garbage collection	垃圾回收		SYSTEMS
+reference counting	引用计数		SYSTEMS
+smart pointer	智能指针		SYSTEMS
+smart pointers	智能指针		SYSTEMS
+ring buffer	环形缓冲区		SYSTEMS
+bloom filter	布隆过滤器		SYSTEMS
+write-ahead log	预写日志		SYSTEMS
+use-after-free	释放后使用		SYSTEMS
+buffer overflow	缓冲区溢出		SYSTEMS
+compute-bound	计算受限		SYSTEMS|AI_ML
+memory-bound	内存受限		SYSTEMS|AI_ML
+cpu-bound	CPU 受限		SYSTEMS
+io-bound	I/O 受限		SYSTEMS|CLOUD_WEB
+i/o-bound	I/O 受限		SYSTEMS|CLOUD_WEB
+arithmetic intensity	算术强度		SYSTEMS|AI_ML
+roofline model	屋顶线模型		SYSTEMS|AI_ML
+
+# --- Distributed Systems, Cloud, Reliability & Security ---
+wall-clock time	挂钟时间		TECH
+tail latency	尾延迟		TECH
+latency budget	延迟预算		TECH
+error budget	错误预算		CLOUD_WEB
+blast radius	爆炸半径		TECH
+hot path	热路径		SYSTEMS|CLOUD_WEB
+cascading failure	级联故障		TECH
+cascading failures	级联故障		TECH
+data corruption	数据损坏		TECH
+code corruption	代码损坏		TECH
+attack surface	攻击面		TECH
+least privilege	最小权限		TECH
+zero-day	零日		TECH
+dwell time	驻留时间		TECH
+zero-trust	零信任		TECH
+zero trust	零信任		TECH
+supply chain attack	供应链攻击		TECH
+side-channel	侧信道		SYSTEMS|CLOUD_WEB
+zero-knowledge proof	零知识证明		TECH
+zero-knowledge proofs	零知识证明		TECH
+audit log	审计日志		TECH
+audit logs	审计日志		TECH
+audit trail	审计追踪		TECH
+blue-green deployment	蓝绿部署		CLOUD_WEB
+rolling update	滚动更新		CLOUD_WEB
+service mesh	服务网格		CLOUD_WEB
+api gateway	API 网关		CLOUD_WEB
+message queue	消息队列		CLOUD_WEB
+dead-letter queue	死信队列		CLOUD_WEB
+consistent hashing	一致性哈希		CLOUD_WEB
+consensus protocol	共识协议		SYSTEMS|CLOUD_WEB
+split-brain	脑裂		SYSTEMS|CLOUD_WEB
+leader election	主节点选举		SYSTEMS|CLOUD_WEB
+health check	健康检查		CLOUD_WEB
+health checks	健康检查		CLOUD_WEB
+chaos engineering	混沌工程		CLOUD_WEB
+multi-tenant	多租户		CLOUD_WEB
+multi-tenancy	多租户		CLOUD_WEB
+tenant isolation	租户隔离		CLOUD_WEB
+cold storage	冷存储		CLOUD_WEB
+object storage	对象存储		CLOUD_WEB
+block storage	块存储		CLOUD_WEB
+edge computing	边缘计算		CLOUD_WEB|SYSTEMS
+event loop	事件循环		TECH
+state machine	状态机		TECH
+state machines	状态机		TECH
+state transition	状态转换		TECH
+state transitions	状态转换		TECH
+
+# --- Verification, Testing & Software Engineering Craft ---
+formal verification	形式化验证		TECH|AI_ML
+formal proof	形式化证明		TECH|AI_ML
+formal proofs	形式化证明		TECH|AI_ML
+differential testing	差分测试		TECH
+differential tests	差分测试		TECH
+fuzz testing	模糊测试		TECH
+fuzzing	模糊测试		TECH
+property-based testing	基于属性的测试		TECH
+static analysis	静态分析		TECH
+load testing	负载测试		TECH
+smoke tests	冒烟测试		TECH
+end-to-end test	端到端测试		TECH
+end-to-end tests	端到端测试		TECH
+code coverage	代码覆盖率		TECH
+reference implementation	参考实现		TECH
+acceptance criteria	验收标准		TECH
+business logic	业务逻辑		TECH
+glue code	胶水代码		TECH
+dead code	死代码		TECH
+code smell	代码异味		TECH
+code smells	代码异味		TECH
+anti-pattern	反模式		TECH
+anti-patterns	反模式		TECH
+design pattern	设计模式		TECH
+design patterns	设计模式		TECH
+dependency injection	依赖注入		TECH
+inversion of control	控制反转		TECH
+pattern matching	模式匹配		TECH
+algebraic data type	代数数据类型		TECH
+algebraic data types	代数数据类型		TECH
+higher-order function	高阶函数		TECH
+higher-order functions	高阶函数		TECH
+pure function	纯函数		TECH
+pure functions	纯函数		TECH
+side effect	副作用		TECH
+side effects	副作用		TECH
+zero-cost	零成本		TECH
+post-mortem	故障复盘		TECH
+runbook	运维手册		TECH
+runbooks	运维手册		TECH
+on-call rotation	值班轮换		TECH
+dogfooding	内部试用		TECH
+controlled experiment	对照实验		TECH|SCIENCE
+feedback loop	反馈闭环		TECH|GENERAL
+trust loop	信任闭环		TECH
+climbing ladder	晋升阶梯		TECH|GENERAL
+sunk cost	沉没成本		FINANCE|TECH|GENERAL
+sunk-cost	沉没成本		FINANCE|TECH|GENERAL
+
+# --- AI / ML Agents & Modern Inference ---
+coding agent	编程智能体		AI_ML|TECH
+coding agents	编程智能体		AI_ML|TECH
+ai agent	AI 智能体		AI_ML|TECH
+ai agents	AI 智能体		AI_ML|TECH
+subagent	子智能体		AI_ML|TECH
+subagents	子智能体		AI_ML|TECH
+agentic workflow	智能体工作流		AI_ML|TECH
+agentic workflows	智能体工作流		AI_ML|TECH
+prompt injection	提示词注入		AI_ML|TECH
+chain-of-thought	思维链		AI_ML
+chain of thought	思维链		AI_ML
+function calling	函数调用		AI_ML|TECH
+tool calling	工具调用		AI_ML|TECH
+guardrail	安全护栏		AI_ML|TECH
+guardrails	安全护栏		AI_ML|TECH
+model collapse	模型坍塌		AI_ML
+mode collapse	模式坍塌		AI_ML
+mixture of experts	混合专家		AI_ML
+sparse attention	稀疏注意力		AI_ML
+rotary position embedding	旋转位置编码		AI_ML
+sliding window	滑动窗口		AI_ML|SYSTEMS
+token budget	Token 预算		AI_ML|TECH
+

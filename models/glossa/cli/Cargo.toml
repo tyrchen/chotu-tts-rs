@@ -1,0 +1,23 @@
+[package]
+name = "glossa-cli"
+description = "Pure-Rust Markdown translator, .glx lexicon extender, and chrF evaluator CLI powered by glossa-core"
+version.workspace = true
+authors.workspace = true
+edition.workspace = true
+license-file.workspace = true
+readme = "README.md"
+repository.workspace = true
+homepage.workspace = true
+rust-version.workspace = true
+keywords = ["glossa", "mt", "translation", "markdown", "cli"]
+categories = ["command-line-utilities", "text-processing"]
+
+[[bin]]
+name = "glossa"
+path = "src/main.rs"
+
+[dependencies]
+glossa-core = { path = "../core" }
+
+[lints]
+workspace = true
