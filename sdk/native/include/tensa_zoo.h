@@ -1,22 +1,30 @@
 /*
  * tensa_zoo.h — Unified C99/C++ FFI header for tensa-zoo native edge AI engines.
  *
- * Exposes 7 pure-Rust inference engines compiled into libtensa_zoo_ffi:
- *   1. Silero VAD v5        (tz_vad_*)
- *   2. GTCRN Speech Denoise (tz_gtcrn_*)
- *   3. OpenWakeWord KWS     (tz_oww_*)
- *   4. BGE-small-zh-v1.5    (tz_bge_*)
- *   5. YuNet Face Detection (tz_yunet_*)
- *   6. Real-ESRGAN x4v3     (tz_esrgan_*)
- *   7. TinyStories-33M LM   (tz_tinystories_*)
+ * Exposes 13 pure-Rust inference engines compiled into libtensa_zoo_ffi:
+ *    1. Silero VAD v5          (tz_vad_*)
+ *    2. GTCRN Speech Denoise   (tz_gtcrn_*)
+ *    3. OpenWakeWord KWS       (tz_oww_*)
+ *    4. BGE-small-zh-v1.5      (tz_bge_*)
+ *    5. YuNet Face Detection   (tz_yunet_*)
+ *    6. Real-ESRGAN x4v3       (tz_esrgan_*)
+ *    7. TinyStories-33M LM     (tz_tinystories_*)
+ *    8. SmolLM2-135M-Instruct  (tz_smollm2_*)
+ *    9. Glossa EN->ZH NMT      (tz_glossa_*)
+ *   10. PP-OCRv5 Mobile OCR    (tz_ppocr_*)
+ *   11. TinyASR Bilingual ASR  (tz_tinyasr_*)
+ *   12. Chotu-TTS v0.3 Speech  (tz_chotu_tts_*)
+ *   13. MiniLM-L6-v2 Reranker  (tz_reranker_*)
  *
  * Thread safety:
  *   - Error strings returned by tz_last_error() are thread-local and remain
  *     valid until the next tz_* call on the same thread.
- *   - Mutable handles (SileroVad, Gtcrn, OpenWakeWord, TinyStories) must not
- *     be mutated concurrently from multiple threads without external locking.
- *   - Immutable handles (BgeZh, YuNet, RealEsrgan) are safe for concurrent
- *     read-only inference calls across threads.
+ *   - Mutable handles (SileroVad, Gtcrn, OpenWakeWord, TinyStories, SmolLm2,
+ *     ChotuTts; and Glossa during tz_glossa_load_lexicon) must not be mutated
+ *     concurrently from multiple threads without external locking.
+ *   - Immutable handles (BgeZh, YuNet, RealEsrgan, PpOcr, TinyAsr,
+ *     MiniLmReranker, and Glossa during tz_glossa_translate) are safe for
+ *     concurrent read-only inference calls across threads.
  *   - Calling any tz_*_free(NULL) is a safe no-op.
  */
 
@@ -66,6 +74,20 @@ typedef struct TzFaceBox {
     float landmarks[10];
 } TzFaceBox;
 
+/**
+ * Token streaming callback invoked synchronously by tz_smollm2_chat_stream().
+ *
+ * token_utf8 is a valid NUL-terminated UTF-8 chunk of length token_len bytes
+ * valid only for the duration of the callback invocation.
+ *
+ * Return 0 to stop generation early, or any non-zero value to continue.
+ */
+typedef int (*tz_token_callback)(
+    const char *token_utf8,
+    size_t token_len,
+    void *user_data
+);
+
 /** Opaque handle for streaming Silero VAD v5 (16 kHz, 512-sample chunks). */
 typedef struct TzSileroVad TzSileroVad;
 
@@ -87,8 +109,26 @@ typedef struct TzRealEsrgan TzRealEsrgan;
 /** Opaque handle for TinyStories-33M GPT-Neo causal language model. */
 typedef struct TzTinyStories TzTinyStories;
 
+/** Opaque handle for SmolLM2-135M-Instruct ChatML GQA language model. */
+typedef struct TzSmolLm2 TzSmolLm2;
+
+/** Opaque handle for Glossa EN->ZH Markdown neural machine translator. */
+typedef struct TzGlossa TzGlossa;
+
+/** Opaque handle for PP-OCRv5 Mobile bilingual text detection & recognition. */
+typedef struct TzPpOcr TzPpOcr;
+
+/** Opaque handle for TinyASR bilingual Zapformer/Zipformer + TDT ASR. */
+typedef struct TzTinyAsr TzTinyAsr;
+
+/** Opaque handle for Chotu-TTS v0.3 streaming 24 kHz speech synthesizer. */
+typedef struct TzChotuTts TzChotuTts;
+
+/** Opaque handle for MiniLM-L6-v2 cross-encoder semantic reranker. */
+typedef struct TzMiniLmReranker TzMiniLmReranker;
+
 /**
- * Returns the null-terminated library version string (e.g. "0.2.0").
+ * Returns the null-terminated library version string (e.g. "0.4.0").
  * The returned pointer has static lifetime and is never NULL.
  */
 const char *tz_version(void);
@@ -345,6 +385,239 @@ TzStatus tz_tinystories_generate(
     char *out_buf,
     size_t out_cap,
     size_t *out_len
+);
+
+/* ========================================================================= */
+/* 8. SmolLM2-135M-Instruct Chat LLM (smollm2-core)                          */
+/* ========================================================================= */
+
+/**
+ * Creates a SmolLM2-135M-Instruct engine from an in-memory .sllm checkpoint.
+ * Returns NULL on failure (inspect tz_last_error()).
+ */
+TzSmolLm2 *tz_smollm2_create(const uint8_t *model_bytes, size_t model_len);
+
+/** Frees a SmolLM2 handle. Passing NULL is a safe no-op. */
+void tz_smollm2_free(TzSmolLm2 *handle);
+
+/** Clears the KV-cache to start a fresh chat conversation. */
+TzStatus tz_smollm2_reset(TzSmolLm2 *handle);
+
+/**
+ * Runs a ChatML assistant turn and writes the NUL-terminated UTF-8 reply into
+ * out_buf. Starts a new conversation when the KV-cache is empty or appends a
+ * follow-up user turn onto the active conversation until tz_smollm2_reset().
+ *
+ * Passing system_utf8 == NULL or "" uses SmolLM2's default system prompt.
+ * If out_len is non-NULL, receives the UTF-8 byte length excluding NUL.
+ */
+TzStatus tz_smollm2_chat(
+    TzSmolLm2 *handle,
+    const char *system_utf8,
+    const char *user_utf8,
+    size_t max_new_tokens,
+    float temperature,
+    size_t top_k,
+    float top_p,
+    uint64_t seed,
+    char *out_buf,
+    size_t out_cap,
+    size_t *out_len
+);
+
+/**
+ * Streams a ChatML assistant turn token-by-token via callback.
+ *
+ * Returning 0 from callback stops generation early (returns TZ_OK); returning
+ * any non-zero value continues. If out_tokens_generated is non-NULL, receives
+ * the number of tokens generated.
+ */
+TzStatus tz_smollm2_chat_stream(
+    TzSmolLm2 *handle,
+    const char *system_utf8,
+    const char *user_utf8,
+    size_t max_new_tokens,
+    float temperature,
+    size_t top_k,
+    float top_p,
+    uint64_t seed,
+    tz_token_callback callback,
+    void *user_data,
+    size_t *out_tokens_generated
+);
+
+/* ========================================================================= */
+/* 9. Glossa EN->ZH Markdown Translator (glossa-core)                        */
+/* ========================================================================= */
+
+/**
+ * Creates a Glossa translator from in-memory .glm weights and UTF-8 vocab JSON
+ * bytes (with an empty lexicon; optionally call tz_glossa_load_lexicon()).
+ * Returns NULL on failure (inspect tz_last_error()).
+ */
+TzGlossa *tz_glossa_create(
+    const uint8_t *model_bytes,
+    size_t model_len,
+    const uint8_t *vocab_json_bytes,
+    size_t vocab_json_len
+);
+
+/** Frees a Glossa handle. Passing NULL is a safe no-op. */
+void tz_glossa_free(TzGlossa *handle);
+
+/**
+ * Loads or replaces the optional .glx bilingual lexicon + lexical shortlist
+ * pack on an existing Glossa handle.
+ */
+TzStatus tz_glossa_load_lexicon(
+    TzGlossa *handle,
+    const uint8_t *lexicon_bytes,
+    size_t lexicon_len
+);
+
+/**
+ * Translates NUL-terminated UTF-8 English Markdown or plain text into Chinese
+ * and writes the NUL-terminated UTF-8 result into out_buf.
+ *
+ * If out_len is non-NULL, receives the UTF-8 byte length excluding NUL.
+ */
+TzStatus tz_glossa_translate(
+    const TzGlossa *handle,
+    const char *text_utf8,
+    char *out_buf,
+    size_t out_cap,
+    size_t *out_len
+);
+
+/* ========================================================================= */
+/* 10. PP-OCRv5 Mobile Bilingual OCR (pp-ocrv5-core)                         */
+/* ========================================================================= */
+
+/**
+ * Creates a PP-OCRv5 Mobile OCR engine from an in-memory .pocr checkpoint.
+ * Returns NULL on failure (inspect tz_last_error()).
+ */
+TzPpOcr *tz_ppocr_create(const uint8_t *model_bytes, size_t model_len);
+
+/** Frees a PP-OCRv5 handle. Passing NULL is a safe no-op. */
+void tz_ppocr_free(TzPpOcr *handle);
+
+/**
+ * Runs end-to-end text detection + line recognition on an RGBA8 image buffer
+ * (rgba_len >= width * height * 4) and writes a NUL-terminated UTF-8 JSON
+ * array of {"x1":..,"y1":..,"x2":..,"y2":..,"text":"..","confidence":..}
+ * objects into out_json_buf.
+ */
+TzStatus tz_ppocr_recognize_rgba(
+    const TzPpOcr *handle,
+    const uint8_t *rgba,
+    size_t rgba_len,
+    size_t width,
+    size_t height,
+    char *out_json_buf,
+    size_t out_cap,
+    size_t *out_len
+);
+
+/* ========================================================================= */
+/* 11. TinyASR Bilingual ASR (tinyasr-core)                                  */
+/* ========================================================================= */
+
+/**
+ * Creates a TinyASR engine from an in-memory .tzf (TZF3-TZF8) checkpoint.
+ * Returns NULL on failure (inspect tz_last_error()).
+ */
+TzTinyAsr *tz_tinyasr_create(const uint8_t *model_bytes, size_t model_len);
+
+/** Frees a TinyASR handle. Passing NULL is a safe no-op. */
+void tz_tinyasr_free(TzTinyAsr *handle);
+
+/**
+ * Transcribes 16 kHz mono f32 PCM samples and writes the NUL-terminated UTF-8
+ * transcript into out_buf.
+ *
+ * Passing beam_size == 0 selects greedy decoding (beam_size = 1). lang_idx
+ * selects the target language slot (0 = default).
+ */
+TzStatus tz_tinyasr_transcribe(
+    const TzTinyAsr *handle,
+    const float *pcm_16k,
+    size_t pcm_len,
+    size_t lang_idx,
+    size_t beam_size,
+    char *out_buf,
+    size_t out_cap,
+    size_t *out_len
+);
+
+/* ========================================================================= */
+/* 12. Chotu-TTS v0.3 Streaming Speech Synthesis (chotu-tts-core)            */
+/* ========================================================================= */
+
+/**
+ * Creates a Chotu-TTS v0.3 streaming engine from an in-memory .ctts buffer.
+ * Returns NULL on failure (inspect tz_last_error()).
+ */
+TzChotuTts *tz_chotu_tts_create(const uint8_t *model_bytes, size_t model_len);
+
+/** Frees a Chotu-TTS handle. Passing NULL is a safe no-op. */
+void tz_chotu_tts_free(TzChotuTts *handle);
+
+/** Resets streaming KV caches, conv buffers, phase, and overlap-add tail. */
+TzStatus tz_chotu_tts_reset(TzChotuTts *handle);
+
+/** Returns the output sample rate in Hz (24000), or 0 if handle is NULL. */
+uint32_t tz_chotu_tts_sample_rate(const TzChotuTts *handle);
+
+/**
+ * Synthesizes 24 kHz mono f32 PCM from phoneme IDs and an optional 224-float
+ * speaker voice embedding (pass voice_vec == NULL and voice_len == 0 for a
+ * neutral zero voice vector).
+ *
+ * Passing commit_len == 0 commits all phoneme_len tokens. If out_written is
+ * non-NULL, receives the number of PCM samples synthesized (or required when
+ * TZ_ERR_BUFFER_TOO_SMALL).
+ */
+TzStatus tz_chotu_tts_synthesize(
+    TzChotuTts *handle,
+    const uint32_t *phoneme_ids,
+    size_t phoneme_len,
+    const float *voice_vec,
+    size_t voice_len,
+    size_t commit_len,
+    float *pcm_out,
+    size_t out_cap,
+    size_t *out_written
+);
+
+/* ========================================================================= */
+/* 13. MiniLM-L6-v2 Cross-Encoder Reranker (minilm-reranker-core)            */
+/* ========================================================================= */
+
+/**
+ * Creates a MiniLM-L6-v2 reranker from an in-memory .rerank checkpoint buffer.
+ * Returns NULL on failure (inspect tz_last_error()).
+ */
+TzMiniLmReranker *tz_reranker_create(const uint8_t *model_bytes, size_t model_len);
+
+/** Frees a MiniLM-Reranker handle. Passing NULL is a safe no-op. */
+void tz_reranker_free(TzMiniLmReranker *handle);
+
+/**
+ * Scores a NUL-terminated UTF-8 (query, passage) pair.
+ *
+ * Writes the raw relevance logit to *out_logit (if non-NULL) and the sigmoid
+ * probability in (0.0, 1.0) to *out_score (if non-NULL). At least one of
+ * out_logit or out_score must be non-NULL. Passing max_len == 0 uses the
+ * model's maximum sequence length (512).
+ */
+TzStatus tz_reranker_score(
+    const TzMiniLmReranker *handle,
+    const char *query_utf8,
+    const char *passage_utf8,
+    size_t max_len,
+    float *out_logit,
+    float *out_score
 );
 
 #ifdef __cplusplus

@@ -1,5 +1,6 @@
 package io.tensazoo.nativeffi
 
+import com.sun.jna.Callback
 import com.sun.jna.Library
 import com.sun.jna.Native
 import com.sun.jna.Pointer
@@ -40,6 +41,12 @@ data class FaceBox(
     val landmarks: List<FaceLandmark>,
 )
 
+/** Relevance score pair returned by [MiniLmReranker.score]. */
+data class RerankScore(
+    val logit: Float,
+    val score: Float,
+)
+
 /** JNA struct matching `TzFaceBox` in `tensa_zoo.h`. */
 @Structure.FieldOrder("x1", "y1", "x2", "y2", "score", "landmarks")
 open class TzFaceBoxStruct : Structure {
@@ -64,6 +71,12 @@ open class TzFaceBoxStruct : Structure {
             score = score,
             landmarks = List(5) { i -> FaceLandmark(landmarks[i * 2], landmarks[i * 2 + 1]) },
         )
+}
+
+/** JNA callback matching `tz_token_callback` in `tensa_zoo.h`. */
+fun interface TzTokenCallback : Callback {
+    /** Return `0` to stop generation early, or non-zero to continue. */
+    fun invoke(tokenUtf8: Pointer?, tokenLen: Long, userData: Pointer?): Int
 }
 
 /** JNA binding interface matching every exported symbol in `tensa_zoo.h`. */
@@ -177,6 +190,118 @@ interface TensaZooNative : Library {
         outLen: LongByReference?,
     ): Int
 
+    // 8. SmolLM2-135M-Instruct
+    fun tz_smollm2_create(modelBytes: ByteArray, modelLen: Long): Pointer?
+    fun tz_smollm2_free(handle: Pointer?)
+    fun tz_smollm2_reset(handle: Pointer): Int
+    fun tz_smollm2_chat(
+        handle: Pointer,
+        systemUtf8: String?,
+        userUtf8: String,
+        maxNewTokens: Long,
+        temperature: Float,
+        topK: Long,
+        topP: Float,
+        seed: Long,
+        outBuf: ByteArray,
+        outCap: Long,
+        outLen: LongByReference?,
+    ): Int
+
+    fun tz_smollm2_chat_stream(
+        handle: Pointer,
+        systemUtf8: String?,
+        userUtf8: String,
+        maxNewTokens: Long,
+        temperature: Float,
+        topK: Long,
+        topP: Float,
+        seed: Long,
+        callback: TzTokenCallback,
+        userData: Pointer?,
+        outTokensGenerated: LongByReference?,
+    ): Int
+
+    // 9. Glossa EN->ZH
+    fun tz_glossa_create(
+        modelBytes: ByteArray,
+        modelLen: Long,
+        vocabJsonBytes: ByteArray,
+        vocabJsonLen: Long,
+    ): Pointer?
+
+    fun tz_glossa_free(handle: Pointer?)
+    fun tz_glossa_load_lexicon(
+        handle: Pointer,
+        lexiconBytes: ByteArray,
+        lexiconLen: Long,
+    ): Int
+
+    fun tz_glossa_translate(
+        handle: Pointer,
+        textUtf8: String,
+        outBuf: ByteArray,
+        outCap: Long,
+        outLen: LongByReference?,
+    ): Int
+
+    // 10. PP-OCRv5 Mobile
+    fun tz_ppocr_create(modelBytes: ByteArray, modelLen: Long): Pointer?
+    fun tz_ppocr_free(handle: Pointer?)
+    fun tz_ppocr_recognize_rgba(
+        handle: Pointer,
+        rgba: ByteArray,
+        rgbaLen: Long,
+        width: Long,
+        height: Long,
+        outJsonBuf: ByteArray,
+        outCap: Long,
+        outLen: LongByReference?,
+    ): Int
+
+    // 11. TinyASR
+    fun tz_tinyasr_create(modelBytes: ByteArray, modelLen: Long): Pointer?
+    fun tz_tinyasr_free(handle: Pointer?)
+    fun tz_tinyasr_transcribe(
+        handle: Pointer,
+        pcm16k: FloatArray,
+        pcmLen: Long,
+        langIdx: Long,
+        beamSize: Long,
+        outBuf: ByteArray,
+        outCap: Long,
+        outLen: LongByReference?,
+    ): Int
+
+    // 12. Chotu-TTS v0.3
+    fun tz_chotu_tts_create(modelBytes: ByteArray, modelLen: Long): Pointer?
+    fun tz_chotu_tts_free(handle: Pointer?)
+    fun tz_chotu_tts_reset(handle: Pointer): Int
+    fun tz_chotu_tts_sample_rate(handle: Pointer): Int
+    fun tz_chotu_tts_synthesize(
+        handle: Pointer,
+        phonemeIds: IntArray,
+        phonemeLen: Long,
+        voiceVec: FloatArray?,
+        voiceLen: Long,
+        commitLen: Long,
+        pcmOut: FloatArray,
+        outCap: Long,
+        outWritten: LongByReference?,
+    ): Int
+
+    // 13. MiniLM-L6-v2 Reranker
+    fun tz_reranker_create(modelBytes: ByteArray, modelLen: Long): Pointer?
+    fun tz_reranker_free(handle: Pointer?)
+    fun tz_reranker_score(
+        handle: Pointer,
+        queryUtf8: String,
+        passageUtf8: String,
+        maxLen: Long,
+        outLogit: FloatByReference?,
+        outScore: FloatByReference?,
+    ): Int
+
     companion object {
         val INSTANCE: TensaZooNative by lazy {
             Native.load("tensa_zoo_ffi", TensaZooNative::class.java)
@@ -198,6 +323,24 @@ object TensaZoo {
         if (status != TzStatusCode.OK) {
             throw TensaZooException(status, lastError())
         }
+    }
+
+    internal inline fun readUtf8WithRetry(
+        initialCap: Int,
+        retryOnSmallBuffer: Boolean = true,
+        invoke: (ByteArray, Long, LongByReference) -> Int,
+    ): String {
+        var cap = maxOf(initialCap, 64)
+        var outBuf = ByteArray(cap)
+        val outLen = LongByReference()
+        var status = invoke(outBuf, outBuf.size.toLong(), outLen)
+        if (retryOnSmallBuffer && status == TzStatusCode.ERR_BUFFER_TOO_SMALL && outLen.value >= cap) {
+            cap = outLen.value.toInt() + 1
+            outBuf = ByteArray(cap)
+            status = invoke(outBuf, outBuf.size.toLong(), outLen)
+        }
+        checkStatus(status)
+        return String(outBuf, 0, outLen.value.toInt(), StandardCharsets.UTF_8)
     }
 }
 
@@ -304,21 +447,9 @@ class OpenWakeWord(modelBytes: ByteArray) : AutoCloseable {
         val h = requireHandle()
         val count = wakeWordCount
         return List(count) { idx ->
-            val lenRef = LongByReference()
-            val probe = TensaZooNative.INSTANCE.tz_oww_wake_word_name(h, idx.toLong(), null, 0L, lenRef)
-            if (probe != TzStatusCode.ERR_BUFFER_TOO_SMALL && probe != TzStatusCode.OK) {
-                TensaZoo.checkStatus(probe)
+            TensaZoo.readUtf8WithRetry(64) { buf, cap, lenRef ->
+                TensaZooNative.INSTANCE.tz_oww_wake_word_name(h, idx.toLong(), buf, cap, lenRef)
             }
-            val buf = ByteArray(lenRef.value.toInt() + 1)
-            val status = TensaZooNative.INSTANCE.tz_oww_wake_word_name(
-                h,
-                idx.toLong(),
-                buf,
-                buf.size.toLong(),
-                lenRef,
-            )
-            TensaZoo.checkStatus(status)
-            String(buf, 0, lenRef.value.toInt(), StandardCharsets.UTF_8)
         }
     }
 
@@ -543,27 +674,12 @@ class TinyStoriesLm(modelBytes: ByteArray) : AutoCloseable {
         initialBufferBytes: Int = 4096,
     ): String {
         val h = requireHandle()
-        var cap = maxOf(initialBufferBytes, prompt.toByteArray(StandardCharsets.UTF_8).size + maxNewTokens * 16 + 64)
-        var outBuf = ByteArray(cap)
-        val outLen = LongByReference()
-
-        var status = TensaZooNative.INSTANCE.tz_tinystories_generate(
-            h,
-            prompt,
-            maxNewTokens.toLong(),
-            temperature,
-            topK.toLong(),
-            topP,
-            seed,
-            outBuf,
-            outBuf.size.toLong(),
-            outLen,
+        val initCap = maxOf(
+            initialBufferBytes,
+            prompt.toByteArray(StandardCharsets.UTF_8).size + maxNewTokens * 16 + 64,
         )
-
-        if (status == TzStatusCode.ERR_BUFFER_TOO_SMALL && outLen.value >= cap) {
-            cap = outLen.value.toInt() + 1
-            outBuf = ByteArray(cap)
-            status = TensaZooNative.INSTANCE.tz_tinystories_generate(
+        return TensaZoo.readUtf8WithRetry(initCap) { outBuf, cap, outLen ->
+            TensaZooNative.INSTANCE.tz_tinystories_generate(
                 h,
                 prompt,
                 maxNewTokens.toLong(),
@@ -572,13 +688,10 @@ class TinyStoriesLm(modelBytes: ByteArray) : AutoCloseable {
                 topP,
                 seed,
                 outBuf,
-                outBuf.size.toLong(),
+                cap,
                 outLen,
             )
         }
-
-        TensaZoo.checkStatus(status)
-        return String(outBuf, 0, outLen.value.toInt(), StandardCharsets.UTF_8)
     }
 
     override fun close() {
@@ -586,6 +699,356 @@ class TinyStoriesLm(modelBytes: ByteArray) : AutoCloseable {
         if (ptr != null) {
             handle = null
             TensaZooNative.INSTANCE.tz_tinystories_free(ptr)
+        }
+    }
+}
+
+/** `HuggingFaceTB/SmolLM2-135M-Instruct` multi-turn ChatML LLM with token streaming. */
+class SmolLm2(modelBytes: ByteArray) : AutoCloseable {
+    private var handle: Pointer?
+
+    constructor(modelFile: File) : this(modelFile.readBytes())
+
+    init {
+        handle = TensaZooNative.INSTANCE.tz_smollm2_create(modelBytes, modelBytes.size.toLong())
+            ?: throw TensaZooException(TzStatusCode.ERR_MODEL_LOAD, TensaZoo.lastError())
+    }
+
+    private fun requireHandle(): Pointer =
+        handle ?: throw IllegalStateException("SmolLm2 has been closed")
+
+    fun reset() {
+        TensaZoo.checkStatus(TensaZooNative.INSTANCE.tz_smollm2_reset(requireHandle()))
+    }
+
+    fun chat(
+        user: String,
+        system: String? = null,
+        maxNewTokens: Int = 128,
+        temperature: Float = 0.2f,
+        topK: Int = 40,
+        topP: Float = 0.9f,
+        seed: Long = 42L,
+        initialBufferBytes: Int = 4096,
+    ): String {
+        val h = requireHandle()
+        val initCap = maxOf(initialBufferBytes, maxNewTokens * 16 + 256)
+        return TensaZoo.readUtf8WithRetry(initCap, retryOnSmallBuffer = false) { outBuf, cap, outLen ->
+            TensaZooNative.INSTANCE.tz_smollm2_chat(
+                h,
+                system,
+                user,
+                maxNewTokens.toLong(),
+                temperature,
+                topK.toLong(),
+                topP,
+                seed,
+                outBuf,
+                cap,
+                outLen,
+            )
+        }
+    }
+
+    /**
+     * Streams tokens via [onToken] (return `false` to stop generation early, `true` to continue).
+     * Returns the total number of tokens generated.
+     */
+    fun chatStream(
+        user: String,
+        system: String? = null,
+        maxNewTokens: Int = 128,
+        temperature: Float = 0.2f,
+        topK: Int = 40,
+        topP: Float = 0.9f,
+        seed: Long = 42L,
+        onToken: (String) -> Boolean,
+    ): Int {
+        val h = requireHandle()
+        val generated = LongByReference()
+        val callback = TzTokenCallback { tokenPtr, tokenLen, _ ->
+            val len = tokenLen.toInt()
+            val piece = if (tokenPtr != null && len > 0) {
+                String(tokenPtr.getByteArray(0L, len), StandardCharsets.UTF_8)
+            } else {
+                ""
+            }
+            if (onToken(piece)) 1 else 0
+        }
+        val status = TensaZooNative.INSTANCE.tz_smollm2_chat_stream(
+            h,
+            system,
+            user,
+            maxNewTokens.toLong(),
+            temperature,
+            topK.toLong(),
+            topP,
+            seed,
+            callback,
+            null,
+            generated,
+        )
+        TensaZoo.checkStatus(status)
+        return generated.value.toInt()
+    }
+
+    override fun close() {
+        val ptr = handle
+        if (ptr != null) {
+            handle = null
+            TensaZooNative.INSTANCE.tz_smollm2_free(ptr)
+        }
+    }
+}
+
+/** Pure-Rust Glossa English-to-Chinese Markdown neural machine translator. */
+class GlossaTranslator(
+    modelBytes: ByteArray,
+    vocabJsonBytes: ByteArray,
+    lexiconBytes: ByteArray? = null,
+) : AutoCloseable {
+    private var handle: Pointer?
+
+    constructor(
+        modelFile: File,
+        vocabJsonFile: File,
+        lexiconFile: File? = null,
+    ) : this(
+        modelFile.readBytes(),
+        vocabJsonFile.readBytes(),
+        lexiconFile?.readBytes(),
+    )
+
+    init {
+        val ptr = TensaZooNative.INSTANCE.tz_glossa_create(
+            modelBytes,
+            modelBytes.size.toLong(),
+            vocabJsonBytes,
+            vocabJsonBytes.size.toLong(),
+        ) ?: throw TensaZooException(TzStatusCode.ERR_MODEL_LOAD, TensaZoo.lastError())
+        handle = ptr
+        if (lexiconBytes != null) {
+            try {
+                loadLexicon(lexiconBytes)
+            } catch (t: Throwable) {
+                close()
+                throw t
+            }
+        }
+    }
+
+    private fun requireHandle(): Pointer =
+        handle ?: throw IllegalStateException("GlossaTranslator has been closed")
+
+    fun loadLexicon(lexiconBytes: ByteArray) {
+        val status = TensaZooNative.INSTANCE.tz_glossa_load_lexicon(
+            requireHandle(),
+            lexiconBytes,
+            lexiconBytes.size.toLong(),
+        )
+        TensaZoo.checkStatus(status)
+    }
+
+    fun translate(text: String, initialBufferBytes: Int = 4096): String {
+        val h = requireHandle()
+        val initCap = maxOf(
+            initialBufferBytes,
+            text.toByteArray(StandardCharsets.UTF_8).size * 4 + 256,
+        )
+        return TensaZoo.readUtf8WithRetry(initCap) { outBuf, cap, outLen ->
+            TensaZooNative.INSTANCE.tz_glossa_translate(h, text, outBuf, cap, outLen)
+        }
+    }
+
+    override fun close() {
+        val ptr = handle
+        if (ptr != null) {
+            handle = null
+            TensaZooNative.INSTANCE.tz_glossa_free(ptr)
+        }
+    }
+}
+
+/** Pure-Rust PP-OCRv5 Mobile bilingual text detection & recognition engine. */
+class PpOcrRecognizer(modelBytes: ByteArray) : AutoCloseable {
+    private var handle: Pointer?
+
+    constructor(modelFile: File) : this(modelFile.readBytes())
+
+    init {
+        handle = TensaZooNative.INSTANCE.tz_ppocr_create(modelBytes, modelBytes.size.toLong())
+            ?: throw TensaZooException(TzStatusCode.ERR_MODEL_LOAD, TensaZoo.lastError())
+    }
+
+    private fun requireHandle(): Pointer =
+        handle ?: throw IllegalStateException("PpOcrRecognizer has been closed")
+
+    /** Returns a JSON array string of `{x1, y1, x2, y2, text, confidence}` objects. */
+    fun recognizeRgbaJson(
+        rgba: ByteArray,
+        width: Int,
+        height: Int,
+        initialBufferBytes: Int = 4096,
+    ): String {
+        val h = requireHandle()
+        return TensaZoo.readUtf8WithRetry(initialBufferBytes) { outBuf, cap, outLen ->
+            TensaZooNative.INSTANCE.tz_ppocr_recognize_rgba(
+                h,
+                rgba,
+                rgba.size.toLong(),
+                width.toLong(),
+                height.toLong(),
+                outBuf,
+                cap,
+                outLen,
+            )
+        }
+    }
+
+    override fun close() {
+        val ptr = handle
+        if (ptr != null) {
+            handle = null
+            TensaZooNative.INSTANCE.tz_ppocr_free(ptr)
+        }
+    }
+}
+
+/** Pure-Rust TinyASR bilingual (ZH+EN) speech recognition engine. */
+class TinyAsrTranscriber(modelBytes: ByteArray) : AutoCloseable {
+    private var handle: Pointer?
+
+    constructor(modelFile: File) : this(modelFile.readBytes())
+
+    init {
+        handle = TensaZooNative.INSTANCE.tz_tinyasr_create(modelBytes, modelBytes.size.toLong())
+            ?: throw TensaZooException(TzStatusCode.ERR_MODEL_LOAD, TensaZoo.lastError())
+    }
+
+    private fun requireHandle(): Pointer =
+        handle ?: throw IllegalStateException("TinyAsrTranscriber has been closed")
+
+    fun transcribe(
+        pcm16k: FloatArray,
+        langIdx: Int = 0,
+        beamSize: Int = 1,
+        initialBufferBytes: Int = 1024,
+    ): String {
+        val h = requireHandle()
+        return TensaZoo.readUtf8WithRetry(initialBufferBytes) { outBuf, cap, outLen ->
+            TensaZooNative.INSTANCE.tz_tinyasr_transcribe(
+                h,
+                pcm16k,
+                pcm16k.size.toLong(),
+                langIdx.toLong(),
+                beamSize.toLong(),
+                outBuf,
+                cap,
+                outLen,
+            )
+        }
+    }
+
+    override fun close() {
+        val ptr = handle
+        if (ptr != null) {
+            handle = null
+            TensaZooNative.INSTANCE.tz_tinyasr_free(ptr)
+        }
+    }
+}
+
+/** Pure-Rust Chotu-TTS v0.3 streaming 24 kHz speech synthesizer. */
+class ChotuTtsSynthesizer(modelBytes: ByteArray) : AutoCloseable {
+    private var handle: Pointer?
+
+    constructor(modelFile: File) : this(modelFile.readBytes())
+
+    init {
+        handle = TensaZooNative.INSTANCE.tz_chotu_tts_create(modelBytes, modelBytes.size.toLong())
+            ?: throw TensaZooException(TzStatusCode.ERR_MODEL_LOAD, TensaZoo.lastError())
+    }
+
+    private fun requireHandle(): Pointer =
+        handle ?: throw IllegalStateException("ChotuTtsSynthesizer has been closed")
+
+    val sampleRate: Int
+        get() = TensaZooNative.INSTANCE.tz_chotu_tts_sample_rate(requireHandle())
+
+    fun reset() {
+        TensaZoo.checkStatus(TensaZooNative.INSTANCE.tz_chotu_tts_reset(requireHandle()))
+    }
+
+    fun synthesize(
+        phonemeIds: IntArray,
+        voiceVec: FloatArray? = null,
+        commitLen: Int = 0,
+        maxSamples: Int? = null,
+    ): FloatArray {
+        val h = requireHandle()
+        val effectiveCommit = if (commitLen > 0) commitLen else phonemeIds.size
+        val cap = maxSamples ?: maxOf(effectiveCommit * 6000, 16384)
+        val out = FloatArray(cap)
+        val written = LongByReference()
+        val status = TensaZooNative.INSTANCE.tz_chotu_tts_synthesize(
+            h,
+            phonemeIds,
+            phonemeIds.size.toLong(),
+            voiceVec,
+            (voiceVec?.size ?: 0).toLong(),
+            commitLen.toLong(),
+            out,
+            out.size.toLong(),
+            written,
+        )
+        TensaZoo.checkStatus(status)
+        val n = written.value.toInt()
+        return if (n < out.size) out.copyOf(n) else out
+    }
+
+    override fun close() {
+        val ptr = handle
+        if (ptr != null) {
+            handle = null
+            TensaZooNative.INSTANCE.tz_chotu_tts_free(ptr)
+        }
+    }
+}
+
+/** `cross-encoder/ms-marco-MiniLM-L-6-v2` semantic query-passage reranker. */
+class MiniLmReranker(modelBytes: ByteArray) : AutoCloseable {
+    private var handle: Pointer?
+
+    constructor(modelFile: File) : this(modelFile.readBytes())
+
+    init {
+        handle = TensaZooNative.INSTANCE.tz_reranker_create(modelBytes, modelBytes.size.toLong())
+            ?: throw TensaZooException(TzStatusCode.ERR_MODEL_LOAD, TensaZoo.lastError())
+    }
+
+    private fun requireHandle(): Pointer =
+        handle ?: throw IllegalStateException("MiniLmReranker has been closed")
+
+    fun score(query: String, passage: String, maxLen: Int = 512): RerankScore {
+        val logit = FloatByReference()
+        val prob = FloatByReference()
+        val status = TensaZooNative.INSTANCE.tz_reranker_score(
+            requireHandle(),
+            query,
+            passage,
+            maxLen.toLong(),
+            logit,
+            prob,
+        )
+        TensaZoo.checkStatus(status)
+        return RerankScore(logit = logit.value, score = prob.value)
+    }
+
+    override fun close() {
+        val ptr = handle
+        if (ptr != null) {
+            handle = null
+            TensaZooNative.INSTANCE.tz_reranker_free(ptr)
         }
     }
 }
