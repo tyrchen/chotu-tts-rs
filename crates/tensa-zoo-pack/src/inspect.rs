@@ -658,6 +658,34 @@ pub fn inspect_bytes(bytes: &[u8]) -> Result<CheckpointInfo, PackError> {
                 fields,
             })
         }
+        b"OWW1" => {
+            let version = u32::from(r.u16()?);
+            let prec = match r.u16()? {
+                0 => "FP32",
+                1 => "FP16",
+                2 => "INT8",
+                other => {
+                    return Err(PackError::Format(format!(
+                        "openwakeword: unknown precision {other}"
+                    )));
+                }
+            };
+            let sample_rate = r.u32()?;
+            let num_heads = r.u16()?;
+            let flags = r.u16()?;
+            fields.insert("sample_rate".into(), sample_rate.to_string());
+            fields.insert("num_heads".into(), num_heads.to_string());
+            fields.insert("flags".into(), format!("0x{flags:04x}"));
+            Ok(CheckpointInfo {
+                format: "OWW1".into(),
+                model: "openwakeword".into(),
+                version,
+                precision: prec.into(),
+                byte_len: bytes.len(),
+                sha256,
+                fields,
+            })
+        }
         b"MNET" => {
             let version = u32::from(r.u16()?);
             let prec = match r.u16()? {
