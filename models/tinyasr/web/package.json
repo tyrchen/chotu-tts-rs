@@ -1,6 +1,6 @@
 {
   "name": "tinyasr-web",
-  "version": "0.3.0",
+  "version": "0.4.0",
   "description": "Zero-backend Chinese + English streaming neural ASR for browsers powered by a pure-Rust wasm32+simd128 Zapformer v10 + TDT engine",
   "type": "module",
   "license": "SEE LICENSE IN LICENSE",
