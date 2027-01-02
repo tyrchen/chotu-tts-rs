@@ -98,9 +98,9 @@ struct TokChwParams { hidden: u32, n_patches: u32, _p0: u32, _p1: u32 };
 @compute @workgroup_size(16, 16, 1)
 fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
   let c = gid.x;
-  let patch = gid.y;
-  if (c >= p.hidden || patch >= p.n_patches) { return; }
-  chw[c * p.n_patches + patch] = tokens[(1u + patch) * p.hidden + c];
+  let patch_idx = gid.y;
+  if (c >= p.hidden || patch_idx >= p.n_patches) { return; }
+  chw[c * p.n_patches + patch_idx] = tokens[(1u + patch_idx) * p.hidden + c];
 }
 `;
 
