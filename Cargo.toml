@@ -40,3 +40,6 @@ print_stdout = "warn"
 todo = "warn"
 unimplemented = "warn"
 unwrap_used = "warn"
+
+[patch.crates-io]
+tensa-cpu-kernels = { git = "https://github.com/tyrchen/tensa.git", rev = "2ca59935b93dac283b093e0a30a7c1eb14fbc740" }

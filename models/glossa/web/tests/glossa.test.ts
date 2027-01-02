@@ -75,6 +75,10 @@ describe("Glossa EN->ZH WASM Translator (6L+4L Pointer-SSRU Q4_Mixed)", () => {
 
     expect(translator.vocabSize).toBe(32768);
     expect(translator.lexiconEntries).toBeGreaterThan(200);
+    if (translator.backend === "wasm-relaxed-simd") {
+      // Zero-unpack Q4_Mixed stays resident (~34 MiB vs ~51 MiB unpacked INT8).
+      expect(translator.weightMemoryBytes).toBeLessThan(40 * 1024 * 1024);
+    }
 
     const sample =
       "The simulation results show that the proposed solution significantly outperforms existing scheduling solutions.";

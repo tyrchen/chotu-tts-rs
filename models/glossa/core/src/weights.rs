@@ -275,9 +275,10 @@ pub enum WeightMatrix {
     /// Zero-shuffle split-half Q4_G64 matrix `[rows, cols]` (`cols % 64 == 0`).
     /// Stored on disk as 32 nibble bytes + 1 IEEE-754 `f16` scale per 64-element group
     /// (4.25 bits/param); scales are pre-expanded to `f32` once at load time for branchless SIMD.
-    /// On `wasm32`, GLM2 `Q4_G64` matrices are unpacked directly into `I8` during load so
-    /// 4-bit inference kernels are omitted from the WASM binary.
-    #[cfg(not(target_arch = "wasm32"))]
+    /// On baseline `wasm32+simd128` (without `relaxed-simd`), GLM2 `Q4_G64` matrices are unpacked
+    /// directly into `I8` during load so 4-bit inference kernels are omitted from the baseline WASM
+    /// binary; under `wasm32+relaxed-simd`, matrices stay packed for zero-unpack SDOT inference.
+    #[cfg(any(not(target_arch = "wasm32"), target_feature = "relaxed-simd"))]
     Q4G64 {
         /// Packed split-half nibbles (`len == rows * (cols / 2)`).
         data: Vec<u8>,
@@ -346,8 +347,10 @@ impl WeightMatrix {
     pub const fn rows(&self) -> usize {
         match self {
             Self::I8 { rows, .. } => *rows,
+            #[cfg(any(not(target_arch = "wasm32"), target_feature = "relaxed-simd"))]
+            Self::Q4G64 { rows, .. } => *rows,
             #[cfg(not(target_arch = "wasm32"))]
-            Self::F32 { rows, .. } | Self::Q4G64 { rows, .. } => *rows,
+            Self::F32 { rows, .. } => *rows,
         }
     }
 
@@ -356,8 +359,10 @@ impl WeightMatrix {
     pub const fn cols(&self) -> usize {
         match self {
             Self::I8 { cols, .. } => *cols,
+            #[cfg(any(not(target_arch = "wasm32"), target_feature = "relaxed-simd"))]
+            Self::Q4G64 { cols, .. } => *cols,
             #[cfg(not(target_arch = "wasm32"))]
-            Self::F32 { cols, .. } | Self::Q4G64 { cols, .. } => *cols,
+            Self::F32 { cols, .. } => *cols,
         }
     }
 
@@ -370,11 +375,11 @@ impl WeightMatrix {
     /// Returns `true` if stored as compact Q4_G64.
     #[must_use]
     pub const fn is_q4(&self) -> bool {
-        #[cfg(not(target_arch = "wasm32"))]
+        #[cfg(any(not(target_arch = "wasm32"), target_feature = "relaxed-simd"))]
         {
             matches!(self, Self::Q4G64 { .. })
         }
-        #[cfg(target_arch = "wasm32")]
+        #[cfg(all(target_arch = "wasm32", not(target_feature = "relaxed-simd")))]
         {
             false
         }
@@ -400,12 +405,12 @@ impl WeightMatrix {
             Self::I8 { data, scales, .. } => {
                 data.len() * core::mem::size_of::<i8>() + scales.len() * core::mem::size_of::<f32>()
             }
-            #[cfg(not(target_arch = "wasm32"))]
-            Self::F32 { data, .. } => data.len() * core::mem::size_of::<f32>(),
-            #[cfg(not(target_arch = "wasm32"))]
+            #[cfg(any(not(target_arch = "wasm32"), target_feature = "relaxed-simd"))]
             Self::Q4G64 { data, scales, .. } => {
                 data.len() + scales.len() * core::mem::size_of::<f32>()
             }
+            #[cfg(not(target_arch = "wasm32"))]
+            Self::F32 { data, .. } => data.len() * core::mem::size_of::<f32>(),
         }
     }
 
@@ -413,7 +418,7 @@ impl WeightMatrix {
     /// per-group LUT so compact 4-bit `.glm` downloads execute on the fastest `I8` SIMD kernels
     /// with zero nibble-unpack or per-group scale overhead during inference.
     pub fn unpack_q4_to_i8(&mut self) {
-        #[cfg(not(target_arch = "wasm32"))]
+        #[cfg(any(not(target_arch = "wasm32"), target_feature = "relaxed-simd"))]
         {
             let Self::Q4G64 {
                 data,
@@ -470,7 +475,7 @@ impl WeightMatrix {
                 }
                 Self::quantize_from_f32(&tmp, *cols, *rows)
             }
-            #[cfg(not(target_arch = "wasm32"))]
+            #[cfg(any(not(target_arch = "wasm32"), target_feature = "relaxed-simd"))]
             Self::Q4G64 {
                 data,
                 scales,
@@ -492,7 +497,14 @@ impl WeightMatrix {
                         tmp[c * *rows + r] = row_buf[c];
                     }
                 }
-                Self::quantize_q4_g64_from_f32(&tmp, *cols, *rows)
+                #[cfg(not(target_arch = "wasm32"))]
+                {
+                    Self::quantize_q4_g64_from_f32(&tmp, *cols, *rows)
+                }
+                #[cfg(target_arch = "wasm32")]
+                {
+                    Self::quantize_from_f32(&tmp, *cols, *rows)
+                }
             }
         }
     }
@@ -1608,7 +1620,7 @@ fn read_weight_matrix_q4(
     let raw_data = rd.take(data_bytes).map_err(|_| WeightsError::Truncated)?;
     *cur += rd.position();
 
-    #[cfg(target_arch = "wasm32")]
+    #[cfg(all(target_arch = "wasm32", not(target_feature = "relaxed-simd")))]
     {
         let (q_data, row_scales) = unpack_q4_buffers_to_i8(raw_data, &scales, rows, cols);
         Ok(WeightMatrix::I8 {
@@ -1618,7 +1630,7 @@ fn read_weight_matrix_q4(
             cols,
         })
     }
-    #[cfg(not(target_arch = "wasm32"))]
+    #[cfg(any(not(target_arch = "wasm32"), target_feature = "relaxed-simd"))]
     {
         Ok(WeightMatrix::Q4G64 {
             data: raw_data.to_vec(),
