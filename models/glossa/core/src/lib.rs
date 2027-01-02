@@ -55,21 +55,24 @@ mod wasm_api {
         #[wasm_bindgen(constructor)]
         pub fn new(glm_bytes: &[u8], glx_bytes: &[u8], vocab_json: &str) -> Result<Self, JsValue> {
             let mut weights = PackedGlossaWeights::from_glm_bytes(glm_bytes)
-                .map_err(|e| JsValue::from_str(&alloc::format!("{e}")))?;
-            // Expand compact Q4_G64 downloads into per-row INT8 in RAM (~15 ms) so browser
-            // inference runs on the fastest I8 SIMD128 kernels while keeping compact 4-bit
-            // `.glm` download sizes unchanged.
+                .map_err(tensa_zoo_rt::wasm::to_js_err)?;
             if weights.is_quantized_q4() {
                 weights.unpack_q4_to_i8();
             }
-            let lexicon = GlossaLexicon::from_bytes(glx_bytes)
-                .map_err(|e| JsValue::from_str(&alloc::format!("{e}")))?;
+            let lexicon =
+                GlossaLexicon::from_bytes(glx_bytes).map_err(tensa_zoo_rt::wasm::to_js_err)?;
             let tokenizer = GlossaTokenizer::from_vocab_json(vocab_json, weights.config.vocab_size)
-                .map_err(JsValue::from_str)?;
+                .map_err(tensa_zoo_rt::wasm::to_js_err)?;
             Ok(Self {
                 engine: GlossaEngine::from_packed(weights, tokenizer, lexicon),
                 user_glossary: UserGlossary::new(),
             })
+        }
+
+        /// Returns runtime SIMD/Relaxed-SIMD capabilities JSON via `tensa_zoo_rt::wasm`.
+        #[must_use]
+        pub fn capabilities_json() -> String {
+            tensa_zoo_rt::wasm::runtime_capabilities_json()
         }
 
         /// Returns the heap bytes occupied by the loaded model weights (compact INT8 or FP32).

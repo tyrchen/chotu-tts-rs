@@ -11,4 +11,4 @@ Zero-dependency pure-Rust (`#![forbid(unsafe_code)]`) English-to-Chinese neural 
 
 - `core/` (`glossa-core`): Pure-Rust `#![forbid(unsafe_code)]` inference kernel, tokenizer, Markdown/code shield, and `.glm`/`.glx` binary readers (native + `wasm32-unknown-unknown`).
 - `web/` (`glossa-web`): TypeScript browser SDK with lossless Markdown chunking and out-of-order streaming assembly.
-- `train/` (`glossa-train`): Standalone pure-Rust GPU trainer powered by `tensa` (BF16 autocast, W4A8 QAT STE, `--merge-v5`, offline `--mine-cpo-only`, and Stage-3 CPO).
+- `train/` (`glossa-train`): Standalone pure-Rust GPU trainer powered by `tensa` (BF16 autocast, W4A8 QAT STE, offline `--mine-cpo-only`, and Stage-3 CPO).

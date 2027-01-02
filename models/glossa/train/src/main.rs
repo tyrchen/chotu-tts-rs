@@ -10,7 +10,6 @@
 #![forbid(unsafe_code)]
 
 mod data;
-mod merge_v5;
 mod model;
 mod ops;
 
@@ -53,13 +52,6 @@ use crate::{
 
 #[derive(Debug, Clone, Copy, ValueEnum)]
 enum CliPreset {
-    BaselinePure,
-    AblVocab,
-    AblLoopSsru,
-    GlossaFull,
-    GlossaV2,
-    GlossaV3,
-    GlossaV4,
     GlossaV5Deep,
     TinySmoke,
 }
@@ -67,13 +59,6 @@ enum CliPreset {
 impl From<CliPreset> for AblationPreset {
     fn from(v: CliPreset) -> Self {
         match v {
-            CliPreset::BaselinePure => Self::BaselinePure,
-            CliPreset::AblVocab => Self::AblVocab,
-            CliPreset::AblLoopSsru => Self::AblLoopSsru,
-            CliPreset::GlossaFull => Self::GlossaFull,
-            CliPreset::GlossaV2 => Self::GlossaV2,
-            CliPreset::GlossaV3 => Self::GlossaV3,
-            CliPreset::GlossaV4 => Self::GlossaV4,
             CliPreset::GlossaV5Deep => Self::GlossaV5Deep,
             CliPreset::TinySmoke => Self::TinySmoke,
         }
@@ -124,8 +109,8 @@ struct Cli {
     /// Compute device (`auto`, `metal`, `cuda`, `cpu`).
     #[arg(long, value_enum, default_value_t = CliDevice::Auto)]
     device: CliDevice,
-    /// Ablation preset (`baseline-pure`, `abl-vocab`, `abl-loop-ssru`, `glossa-full`, `tiny-smoke`).
-    #[arg(long, value_enum, default_value_t = CliPreset::GlossaFull)]
+    /// Architecture preset (`glossa-v5-deep` or `tiny-smoke`).
+    #[arg(long, value_enum, default_value_t = CliPreset::GlossaV5Deep)]
     preset: CliPreset,
     /// Translation direction (`en2zh` or `zh2en`).
     #[arg(long, value_enum, default_value_t = CliDirection::En2zh)]
@@ -292,33 +277,6 @@ struct Cli {
     /// Maximum tail tokens kept from the previous sentence inside `<PREV> ... <SEP>`.
     #[arg(long, default_value_t = 48)]
     prev_max_tokens: usize,
-    /// Run pure-Rust multi-threaded V5 corpus merger and exit.
-    #[arg(long)]
-    merge_v5: bool,
-    /// Already-formatted BT JSONL file(s) for `--merge-v5` (repeatable).
-    #[arg(long)]
-    merge_existing_bt: Vec<PathBuf>,
-    /// Raw Hunyuan-MT-7B `tensa batch-infer` JSONL output file(s) for `--merge-v5` (repeatable).
-    #[arg(long)]
-    merge_raw_bt_out: Vec<PathBuf>,
-    /// Raw BT metadata JSONL file(s) (`{id, prev_id, zh, domain}`) for `--merge-v5` (repeatable).
-    #[arg(long)]
-    merge_raw_bt_meta: Vec<PathBuf>,
-    /// Forward corpus JSONL spec(s) (`path` or `path:max_rows`) for `--merge-v5` (repeatable).
-    #[arg(long)]
-    merge_forward: Vec<String>,
-    /// High-craft extra tech/Markdown/heading JSONL spec(s) (`path` or `path:upsample`) for `--merge-v5`.
-    #[arg(long)]
-    merge_extra: Vec<String>,
-    /// Optional decontamination TSV (`en \t zh`, e.g. `wmt24pp_en_zh_clean.tsv`) for `--merge-v5`.
-    #[arg(long)]
-    merge_decontam_tsv: Option<PathBuf>,
-    /// Output JSONL path for `--merge-v5`.
-    #[arg(long)]
-    merge_out: Option<PathBuf>,
-    /// Number of held-out evaluation rows reserved by `--merge-v5`.
-    #[arg(long, default_value_t = 5000)]
-    merge_eval_rows: usize,
     /// Logging & `@@colt-metric` interval and moving-average loss window (in optimizer steps).
     #[arg(long, default_value_t = 100)]
     log_every: usize,
@@ -2179,21 +2137,6 @@ fn main() {
         run_gate3_smoke_test()
     } else if let Some(ref out_path) = cli.mine_cpo_only {
         run_mine_cpo_only(&cli, out_path)
-    } else if cli.merge_v5 {
-        match cli.merge_out.clone() {
-            Some(out_path) => merge_v5::run_merge_v5(&merge_v5::MergeV5Args {
-                existing_bt: cli.merge_existing_bt,
-                raw_bt_out: cli.merge_raw_bt_out,
-                raw_bt_meta: cli.merge_raw_bt_meta,
-                forward_specs: cli.merge_forward,
-                extra_tech_specs: cli.merge_extra,
-                decontam_tsv: cli.merge_decontam_tsv,
-                out_path,
-                eval_rows: cli.merge_eval_rows,
-                seed: cli.seed,
-            }),
-            None => Err("--merge-out <PATH> is required when --merge-v5 is enabled".into()),
-        }
     } else {
         dispatch_device(&cli)
     };

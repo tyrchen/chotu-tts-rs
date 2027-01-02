@@ -477,29 +477,25 @@ impl GlossaEngine {
                             apply_rope_head_table(&mut scratch.k[h_off..h_off + hd], cos, sin);
                         }
                     }
-                    // Per-clause bidirectional self-attention.
-                    let k_c = &scratch.k[start * d..end * d];
-                    let v_c = &scratch.v[start * d..end * d];
-                    for head in 0..h {
-                        let h_off = head * hd;
-                        for qi in 0..seq_c {
-                            let q_pos = (start + qi) * d + h_off;
-                            let q_vec = &scratch.q[q_pos..q_pos + hd];
-                            let dst = &mut scratch.attn_out[q_pos..q_pos + hd];
-                            attend_head_f32(
-                                q_vec,
-                                k_c,
-                                v_c,
-                                seq_c,
-                                d,
-                                h_off,
-                                hd,
-                                inv_sqrt_hd,
-                                &mut scratch.scores[..seq_c],
-                                dst,
-                            );
-                        }
-                    }
+                    // Per-clause bidirectional self-attention via `tensa_zoo_rt::attn`.
+                    tensa_zoo_rt::attn::sdpa_mha_strided_f32(
+                        &scratch.q[start * d..end * d],
+                        &scratch.k[start * d..end * d],
+                        &scratch.v[start * d..end * d],
+                        None,
+                        tensa_zoo_rt::attn::MhaSdpaParams {
+                            q_len: seq_c,
+                            kv_len: seq_c,
+                            num_heads: h,
+                            num_kv_heads: h,
+                            head_dim: hd,
+                            scale: inv_sqrt_hd,
+                            causal: false,
+                            query_pos_offset: 0,
+                        },
+                        &mut scratch.attn_out[start * d..end * d],
+                        &mut scratch.scores,
+                    );
                 }
 
                 if layer.out_w.needs_i8_input() {
@@ -888,91 +884,31 @@ impl GlossaEngine {
         );
 
         let probs = &mut scratch.probs[..active_len];
-        match &self.weights.embed_low {
-            WeightMatrix::I8 { data, scales, .. } => {
-                let u_scale = quantize_vec_i8(&scratch.u[..r], &mut scratch.x_q[..r]);
-                shortlist_logits_i8(
-                    data,
-                    scales,
-                    &self.weights.out_bias,
-                    &scratch.x_q[..r],
-                    u_scale,
-                    r,
-                    active_vocab,
-                    probs,
-                );
-            }
-            WeightMatrix::Q4G64 { data, scales, .. } => {
-                let u_scale = quantize_vec_i8(&scratch.u[..r], &mut scratch.x_q[..r]);
-                shortlist_logits_q4_g64(
-                    data,
-                    scales,
-                    &self.weights.out_bias,
-                    &scratch.x_q[..r],
-                    u_scale,
-                    r,
-                    active_vocab,
-                    probs,
-                );
-            }
-            WeightMatrix::F32 { data, .. } => {
-                shortlist_logits_f32(
-                    data,
-                    &self.weights.out_bias,
-                    &scratch.u[..r],
-                    r,
-                    active_vocab,
-                    probs,
-                );
-            }
-        }
+        shortlist_matrix_one(
+            &self.weights.embed_low,
+            &self.weights.out_bias,
+            &scratch.u[..r],
+            &mut scratch.x_q[..r],
+            r,
+            active_vocab,
+            probs,
+        );
 
         // 5. Pointer-Copy Gate blending over unconsumed `<G>...</T>` target gloss spans.
-        // Lazy softmax fast path: when `always_softmax` is false (greedy decoding) and no
-        // unconsumed gloss span receives non-trivial copy gate mass (`g < 1e-4`), raw logits
-        // preserve the exact `argmax` order while skipping `softmax_inplace` over `active_len`!
-        if track_copy {
-            let mut gloss_attn_sum = 0.0f32;
-            for (si, &is_gloss) in encoded.gloss_mask.iter().enumerate() {
-                let suppressed = suppressed_positions.is_some_and(|m| m[si]);
-                if is_gloss && !suppressed {
-                    gloss_attn_sum += scratch.last_cross_attn[si];
-                }
-            }
-            if gloss_attn_sum > 1e-8 {
-                let mut g_logit = self.weights.copy_gate_b;
-                g_logit += dot_f32(&self.weights.copy_gate_w[0..d], &scratch.normed[..d]);
-                g_logit += dot_f32(&self.weights.copy_gate_w[d..2 * d], &scratch.last_ctx[..d]);
-                g_logit += dot_f32(
-                    &self.weights.copy_gate_w[2 * d..3 * d],
-                    &scratch.prev_emb[..d],
-                );
-                let g = sigmoid_fast(g_logit);
-                if always_softmax || g >= 1e-4 {
-                    softmax_inplace(probs);
-                    let one_minus_g = 1.0 - g;
-                    for p in probs.iter_mut() {
-                        *p *= one_minus_g;
-                    }
-                    let inv_gloss = g / gloss_attn_sum;
-                    for (si, &is_gloss) in encoded.gloss_mask.iter().enumerate() {
-                        let suppressed = suppressed_positions.is_some_and(|m| m[si]);
-                        if is_gloss && !suppressed {
-                            let mass = scratch.last_cross_attn[si] * inv_gloss;
-                            if let Some(ref mut cm) = copy_mass_out {
-                                cm[si] = mass;
-                            }
-                            let tok = encoded.src_ids[si];
-                            if let Ok(pos) = active_vocab.binary_search(&tok) {
-                                probs[pos] += mass;
-                            }
-                        }
-                    }
-                    return;
-                }
-            }
-        }
-        if always_softmax {
+        let did_softmax = track_copy
+            && self.apply_pointer_copy_gate(
+                encoded,
+                active_vocab,
+                probs,
+                &scratch.last_cross_attn,
+                suppressed_positions,
+                copy_mass_out,
+                &scratch.normed[..d],
+                &scratch.last_ctx[..d],
+                &scratch.prev_emb[..d],
+                always_softmax,
+            );
+        if always_softmax && !did_softmax {
             softmax_inplace(probs);
         }
     }
@@ -1602,90 +1538,29 @@ impl GlossaEngine {
                     }
 
                     // SwiGLU FFN (batched across all `k` beams).
-                    for slot in 0..k {
-                        rmsnorm_f32(
-                            &bx[slot * d..(slot + 1) * d],
-                            &layer.norm3_w,
-                            RMS_EPS,
-                            &mut bnormed[slot * d..(slot + 1) * d],
-                        );
-                    }
-                    if layer.ffn_gate_w.needs_i8_input() || layer.ffn_up_w.needs_i8_input() {
-                        quantize_batch_i8(
-                            &bnormed[..kd],
-                            k,
-                            d,
-                            &mut bx_q[..kd],
-                            &mut bx_scales[..k],
-                        );
-                    }
-                    matmul_batch_matrix_prequant(
-                        &layer.ffn_gate_w,
-                        0,
-                        ff,
-                        &bnormed[..kd],
-                        &bx_q,
-                        &bx_scales,
-                        k,
+                    batch_swiglu_ffn_residual(
+                        layer,
+                        &mut bx[..kd],
+                        &mut bnormed[..kd],
                         &mut bgate_tmp[..kff],
-                    );
-                    matmul_batch_matrix_prequant(
-                        &layer.ffn_up_w,
-                        0,
-                        ff,
-                        &bnormed[..kd],
-                        &bx_q,
-                        &bx_scales,
-                        k,
                         &mut bup_tmp[..kff],
-                    );
-                    silu_mul_inplace(&mut bgate_tmp[..kff], &bup_tmp[..kff]);
-                    if layer.ffn_down_w.needs_i8_input() {
-                        quantize_batch_i8(
-                            &bgate_tmp[..kff],
-                            k,
-                            ff,
-                            &mut bx_q[..kff],
-                            &mut bx_scales[..k],
-                        );
-                    }
-                    matmul_batch_matrix_prequant(
-                        &layer.ffn_down_w,
-                        0,
-                        d,
-                        &bgate_tmp[..kff],
-                        &bx_q,
-                        &bx_scales,
-                        k,
                         &mut bproj_tmp[..kd],
+                        &mut bx_q,
+                        &mut bx_scales[..k],
+                        k,
+                        d,
+                        ff,
                     );
-                    for slot in 0..k {
-                        let s0 = slot * d;
-                        add_slice_f32(&mut bx[s0..s0 + d], &bproj_tmp[s0..s0 + d]);
-                    }
                 }
 
                 // 3. Final RMSNorm + batched `embed_proj_t` (`[r, d]`).
-                for slot in 0..k {
-                    rmsnorm_f32(
-                        &bx[slot * d..(slot + 1) * d],
-                        &self.weights.dec_final_norm,
-                        RMS_EPS,
-                        &mut bnormed[slot * d..(slot + 1) * d],
-                    );
-                }
-                if self.weights.embed_proj_t.needs_i8_input() {
-                    quantize_batch_i8(&bnormed[..kd], k, d, &mut bx_q[..kd], &mut bx_scales[..k]);
-                }
-                matmul_batch_matrix_prequant(
-                    &self.weights.embed_proj_t,
-                    0,
-                    r,
-                    &bnormed[..kd],
-                    &bx_q,
-                    &bx_scales,
-                    k,
+                self.batch_final_norm_proj(
+                    &bx[..kd],
+                    &mut bnormed[..kd],
                     &mut bu[..kr],
+                    &mut bx_q[..kd],
+                    &mut bx_scales[..k],
+                    k,
                 );
                 if self.weights.embed_low.needs_i8_input() {
                     quantize_batch_i8(&bu[..kr], k, r, &mut bu_q[..kr], &mut bu_scales[..k]);
@@ -1702,95 +1577,33 @@ impl GlossaEngine {
                         let (head, tail) = slot_probs.split_at_mut((slot + 1) * max_av_len);
                         let p0 = &mut head[slot * max_av_len..slot * max_av_len + av_len];
                         let p1 = &mut tail[..av_len];
-                        match &self.weights.embed_low {
-                            WeightMatrix::I8 { data, scales, .. } => {
-                                shortlist_logits_pair_i8(
-                                    data,
-                                    scales,
-                                    &self.weights.out_bias,
-                                    &bu_q[slot * r..(slot + 1) * r],
-                                    bu_scales[slot],
-                                    &bu_q[(slot + 1) * r..(slot + 2) * r],
-                                    bu_scales[slot + 1],
-                                    r,
-                                    av,
-                                    p0,
-                                    p1,
-                                );
-                            }
-                            WeightMatrix::Q4G64 { data, scales, .. } => {
-                                shortlist_logits_pair_q4_g64(
-                                    data,
-                                    scales,
-                                    &self.weights.out_bias,
-                                    &bu_q[slot * r..(slot + 1) * r],
-                                    bu_scales[slot],
-                                    &bu_q[(slot + 1) * r..(slot + 2) * r],
-                                    bu_scales[slot + 1],
-                                    r,
-                                    av,
-                                    p0,
-                                    p1,
-                                );
-                            }
-                            WeightMatrix::F32 { data, .. } => {
-                                shortlist_logits_f32(
-                                    data,
-                                    &self.weights.out_bias,
-                                    &bu[slot * r..(slot + 1) * r],
-                                    r,
-                                    av,
-                                    p0,
-                                );
-                                shortlist_logits_f32(
-                                    data,
-                                    &self.weights.out_bias,
-                                    &bu[(slot + 1) * r..(slot + 2) * r],
-                                    r,
-                                    av,
-                                    p1,
-                                );
-                            }
-                        }
+                        shortlist_matrix_pair_prequant(
+                            &self.weights.embed_low,
+                            &self.weights.out_bias,
+                            &bu[slot * r..(slot + 1) * r],
+                            &bu_q[slot * r..(slot + 1) * r],
+                            bu_scales[slot],
+                            &bu[(slot + 1) * r..(slot + 2) * r],
+                            &bu_q[(slot + 1) * r..(slot + 2) * r],
+                            bu_scales[slot + 1],
+                            r,
+                            av,
+                            p0,
+                            p1,
+                        );
                         slot += 2;
                     } else {
                         let p0 = &mut slot_probs[slot * max_av_len..slot * max_av_len + av_len];
-                        match &self.weights.embed_low {
-                            WeightMatrix::I8 { data, scales, .. } => {
-                                shortlist_logits_i8(
-                                    data,
-                                    scales,
-                                    &self.weights.out_bias,
-                                    &bu_q[slot * r..(slot + 1) * r],
-                                    bu_scales[slot],
-                                    r,
-                                    av,
-                                    p0,
-                                );
-                            }
-                            WeightMatrix::Q4G64 { data, scales, .. } => {
-                                shortlist_logits_q4_g64(
-                                    data,
-                                    scales,
-                                    &self.weights.out_bias,
-                                    &bu_q[slot * r..(slot + 1) * r],
-                                    bu_scales[slot],
-                                    r,
-                                    av,
-                                    p0,
-                                );
-                            }
-                            WeightMatrix::F32 { data, .. } => {
-                                shortlist_logits_f32(
-                                    data,
-                                    &self.weights.out_bias,
-                                    &bu[slot * r..(slot + 1) * r],
-                                    r,
-                                    av,
-                                    p0,
-                                );
-                            }
-                        }
+                        shortlist_matrix_one_prequant(
+                            &self.weights.embed_low,
+                            &self.weights.out_bias,
+                            &bu[slot * r..(slot + 1) * r],
+                            &bu_q[slot * r..(slot + 1) * r],
+                            bu_scales[slot],
+                            r,
+                            av,
+                            p0,
+                        );
                         slot += 1;
                     }
                 }
@@ -1804,45 +1617,25 @@ impl GlossaEngine {
                     let spans_live = has_copy_weights && beam.remaining_spans > 0;
                     let src_len = encoded[c].src_ids.len();
 
-                    softmax_inplace(probs);
                     if spans_live {
                         slot_copy_mass[..src_len].fill(0.0);
-                        let mut gloss_attn_sum = 0.0f32;
-                        for (si, &is_gloss) in encoded[c].gloss_mask.iter().enumerate() {
-                            if is_gloss && !beam.suppressed[si] {
-                                gloss_attn_sum += slot_cross_attn[slot][si];
-                            }
-                        }
-                        if gloss_attn_sum > 1e-8 {
-                            let s0 = slot * d;
-                            let mut g_logit = self.weights.copy_gate_b;
-                            g_logit +=
-                                dot_f32(&self.weights.copy_gate_w[0..d], &bnormed[s0..s0 + d]);
-                            g_logit += dot_f32(
-                                &self.weights.copy_gate_w[d..2 * d],
-                                &blast_ctx[s0..s0 + d],
-                            );
-                            g_logit += dot_f32(
-                                &self.weights.copy_gate_w[2 * d..3 * d],
-                                &bprev_emb[s0..s0 + d],
-                            );
-                            let g = sigmoid_fast(g_logit);
-                            let one_minus_g = 1.0 - g;
-                            for p in probs.iter_mut() {
-                                *p *= one_minus_g;
-                            }
-                            let inv_gloss = g / gloss_attn_sum;
-                            for (si, &is_gloss) in encoded[c].gloss_mask.iter().enumerate() {
-                                if is_gloss && !beam.suppressed[si] {
-                                    let mass = slot_cross_attn[slot][si] * inv_gloss;
-                                    slot_copy_mass[si] = mass;
-                                    let tok = encoded[c].src_ids[si];
-                                    if let Ok(pos) = av.binary_search(&tok) {
-                                        probs[pos] += mass;
-                                    }
-                                }
-                            }
-                        }
+                    }
+                    let s0 = slot * d;
+                    if !spans_live
+                        || !self.apply_pointer_copy_gate(
+                            encoded[c],
+                            av,
+                            probs,
+                            &slot_cross_attn[slot],
+                            Some(beam.suppressed.as_slice()),
+                            Some(&mut slot_copy_mass[..src_len]),
+                            &bnormed[s0..s0 + d],
+                            &blast_ctx[s0..s0 + d],
+                            &bprev_emb[s0..s0 + d],
+                            true,
+                        )
+                    {
+                        softmax_inplace(probs);
                     }
 
                     let mut top = [(None::<u16>, f32::NEG_INFINITY); 2];
@@ -2349,84 +2142,29 @@ impl GlossaEngine {
                 }
 
                 // SwiGLU FFN (batched).
-                for slot in 0..k {
-                    rmsnorm_f32(
-                        &bx[slot * d..(slot + 1) * d],
-                        &layer.norm3_w,
-                        RMS_EPS,
-                        &mut bnormed[slot * d..(slot + 1) * d],
-                    );
-                }
-                if layer.ffn_gate_w.needs_i8_input() || layer.ffn_up_w.needs_i8_input() {
-                    quantize_batch_i8(&bnormed[..kd], k, d, &mut bx_q[..kd], &mut bx_scales[..k]);
-                }
-                matmul_batch_matrix_prequant(
-                    &layer.ffn_gate_w,
-                    0,
-                    ff,
-                    &bnormed[..kd],
-                    &bx_q,
-                    &bx_scales,
-                    k,
+                batch_swiglu_ffn_residual(
+                    layer,
+                    &mut bx[..kd],
+                    &mut bnormed[..kd],
                     &mut bgate_tmp[..kff],
-                );
-                matmul_batch_matrix_prequant(
-                    &layer.ffn_up_w,
-                    0,
-                    ff,
-                    &bnormed[..kd],
-                    &bx_q,
-                    &bx_scales,
-                    k,
                     &mut bup_tmp[..kff],
-                );
-                silu_mul_inplace(&mut bgate_tmp[..kff], &bup_tmp[..kff]);
-                if layer.ffn_down_w.needs_i8_input() {
-                    quantize_batch_i8(
-                        &bgate_tmp[..kff],
-                        k,
-                        ff,
-                        &mut bx_q[..kff],
-                        &mut bx_scales[..k],
-                    );
-                }
-                matmul_batch_matrix_prequant(
-                    &layer.ffn_down_w,
-                    0,
-                    d,
-                    &bgate_tmp[..kff],
-                    &bx_q,
-                    &bx_scales,
-                    k,
                     &mut bproj_tmp[..kd],
+                    &mut bx_q,
+                    &mut bx_scales[..k],
+                    k,
+                    d,
+                    ff,
                 );
-                for slot in 0..k {
-                    let s0 = slot * d;
-                    add_slice_f32(&mut bx[s0..s0 + d], &bproj_tmp[s0..s0 + d]);
-                }
             }
 
             // 3. Final RMSNorm + batched `embed_proj_t` (`[r, d]`).
-            for slot in 0..k {
-                rmsnorm_f32(
-                    &bx[slot * d..(slot + 1) * d],
-                    &self.weights.dec_final_norm,
-                    RMS_EPS,
-                    &mut bnormed[slot * d..(slot + 1) * d],
-                );
-            }
-            if self.weights.embed_proj_t.needs_i8_input() {
-                quantize_batch_i8(&bnormed[..kd], k, d, &mut bx_q[..kd], &mut bx_scales[..k]);
-            }
-            matmul_batch_matrix_prequant(
-                &self.weights.embed_proj_t,
-                0,
-                r,
-                &bnormed[..kd],
-                &bx_q,
-                &bx_scales,
-                k,
+            self.batch_final_norm_proj(
+                &bx[..kd],
+                &mut bnormed[..kd],
                 &mut bu[..kr],
+                &mut bx_q[..kd],
+                &mut bx_scales[..k],
+                k,
             );
 
             // 4. Per-clause shortlist projection, lazy copy gate, and greedy selection.
@@ -2453,78 +2191,31 @@ impl GlossaEngine {
 
                 let av = &active_vocabs[b];
                 let probs = &mut scratch.probs[..av.len()];
-                let u_slot = &bu[slot * r..(slot + 1) * r];
-                match &self.weights.embed_low {
-                    WeightMatrix::I8 { data, scales, .. } => {
-                        let u_scale = quantize_vec_i8(u_slot, &mut scratch.x_q[..r]);
-                        shortlist_logits_i8(
-                            data,
-                            scales,
-                            &self.weights.out_bias,
-                            &scratch.x_q[..r],
-                            u_scale,
-                            r,
-                            av,
-                            probs,
-                        );
-                    }
-                    WeightMatrix::Q4G64 { data, scales, .. } => {
-                        let u_scale = quantize_vec_i8(u_slot, &mut scratch.x_q[..r]);
-                        shortlist_logits_q4_g64(
-                            data,
-                            scales,
-                            &self.weights.out_bias,
-                            &scratch.x_q[..r],
-                            u_scale,
-                            r,
-                            av,
-                            probs,
-                        );
-                    }
-                    WeightMatrix::F32 { data, .. } => {
-                        shortlist_logits_f32(data, &self.weights.out_bias, u_slot, r, av, probs);
-                    }
-                }
+                shortlist_matrix_one(
+                    &self.weights.embed_low,
+                    &self.weights.out_bias,
+                    &bu[slot * r..(slot + 1) * r],
+                    &mut scratch.x_q[..r],
+                    r,
+                    av,
+                    probs,
+                );
 
-                let spans_live = has_copy_weights && remaining_spans[b] > 0;
-                if spans_live {
+                if has_copy_weights && remaining_spans[b] > 0 {
                     copy_mass[b].fill(0.0);
-                    let mut gloss_attn_sum = 0.0f32;
-                    for (si, &is_gloss) in encoded[b].gloss_mask.iter().enumerate() {
-                        if is_gloss && !suppressed[b][si] {
-                            gloss_attn_sum += blast_cross_attn[b][si];
-                        }
-                    }
-                    if gloss_attn_sum > 1e-8 {
-                        let s0 = slot * d;
-                        let mut g_logit = self.weights.copy_gate_b;
-                        g_logit += dot_f32(&self.weights.copy_gate_w[0..d], &bnormed[s0..s0 + d]);
-                        g_logit +=
-                            dot_f32(&self.weights.copy_gate_w[d..2 * d], &blast_ctx[s0..s0 + d]);
-                        g_logit += dot_f32(
-                            &self.weights.copy_gate_w[2 * d..3 * d],
-                            &bprev_emb[s0..s0 + d],
-                        );
-                        let g = sigmoid_fast(g_logit);
-                        if g >= 1e-4 {
-                            softmax_inplace(probs);
-                            let one_minus_g = 1.0 - g;
-                            for p in probs.iter_mut() {
-                                *p *= one_minus_g;
-                            }
-                            let inv_gloss = g / gloss_attn_sum;
-                            for (si, &is_gloss) in encoded[b].gloss_mask.iter().enumerate() {
-                                if is_gloss && !suppressed[b][si] {
-                                    let mass = blast_cross_attn[b][si] * inv_gloss;
-                                    copy_mass[b][si] = mass;
-                                    let tok = encoded[b].src_ids[si];
-                                    if let Ok(pos) = av.binary_search(&tok) {
-                                        probs[pos] += mass;
-                                    }
-                                }
-                            }
-                        }
-                    }
+                    let s0 = slot * d;
+                    self.apply_pointer_copy_gate(
+                        &encoded[b],
+                        av,
+                        probs,
+                        &blast_cross_attn[b],
+                        Some(suppressed[b].as_slice()),
+                        Some(copy_mass[b].as_mut_slice()),
+                        &bnormed[s0..s0 + d],
+                        &blast_ctx[s0..s0 + d],
+                        &bprev_emb[s0..s0 + d],
+                        false,
+                    );
                 }
 
                 if finish_greedy_slot(
@@ -3058,6 +2749,97 @@ impl GlossaEngine {
     }
 
     #[inline(never)]
+    #[allow(clippy::too_many_arguments)]
+    fn batch_final_norm_proj(
+        &self,
+        bx: &[f32],
+        bnormed: &mut [f32],
+        bu: &mut [f32],
+        bx_q: &mut [i8],
+        bx_scales: &mut [f32],
+        k: usize,
+    ) {
+        let d = self.weights.config.d_model;
+        let r = self.weights.config.embed_rank;
+        let kd = k * d;
+        for slot in 0..k {
+            rmsnorm_f32(
+                &bx[slot * d..(slot + 1) * d],
+                &self.weights.dec_final_norm,
+                RMS_EPS,
+                &mut bnormed[slot * d..(slot + 1) * d],
+            );
+        }
+        if self.weights.embed_proj_t.needs_i8_input() {
+            quantize_batch_i8(bnormed, k, d, &mut bx_q[..kd], bx_scales);
+        }
+        matmul_batch_matrix_prequant(
+            &self.weights.embed_proj_t,
+            0,
+            r,
+            bnormed,
+            bx_q,
+            bx_scales,
+            k,
+            bu,
+        );
+    }
+
+    /// Blends Pointer-Copy Gate probability mass over unconsumed `<G>...</T>` gloss spans.
+    /// Returns `true` if `softmax_inplace` was already applied to `probs`.
+    #[allow(clippy::too_many_arguments)]
+    fn apply_pointer_copy_gate(
+        &self,
+        encoded: &EncodedClause,
+        active_vocab: &[u16],
+        probs: &mut [f32],
+        cross_attn: &[f32],
+        suppressed: Option<&[bool]>,
+        mut copy_mass_out: Option<&mut [f32]>,
+        normed: &[f32],
+        last_ctx: &[f32],
+        prev_emb: &[f32],
+        always_softmax: bool,
+    ) -> bool {
+        let d = self.weights.config.d_model;
+        let mut gloss_attn_sum = 0.0f32;
+        for (si, &is_gloss) in encoded.gloss_mask.iter().enumerate() {
+            if is_gloss && !suppressed.is_some_and(|m| m[si]) {
+                gloss_attn_sum += cross_attn[si];
+            }
+        }
+        if gloss_attn_sum <= 1e-8 {
+            return false;
+        }
+        let g_logit = self.weights.copy_gate_b
+            + dot_f32(&self.weights.copy_gate_w[0..d], normed)
+            + dot_f32(&self.weights.copy_gate_w[d..2 * d], last_ctx)
+            + dot_f32(&self.weights.copy_gate_w[2 * d..3 * d], prev_emb);
+        let g = sigmoid_fast(g_logit);
+        if !always_softmax && g < 1e-4 {
+            return false;
+        }
+        softmax_inplace(probs);
+        let one_minus_g = 1.0 - g;
+        for p in probs.iter_mut() {
+            *p *= one_minus_g;
+        }
+        let inv_gloss = g / gloss_attn_sum;
+        for (si, &is_gloss) in encoded.gloss_mask.iter().enumerate() {
+            if is_gloss && !suppressed.is_some_and(|m| m[si]) {
+                let mass = cross_attn[si] * inv_gloss;
+                if let Some(ref mut cm) = copy_mass_out {
+                    cm[si] = mass;
+                }
+                let tok = encoded.src_ids[si];
+                if let Ok(pos) = active_vocab.binary_search(&tok) {
+                    probs[pos] += mass;
+                }
+            }
+        }
+        true
+    }
+
     fn embed_tokens_batch(
         &self,
         alive: &[usize],
@@ -3677,6 +3459,158 @@ fn matmul_batch_matrix_prequant(
                 c,
                 out,
             );
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn batch_swiglu_ffn_residual(
+    layer: &crate::weights::PackedDecoderLayerWeights,
+    bx: &mut [f32],
+    bnormed: &mut [f32],
+    bgate_tmp: &mut [f32],
+    bup_tmp: &mut [f32],
+    bproj_tmp: &mut [f32],
+    bx_q: &mut [i8],
+    bx_scales: &mut [f32],
+    k: usize,
+    d: usize,
+    ff: usize,
+) {
+    let kd = k * d;
+    let kff = k * ff;
+    for slot in 0..k {
+        rmsnorm_f32(
+            &bx[slot * d..(slot + 1) * d],
+            &layer.norm3_w,
+            RMS_EPS,
+            &mut bnormed[slot * d..(slot + 1) * d],
+        );
+    }
+    if layer.ffn_gate_w.needs_i8_input() || layer.ffn_up_w.needs_i8_input() {
+        quantize_batch_i8(bnormed, k, d, &mut bx_q[..kd], bx_scales);
+    }
+    matmul_batch_matrix_prequant(
+        &layer.ffn_gate_w,
+        0,
+        ff,
+        bnormed,
+        bx_q,
+        bx_scales,
+        k,
+        bgate_tmp,
+    );
+    matmul_batch_matrix_prequant(&layer.ffn_up_w, 0, ff, bnormed, bx_q, bx_scales, k, bup_tmp);
+    silu_mul_inplace(bgate_tmp, bup_tmp);
+    if layer.ffn_down_w.needs_i8_input() {
+        quantize_batch_i8(bgate_tmp, k, ff, &mut bx_q[..kff], bx_scales);
+    }
+    matmul_batch_matrix_prequant(
+        &layer.ffn_down_w,
+        0,
+        d,
+        bgate_tmp,
+        bx_q,
+        bx_scales,
+        k,
+        bproj_tmp,
+    );
+    for slot in 0..k {
+        let s0 = slot * d;
+        add_slice_f32(&mut bx[s0..s0 + d], &bproj_tmp[s0..s0 + d]);
+    }
+}
+
+fn shortlist_matrix_one(
+    embed_low: &WeightMatrix,
+    out_bias: &[f32],
+    u: &[f32],
+    x_q: &mut [i8],
+    r: usize,
+    active_vocab: &[u16],
+    out: &mut [f32],
+) {
+    let u_scale = if embed_low.needs_i8_input() {
+        quantize_vec_i8(u, x_q)
+    } else {
+        1.0
+    };
+    shortlist_matrix_one_prequant(embed_low, out_bias, u, x_q, u_scale, r, active_vocab, out);
+}
+
+#[allow(clippy::too_many_arguments)]
+fn shortlist_matrix_one_prequant(
+    embed_low: &WeightMatrix,
+    out_bias: &[f32],
+    u: &[f32],
+    u_q: &[i8],
+    u_scale: f32,
+    r: usize,
+    active_vocab: &[u16],
+    out: &mut [f32],
+) {
+    match embed_low {
+        WeightMatrix::I8 { data, scales, .. } => {
+            shortlist_logits_i8(data, scales, out_bias, u_q, u_scale, r, active_vocab, out);
+        }
+        WeightMatrix::Q4G64 { data, scales, .. } => {
+            shortlist_logits_q4_g64(data, scales, out_bias, u_q, u_scale, r, active_vocab, out);
+        }
+        WeightMatrix::F32 { data, .. } => {
+            shortlist_logits_f32(data, out_bias, u, r, active_vocab, out);
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn shortlist_matrix_pair_prequant(
+    embed_low: &WeightMatrix,
+    out_bias: &[f32],
+    u0: &[f32],
+    u_q0: &[i8],
+    u_scale0: f32,
+    u1: &[f32],
+    u_q1: &[i8],
+    u_scale1: f32,
+    r: usize,
+    active_vocab: &[u16],
+    out0: &mut [f32],
+    out1: &mut [f32],
+) {
+    match embed_low {
+        WeightMatrix::I8 { data, scales, .. } => {
+            shortlist_logits_pair_i8(
+                data,
+                scales,
+                out_bias,
+                u_q0,
+                u_scale0,
+                u_q1,
+                u_scale1,
+                r,
+                active_vocab,
+                out0,
+                out1,
+            );
+        }
+        WeightMatrix::Q4G64 { data, scales, .. } => {
+            shortlist_logits_pair_q4_g64(
+                data,
+                scales,
+                out_bias,
+                u_q0,
+                u_scale0,
+                u_q1,
+                u_scale1,
+                r,
+                active_vocab,
+                out0,
+                out1,
+            );
+        }
+        WeightMatrix::F32 { data, .. } => {
+            shortlist_logits_f32(data, out_bias, u0, r, active_vocab, out0);
+            shortlist_logits_f32(data, out_bias, u1, r, active_vocab, out1);
         }
     }
 }

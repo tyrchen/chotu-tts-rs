@@ -18,7 +18,7 @@ default = []
 wasm = ["dep:wasm-bindgen"]
 
 [dependencies]
-tensa-cpu-kernels = { version = "0.20", default-features = false }
+tensa-cpu-kernels = { version = "0.20.1", default-features = false }
 wasm-bindgen = { version = "0.2.130", optional = true }
 
 [lints]

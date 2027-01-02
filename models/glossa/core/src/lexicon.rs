@@ -10,6 +10,7 @@
 use alloc::string::String;
 use alloc::vec::Vec;
 use core::fmt;
+use tensa_zoo_rt::BinaryReader;
 
 /// Magic bytes identifying a `.glx` v1 binary lexicon + shortlist file.
 pub const GLX_MAGIC: [u8; 4] = *b"GLX1";
@@ -340,49 +341,41 @@ impl GlossaLexicon {
         out
     }
 
-    /// Parses a `.glx` v1 binary buffer.
+    /// Parses a `.glx` v1 binary buffer via [`BinaryReader`].
     pub fn from_bytes(bytes: &[u8]) -> Result<Self, LexiconError> {
-        if bytes.len() < 32 {
-            return Err(LexiconError::Truncated);
-        }
-        if bytes[0..4] != GLX_MAGIC {
+        let mut rd = BinaryReader::new(bytes);
+        let magic = rd.take(4).map_err(|_| LexiconError::Truncated)?;
+        if magic != GLX_MAGIC {
             return Err(LexiconError::BadMagic);
         }
-        let version = read_u32(bytes, 4)?;
+        let version = rd.u32().map_err(|_| LexiconError::Truncated)?;
         if version != GLX_VERSION {
             return Err(LexiconError::UnsupportedVersion(version));
         }
-        let entry_count = read_u32(bytes, 8)? as usize;
-        let src_count = read_u32(bytes, 12)? as usize;
-        let core_count = read_u32(bytes, 16)? as usize;
-        let targets_count = read_u32(bytes, 20)? as usize;
+        let entry_count = rd.u32().map_err(|_| LexiconError::Truncated)? as usize;
+        let src_count = rd.u32().map_err(|_| LexiconError::Truncated)? as usize;
+        let core_count = rd.u32().map_err(|_| LexiconError::Truncated)? as usize;
+        let targets_count = rd.u32().map_err(|_| LexiconError::Truncated)? as usize;
+        let _reserved = rd.take(8).map_err(|_| LexiconError::Truncated)?;
 
-        let mut cursor = 32usize;
         let mut entries = Vec::with_capacity(entry_count);
         for _ in 0..entry_count {
-            let slen = usize::from(read_u16(bytes, cursor)?);
-            let plen = usize::from(read_u16(bytes, cursor + 2)?);
-            let alen = usize::from(read_u16(bytes, cursor + 4)?);
-            let domain_mask = read_u16(bytes, cursor + 6)?;
-            cursor += 8;
+            let slen = usize::from(rd.u16().map_err(|_| LexiconError::Truncated)?);
+            let plen = usize::from(rd.u16().map_err(|_| LexiconError::Truncated)?);
+            let alen = usize::from(rd.u16().map_err(|_| LexiconError::Truncated)?);
+            let domain_mask = rd.u16().map_err(|_| LexiconError::Truncated)?;
 
-            let total = slen + plen + alen;
-            if cursor + total > bytes.len() {
-                return Err(LexiconError::Truncated);
-            }
-            let source = core::str::from_utf8(&bytes[cursor..cursor + slen])
+            let source = core::str::from_utf8(rd.take(slen).map_err(|_| LexiconError::Truncated)?)
                 .map_err(|_| LexiconError::InvalidUtf8)?
                 .into();
-            cursor += slen;
-            let target_primary = core::str::from_utf8(&bytes[cursor..cursor + plen])
-                .map_err(|_| LexiconError::InvalidUtf8)?
-                .into();
-            cursor += plen;
-            let target_alt = if alen > 0 {
-                let s: String = core::str::from_utf8(&bytes[cursor..cursor + alen])
+            let target_primary =
+                core::str::from_utf8(rd.take(plen).map_err(|_| LexiconError::Truncated)?)
                     .map_err(|_| LexiconError::InvalidUtf8)?
                     .into();
-                cursor += alen;
+            let target_alt = if alen > 0 {
+                let s = core::str::from_utf8(rd.take(alen).map_err(|_| LexiconError::Truncated)?)
+                    .map_err(|_| LexiconError::InvalidUtf8)?
+                    .into();
                 Some(s)
             } else {
                 None
@@ -396,37 +389,39 @@ impl GlossaLexicon {
         }
 
         let core_bytes = core_count.checked_mul(2).ok_or(LexiconError::Truncated)?;
-        let core_slice = bytes
-            .get(cursor..cursor + core_bytes)
-            .ok_or(LexiconError::Truncated)?;
-        cursor += core_bytes;
-        let (core_chunks, _) = core_slice.as_chunks::<2>();
-        let mut core_vocab = Vec::with_capacity(core_count);
-        core_vocab.extend(core_chunks.iter().map(|&c| u16::from_le_bytes(c)));
+        let core_slice = rd.take(core_bytes).map_err(|_| LexiconError::Truncated)?;
+        let core_vocab: Vec<u16> = core_slice
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .map(|&c| u16::from_le_bytes(c))
+            .collect();
 
         let offsets_len = if src_count > 0 { src_count + 1 } else { 1 };
-        let mut shortlist_offsets = Vec::with_capacity(offsets_len);
-        if cursor < bytes.len() {
+        let shortlist_offsets: Vec<u32> = if rd.remaining() > 0 {
             let off_bytes = offsets_len.checked_mul(4).ok_or(LexiconError::Truncated)?;
-            let off_slice = bytes
-                .get(cursor..cursor + off_bytes)
-                .ok_or(LexiconError::Truncated)?;
-            cursor += off_bytes;
-            let (off_chunks, _) = off_slice.as_chunks::<4>();
-            shortlist_offsets.extend(off_chunks.iter().map(|&c| u32::from_le_bytes(c)));
+            rd.take(off_bytes)
+                .map_err(|_| LexiconError::Truncated)?
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .map(|&c| u32::from_le_bytes(c))
+                .collect()
         } else {
-            shortlist_offsets.push(0);
-        }
+            alloc::vec![0]
+        };
 
         let tgt_bytes = targets_count
             .checked_mul(2)
             .ok_or(LexiconError::Truncated)?;
-        let tgt_slice = bytes
-            .get(cursor..cursor + tgt_bytes)
-            .ok_or(LexiconError::Truncated)?;
-        let (tgt_chunks, _) = tgt_slice.as_chunks::<2>();
-        let mut shortlist_targets = Vec::with_capacity(targets_count);
-        shortlist_targets.extend(tgt_chunks.iter().map(|&c| u16::from_le_bytes(c)));
+        let shortlist_targets: Vec<u16> = rd
+            .take(tgt_bytes)
+            .map_err(|_| LexiconError::Truncated)?
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .map(|&c| u16::from_le_bytes(c))
+            .collect();
 
         if let Some(&last) = shortlist_offsets.last()
             && (last as usize) != shortlist_targets.len()
@@ -465,16 +460,6 @@ pub fn normalize_key(input: &str) -> String {
         out.pop();
     }
     out
-}
-
-fn read_u16(bytes: &[u8], off: usize) -> Result<u16, LexiconError> {
-    let slice = bytes.get(off..off + 2).ok_or(LexiconError::Truncated)?;
-    Ok(u16::from_le_bytes([slice[0], slice[1]]))
-}
-
-fn read_u32(bytes: &[u8], off: usize) -> Result<u32, LexiconError> {
-    let slice = bytes.get(off..off + 4).ok_or(LexiconError::Truncated)?;
-    Ok(u32::from_le_bytes([slice[0], slice[1], slice[2], slice[3]]))
 }
 
 #[cfg(test)]

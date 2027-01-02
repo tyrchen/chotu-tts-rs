@@ -1461,14 +1461,8 @@ dependencies = [
  "pulp",
  "rayon",
  "tensa-core",
- "tensa-cpu-kernels 0.20.0 (git+https://github.com/tyrchen/tensa.git?rev=af82ae4c82beeeb33d8b1eb33e299bf77eaf8117)",
+ "tensa-cpu-kernels 0.20.0",
 ]
-
-[[package]]
-name = "tensa-cpu-kernels"
-version = "0.20.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "e3c3a4e570f79b755af57f99d8785ba92ca5d94a8b8f17aec3c9e8c966b25aa7"
 
 [[package]]
 name = "tensa-cpu-kernels"
@@ -1477,6 +1471,12 @@ source = "git+https://github.com/tyrchen/tensa.git?rev=af82ae4c82beeeb33d8b1eb33
 dependencies = [
  "pulp",
 ]
+
+[[package]]
+name = "tensa-cpu-kernels"
+version = "0.20.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "5f67b7bc9a9c0bfa661576a22bc2f93575db6accb473acd064f3279c7d93332a"
 
 [[package]]
 name = "tensa-cuda"
@@ -1531,7 +1531,7 @@ dependencies = [
  "serde_json",
  "tensa-core",
  "tensa-cpu",
- "tensa-cpu-kernels 0.20.0 (git+https://github.com/tyrchen/tensa.git?rev=af82ae4c82beeeb33d8b1eb33e299bf77eaf8117)",
+ "tensa-cpu-kernels 0.20.0",
  "tensa-cuda",
  "tensa-metal",
  "tensa-metal-build",
@@ -1576,7 +1576,7 @@ dependencies = [
 name = "tensa-zoo-rt"
 version = "0.3.0"
 dependencies = [
- "tensa-cpu-kernels 0.20.0 (registry+https://github.com/rust-lang/crates.io-index)",
+ "tensa-cpu-kernels 0.20.1",
 ]
 
 [[package]]

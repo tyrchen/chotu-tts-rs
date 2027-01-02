@@ -25,7 +25,7 @@ All 26 models run 100% locally in pure Rust + WebAssembly (`+simd128` & `+relaxe
 | **`minilm-reranker`** | Cross-Encoder Search Reranker (MiniLM-L6) | **`12.32 MiB`** (`.rerank` Q4) | `85 KB` / `~35 KB` | **`39 ms`** / pair (`38 ms` JSC) | [`models/minilm-reranker/`](./models/minilm-reranker/) |
 | **`ettin`** | ModernBERT 17M Fill-Mask & Embeddings | **`11.46 MiB`** (`.ettin` Q4) | `119 KB` / `~49 KB` | **`5.1 ms`** / sentence | [`models/ettin/`](./models/ettin/) |
 | **`smollm2`** | Instruction-Following Chat LLM (SmolLM2-135M, 30L Llama GQA) | **`69.27 MiB`** (`.sllm` Q4) | `126 KB` / `~53 KB` | **`72–77 tok/s`** KV-cache | [`models/smollm2/`](./models/smollm2/) |
-| **`glossa`** | Offline Technical EN → ZH Translator (52.6M Pointer-SSRU + Pass-1 Glossary) | **`32.60 MiB`** (`.glm` Q4_Mixed) | `360 KB` / `~155 KB` | **`3.1–4.7×`** multi-worker | [`models/glossa/`](./models/glossa/) |
+| **`glossa`** | Offline Technical EN → ZH Translator (52.6M Pointer-SSRU + Pass-1 Glossary) | **`32.60 MiB`** (`.glm` Q4_Mixed) | `366 KB` / `~160 KB` | **`3.1–4.7×`** multi-worker | [`models/glossa/`](./models/glossa/) |
 | **`opus-mt`** | Offline English → Chinese Translator (MarianMT 6+6) | **`41.41 MiB`** (`.omt` Q4) | `110 KB` / `~47 KB` | **`22–50 ms`** / sentence | [`models/opus-mt/`](./models/opus-mt/) |
 | **`tinystories`** | Autoregressive Causal LLM (GPT-Neo 33M) | **`38.03 MiB`** (`.tllm` Q4) | `105 KB` / `~45 KB` | **`130–139 tok/s`** KV-cache | [`models/tinystories/`](./models/tinystories/) |
 | **`tinyclip`** | Vision-Language Zero-Shot Retrieval (ViT-8M) | **`16.20 MiB`** (`.tclip` Q4) | `131 KB` / `~56 KB` | **`81 ms`** img / **`1.8 ms`** txt | [`models/tinyclip/`](./models/tinyclip/) |

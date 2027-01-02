@@ -5,16 +5,16 @@
 pub use tensa_cpu_kernels::simd::{exp_fast_x4, fma_x4, softplus_x4};
 
 pub use tensa_cpu_kernels::simd::{
-    EpilogueAct, add_slice_f32, channel_shuffle_2d_f32, clamp_inplace, ctc_greedy_decode_f32,
-    dot_f32, dot4_f32, fma_slice_f32 as fma_slice, geglu_f32, gelu_exact_inplace,
-    gelu_tanh_inplace, hard_sigmoid_inplace, hard_swish_inplace, is_wasm_relaxed_simd_enabled,
-    is_wasm_simd_enabled, l2_normalize_inplace, layer_scale_add_residual_f32, layer_scale_inplace,
-    linear_batch_packed, log_sum_exp, pack_rhs_f32, packed_rhs_len, prelu_inplace,
-    prelu_per_channel_2d_inplace, quick_gelu_inplace, relu_inplace, relu6_inplace,
-    sample_top_k_top_p, scale_slice_f32, sigmoid_inplace, silu_inplace, snake_1d_inplace,
-    softmax_inplace, squared_relu_inplace, stats_pool_1d_f32, sum_sq_diff_f32,
-    sum_sq_f32 as sum_sq, swash_inplace, swiglu_f32, swoosh_l_inplace, swoosh_r_inplace,
-    tanh_inplace,
+    EpilogueAct, add_slice_f32, axpy4_f32, channel_shuffle_2d_f32, clamp_inplace,
+    ctc_greedy_decode_f32, dot_f32, dot4_f32, fma_slice_f32 as fma_slice, geglu_f32,
+    gelu_exact_inplace, gelu_tanh_inplace, hard_sigmoid_inplace, hard_swish_inplace,
+    is_wasm_relaxed_simd_enabled, is_wasm_simd_enabled, l2_normalize_inplace,
+    layer_scale_add_residual_f32, layer_scale_inplace, linear_batch_packed, linear_subset_f32,
+    log_sum_exp, pack_rhs_f32, packed_rhs_len, prelu_inplace, prelu_per_channel_2d_inplace,
+    quick_gelu_inplace, relu_inplace, relu6_inplace, sample_top_k_top_p, scale_slice_f32,
+    sigmoid_inplace, silu_inplace, snake_1d_inplace, softmax_inplace, squared_relu_inplace,
+    stats_pool_1d_f32, sum_sq_diff_f32, sum_sq_f32 as sum_sq, swash_inplace, swiglu_f32,
+    swiglu_inplace_f32, swoosh_l_inplace, swoosh_r_inplace, tanh_inplace,
 };
 
 /// 4-frame × 4-row register-tiled SIMD batch GEMM with bias:

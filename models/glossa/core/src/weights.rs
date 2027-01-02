@@ -1,10 +1,11 @@
-//! `.glm` v1/v2 compact binary weights container, architectural presets (`Baseline-Pure`,
-//! `Abl-Vocab`, `Abl-LoopSSRU`, `Glossa-Full`, `Glossa-V2..V5Deep`), exact parameter counting,
-//! per-row symmetric INT8, and zero-shuffle split-half Q4_G64 mixed quantization.
+//! `.glm` v1/v2 compact binary weights container, model presets (`GlossaV5Deep`, `TinySmoke`),
+//! exact parameter counting, per-row symmetric INT8, and zero-shuffle split-half Q4_G64 mixed
+//! quantization.
 
 use alloc::string::String;
 use alloc::vec::Vec;
 use core::fmt;
+use tensa_zoo_rt::BinaryReader;
 
 pub use crate::simd::{f16_to_f32, f32_to_f16};
 
@@ -70,28 +71,9 @@ impl Direction {
     }
 }
 
-/// Phase-0 four-way ablation preset identifier (all aligned around ~8M parameters).
+/// Model architecture preset identifier.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum AblationPreset {
-    /// Traditional 32K non-factorized BPE + narrow 6+2 encoder-decoder (~8.0M).
-    BaselinePure,
-    /// 16K factorized vocab (`r=128`) + 6 independent encoder layers + 2 decoder layers (~8.0M).
-    AblVocab,
-    /// 16K factorized vocab + 2x3 looped encoder + 2-layer SSRU decoder, no copy gate (~8.0M).
-    AblLoopSsru,
-    /// Full Glossa architecture: 16K factorized vocab + 2x3 looped encoder + 2-layer Pointer-SSRU (~9.79M).
-    GlossaFull,
-    /// Glossa V2 compact architecture: 16K factorized vocab (`r=128`) + 2x4 looped encoder
-    /// (8 effective layers) + 4-layer Pointer-SSRU decoder (Mozilla base-memory depth, ~13.92M / 13.5 MB INT8).
-    GlossaV2,
-    /// Glossa V3 Bergamot-gold architecture: 24,576 balanced Unigram vocab (`r=192`) +
-    /// 6 independent encoder layers + 2 shallow Pointer-SSRU decoder layers (`d=512`, `h=8`,
-    /// `ffn=1024`, ~26.88M params / ~25.7 MB INT8, all dims 64-aligned).
-    GlossaV3,
-    /// Glossa V4 high-capacity architecture: 32,768 vocab (`r=256`) + 6 independent encoder
-    /// layers + 2 shallow Pointer-SSRU decoder layers (`d=512`, `h=8`, `ffn=2048`, ~43.17M
-    /// params / ~41.5 MB INT8, all dims 64-aligned).
-    GlossaV4,
     /// Glossa V5 deep-decoder architecture: 32,768 vocab (`r=256`) + 6 independent encoder
     /// layers + 4 Pointer-SSRU decoder layers (`d=512`, `h=8`, `ffn=2048`, `max_seq_len=320`,
     /// ~52.61M params, all dims 64-aligned for GLM2 Q4_G64).
@@ -130,108 +112,10 @@ pub struct ModelConfig {
 }
 
 impl ModelConfig {
-    /// Constructs one of the standardized Phase-0 ablation presets.
+    /// Constructs one of the standardized Glossa architecture presets.
     #[must_use]
     pub const fn from_preset(preset: AblationPreset, direction: Direction) -> Self {
         match preset {
-            AblationPreset::BaselinePure => Self {
-                direction,
-                vocab_size: 32_000,
-                embed_rank: 192,
-                d_model: 192,
-                enc_phys_layers: 6,
-                enc_loops: 1,
-                dec_layers: 2,
-                n_heads: 4,
-                d_ff: 384,
-                max_seq_len: 256,
-                has_copy_gate: false,
-                use_ssru_decoder: false,
-            },
-            AblationPreset::AblVocab => Self {
-                direction,
-                vocab_size: 16_000,
-                embed_rank: 128,
-                d_model: 288,
-                enc_phys_layers: 6,
-                enc_loops: 1,
-                dec_layers: 2,
-                n_heads: 6,
-                d_ff: 576,
-                max_seq_len: 256,
-                has_copy_gate: false,
-                use_ssru_decoder: false,
-            },
-            AblationPreset::AblLoopSsru => Self {
-                direction,
-                vocab_size: 16_000,
-                embed_rank: 128,
-                d_model: 384,
-                enc_phys_layers: 2,
-                enc_loops: 3,
-                dec_layers: 2,
-                n_heads: 6,
-                d_ff: 1024,
-                max_seq_len: 256,
-                has_copy_gate: false,
-                use_ssru_decoder: true,
-            },
-            AblationPreset::GlossaFull => Self {
-                direction,
-                vocab_size: 16_000,
-                embed_rank: 128,
-                d_model: 384,
-                enc_phys_layers: 2,
-                enc_loops: 3,
-                dec_layers: 2,
-                n_heads: 6,
-                d_ff: 1024,
-                max_seq_len: 256,
-                has_copy_gate: true,
-                use_ssru_decoder: true,
-            },
-            AblationPreset::GlossaV2 => Self {
-                direction,
-                vocab_size: 16_000,
-                embed_rank: 128,
-                d_model: 384,
-                enc_phys_layers: 2,
-                enc_loops: 4,
-                dec_layers: 4,
-                n_heads: 6,
-                d_ff: 1024,
-                max_seq_len: 256,
-                has_copy_gate: true,
-                use_ssru_decoder: true,
-            },
-            AblationPreset::GlossaV3 => Self {
-                direction,
-                vocab_size: 24_576,
-                embed_rank: 192,
-                d_model: 512,
-                enc_phys_layers: 6,
-                enc_loops: 1,
-                dec_layers: 2,
-                n_heads: 8,
-                d_ff: 1024,
-                max_seq_len: 256,
-                has_copy_gate: true,
-                use_ssru_decoder: true,
-            },
-            AblationPreset::GlossaV4 => Self {
-                direction,
-                vocab_size: 32_768,
-                embed_rank: 256,
-                d_model: 512,
-                enc_phys_layers: 6,
-                enc_loops: 1,
-                dec_layers: 2,
-                n_heads: 8,
-                d_ff: 2048,
-                max_seq_len: 256,
-                has_copy_gate: true,
-                use_ssru_decoder: true,
-            },
             AblationPreset::GlossaV5Deep => Self {
                 direction,
                 vocab_size: 32_768,
@@ -884,69 +768,6 @@ impl PackedGlossaWeights {
             dec_layers,
             dec_final_norm: w.dec_final_norm,
             copy_gate_w: w.copy_gate_w,
-            copy_gate_b: w.copy_gate_b,
-        }
-    }
-
-    /// Quantizes an in-memory FP32 `GlossaWeights` directly into true-INT8 `PackedGlossaWeights`.
-    #[must_use]
-    pub fn quantize_from_f32_weights(w: &GlossaWeights) -> Self {
-        let cfg = w.config;
-        let d = cfg.d_model;
-        let r = cfg.embed_rank;
-        let ff = cfg.d_ff;
-
-        let embed_low = WeightMatrix::quantize_from_f32(&w.embed_low, cfg.vocab_size, r);
-        let embed_proj = WeightMatrix::quantize_from_f32(&w.embed_proj, d, r);
-        let embed_proj_t = embed_proj.transpose();
-
-        let enc_layers = w
-            .enc_layers
-            .iter()
-            .map(|l| PackedEncoderLayerWeights {
-                norm1_w: l.norm1_w.clone(),
-                qkv_w: WeightMatrix::quantize_from_f32(&l.qkv_w, 3 * d, d),
-                out_w: WeightMatrix::quantize_from_f32(&l.out_w, d, d),
-                norm2_w: l.norm2_w.clone(),
-                ffn_gate_w: WeightMatrix::quantize_from_f32(&l.ffn_gate_w, ff, d),
-                ffn_up_w: WeightMatrix::quantize_from_f32(&l.ffn_up_w, ff, d),
-                ffn_down_w: WeightMatrix::quantize_from_f32(&l.ffn_down_w, d, ff),
-            })
-            .collect();
-
-        let dec_layers = w
-            .dec_layers
-            .iter()
-            .map(|l| PackedDecoderLayerWeights {
-                norm1_w: l.norm1_w.clone(),
-                ssru_wf: WeightMatrix::quantize_from_f32(&l.ssru_wf, d, d),
-                ssru_bf: l.ssru_bf.clone(),
-                ssru_wc: WeightMatrix::quantize_from_f32(&l.ssru_wc, d, d),
-                norm2_w: l.norm2_w.clone(),
-                cross_q_w: WeightMatrix::quantize_from_f32(&l.cross_q_w, d, d),
-                cross_k_w: WeightMatrix::quantize_from_f32(&l.cross_k_w, d, d),
-                cross_v_w: WeightMatrix::quantize_from_f32(&l.cross_v_w, d, d),
-                cross_o_w: WeightMatrix::quantize_from_f32(&l.cross_o_w, d, d),
-                norm3_w: l.norm3_w.clone(),
-                ffn_gate_w: WeightMatrix::quantize_from_f32(&l.ffn_gate_w, ff, d),
-                ffn_up_w: WeightMatrix::quantize_from_f32(&l.ffn_up_w, ff, d),
-                ffn_down_w: WeightMatrix::quantize_from_f32(&l.ffn_down_w, d, ff),
-            })
-            .collect();
-
-        Self {
-            config: cfg,
-            embed_low,
-            embed_proj,
-            embed_proj_t,
-            out_bias: w.out_bias.clone(),
-            enc_step_emb: w.enc_step_emb.clone(),
-            enc_step_scale: w.enc_step_scale.clone(),
-            enc_layers,
-            enc_final_norm: w.enc_final_norm.clone(),
-            dec_layers,
-            dec_final_norm: w.dec_final_norm.clone(),
-            copy_gate_w: w.copy_gate_w.clone(),
             copy_gate_b: w.copy_gate_b,
         }
     }
@@ -1687,14 +1508,9 @@ fn write_matrix_v2(out: &mut Vec<u8>, data: &[f32], rows: usize, cols: usize, wa
 }
 
 fn read_vec_f32(buf: &[u8], cur: &mut usize, len: usize) -> Result<Vec<f32>, WeightsError> {
-    let nbytes = len.checked_mul(4).ok_or(WeightsError::Truncated)?;
-    let slice = buf
-        .get(*cur..*cur + nbytes)
-        .ok_or(WeightsError::Truncated)?;
-    *cur += nbytes;
-    let (chunks, _) = slice.as_chunks::<4>();
-    let mut out = Vec::with_capacity(len);
-    out.extend(chunks.iter().map(|&c| f32::from_le_bytes(c)));
+    let mut rd = BinaryReader::new(buf.get(*cur..).ok_or(WeightsError::Truncated)?);
+    let out = rd.vec_f32(len).map_err(|_| WeightsError::Truncated)?;
+    *cur += rd.position();
     Ok(out)
 }
 
@@ -1733,22 +1549,16 @@ fn read_weight_matrix_q4(
     }
     let groups = cols / Q4_GROUP_SIZE;
     let num_scales = rows.checked_mul(groups).ok_or(WeightsError::Truncated)?;
-    let scales_bytes = num_scales.checked_mul(2).ok_or(WeightsError::Truncated)?;
     let data_bytes = rows.checked_mul(cols / 2).ok_or(WeightsError::Truncated)?;
-
-    let s_slice = buf
-        .get(*cur..*cur + scales_bytes)
-        .ok_or(WeightsError::Truncated)?;
-    *cur += scales_bytes;
-    let (s_chunks, _) = s_slice.as_chunks::<2>();
-    let mut scales = Vec::with_capacity(num_scales);
-    scales.extend(s_chunks.iter().map(|&c| f16_to_f32(u16::from_le_bytes(c))));
-
-    let d_slice = buf
-        .get(*cur..*cur + data_bytes)
-        .ok_or(WeightsError::Truncated)?;
-    *cur += data_bytes;
-    let data = d_slice.to_vec();
+    let mut rd = BinaryReader::new(buf.get(*cur..).ok_or(WeightsError::Truncated)?);
+    let scales = rd
+        .vec_f16_as_f32(num_scales)
+        .map_err(|_| WeightsError::Truncated)?;
+    let data = rd
+        .take(data_bytes)
+        .map_err(|_| WeightsError::Truncated)?
+        .to_vec();
+    *cur += rd.position();
 
     Ok(WeightMatrix::Q4G64 {
         data,
@@ -1936,23 +1746,6 @@ mod tests {
     use super::*;
 
     #[test]
-    fn parameter_budgets_match_8m_spec() {
-        let full = ModelConfig::from_preset(AblationPreset::GlossaFull, Direction::En2Zh);
-        let params = full.exact_param_count();
-        assert!(
-            (8_000_000..=11_500_000).contains(&params),
-            "GlossaFull params={params}"
-        );
-
-        let base = ModelConfig::from_preset(AblationPreset::BaselinePure, Direction::En2Zh);
-        let base_params = base.exact_param_count();
-        assert!(
-            (7_500_000..=10_500_000).contains(&base_params),
-            "BaselinePure params={base_params}"
-        );
-    }
-
-    #[test]
     fn glm_fp32_and_i8_roundtrip() -> Result<(), WeightsError> {
         let cfg = ModelConfig::from_preset(AblationPreset::TinySmoke, Direction::En2Zh);
         let w = GlossaWeights::deterministic_init(cfg, 42);
@@ -1983,42 +1776,6 @@ mod tests {
             packed_i8.memory_bytes(),
             packed_f32.memory_bytes()
         );
-        Ok(())
-    }
-
-    #[test]
-    fn glossa_v4_preset_and_glm_roundtrip() -> Result<(), WeightsError> {
-        let cfg = ModelConfig::from_preset(AblationPreset::GlossaV4, Direction::En2Zh);
-        assert_eq!(cfg.vocab_size, 32_768);
-        assert_eq!(cfg.embed_rank, 256);
-        assert_eq!(cfg.d_model, 512);
-        assert_eq!(cfg.enc_phys_layers, 6);
-        assert_eq!(cfg.enc_loops, 1);
-        assert_eq!(cfg.dec_layers, 2);
-        assert_eq!(cfg.n_heads, 8);
-        assert_eq!(cfg.d_ff, 2048);
-        assert_eq!(cfg.max_seq_len, 256);
-        assert!(cfg.has_copy_gate);
-        assert!(cfg.use_ssru_decoder);
-        assert_eq!(cfg.exact_param_count(), 43_169_281);
-
-        // Verify full FP32 + INT8 .glm header/payload roundtrip on a proportional GlossaV4-shape
-        // config with smaller vocab_size to keep debug unit tests fast, plus header/shape check
-        // on full GlossaV4 config.
-        let mut small_v4 = cfg;
-        small_v4.vocab_size = 512;
-        small_v4.d_model = 64;
-        small_v4.embed_rank = 32;
-        small_v4.d_ff = 256;
-        let w = GlossaWeights::deterministic_init(small_v4, 404);
-        let raw_f32 = w.to_glm_bytes(false);
-        let raw_i8 = w.to_glm_bytes(true);
-        let loaded_f32 = GlossaWeights::from_glm_bytes(&raw_f32)?;
-        let loaded_i8 = PackedGlossaWeights::from_glm_bytes(&raw_i8)?;
-        assert_eq!(loaded_f32.config, small_v4);
-        assert_eq!(loaded_i8.config, small_v4);
-        assert!(loaded_i8.is_quantized_i8());
-        assert_eq!(loaded_f32.embed_low, w.embed_low);
         Ok(())
     }
 
