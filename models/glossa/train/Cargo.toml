@@ -33,21 +33,21 @@ rand = "0.9"
 safetensors = "0.8.0"
 serde = { version = "1.0.228", features = ["derive"] }
 serde_json = "1.0.145"
-tensa-autograd = { git = "https://github.com/tyrchen/tensa.git", rev = "af82ae4c82beeeb33d8b1eb33e299bf77eaf8117" }
-tensa-core = { git = "https://github.com/tyrchen/tensa.git", rev = "af82ae4c82beeeb33d8b1eb33e299bf77eaf8117" }
-tensa-cpu = { git = "https://github.com/tyrchen/tensa.git", rev = "af82ae4c82beeeb33d8b1eb33e299bf77eaf8117" }
-tensa-nn = { git = "https://github.com/tyrchen/tensa.git", rev = "af82ae4c82beeeb33d8b1eb33e299bf77eaf8117" }
-tensa-ops = { git = "https://github.com/tyrchen/tensa.git", rev = "af82ae4c82beeeb33d8b1eb33e299bf77eaf8117" }
-tensa-optim = { git = "https://github.com/tyrchen/tensa.git", rev = "af82ae4c82beeeb33d8b1eb33e299bf77eaf8117" }
-tensa-tensor = { git = "https://github.com/tyrchen/tensa.git", rev = "af82ae4c82beeeb33d8b1eb33e299bf77eaf8117" }
+tensa-autograd = { git = "https://github.com/tyrchen/tensa.git", rev = "8cb1b036c4cbf6b97214ef99a45d53aa2d4458f2" }
+tensa-core = { git = "https://github.com/tyrchen/tensa.git", rev = "8cb1b036c4cbf6b97214ef99a45d53aa2d4458f2" }
+tensa-cpu = { git = "https://github.com/tyrchen/tensa.git", rev = "8cb1b036c4cbf6b97214ef99a45d53aa2d4458f2" }
+tensa-nn = { git = "https://github.com/tyrchen/tensa.git", rev = "8cb1b036c4cbf6b97214ef99a45d53aa2d4458f2" }
+tensa-ops = { git = "https://github.com/tyrchen/tensa.git", rev = "8cb1b036c4cbf6b97214ef99a45d53aa2d4458f2" }
+tensa-optim = { git = "https://github.com/tyrchen/tensa.git", rev = "8cb1b036c4cbf6b97214ef99a45d53aa2d4458f2" }
+tensa-tensor = { git = "https://github.com/tyrchen/tensa.git", rev = "8cb1b036c4cbf6b97214ef99a45d53aa2d4458f2" }
 zstd = { version = "0.14.6", default-features = false }
 
 [target.'cfg(target_os = "macos")'.dependencies]
-tensa-metal = { git = "https://github.com/tyrchen/tensa.git", rev = "af82ae4c82beeeb33d8b1eb33e299bf77eaf8117" }
+tensa-metal = { git = "https://github.com/tyrchen/tensa.git", rev = "8cb1b036c4cbf6b97214ef99a45d53aa2d4458f2" }
 
 [dependencies.tensa-cuda]
 git = "https://github.com/tyrchen/tensa.git"
-rev = "af82ae4c82beeeb33d8b1eb33e299bf77eaf8117"
+rev = "8cb1b036c4cbf6b97214ef99a45d53aa2d4458f2"
 optional = true
 
 [dev-dependencies]

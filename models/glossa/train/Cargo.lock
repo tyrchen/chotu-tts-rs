@@ -1427,49 +1427,41 @@ dependencies = [
 
 [[package]]
 name = "tensa-autograd"
-version = "0.20.3"
-source = "git+https://github.com/tyrchen/tensa.git?rev=af82ae4c82beeeb33d8b1eb33e299bf77eaf8117#af82ae4c82beeeb33d8b1eb33e299bf77eaf8117"
+version = "0.20.4"
+source = "git+https://github.com/tyrchen/tensa.git?rev=8cb1b036c4cbf6b97214ef99a45d53aa2d4458f2#8cb1b036c4cbf6b97214ef99a45d53aa2d4458f2"
 dependencies = [
  "tensa-core",
  "tensa-cuda",
  "tensa-ops",
  "tensa-tensor",
- "thiserror 2.0.31",
+ "thiserror 2.0.32",
 ]
 
 [[package]]
 name = "tensa-core"
-version = "0.21.2"
-source = "git+https://github.com/tyrchen/tensa.git?rev=af82ae4c82beeeb33d8b1eb33e299bf77eaf8117#af82ae4c82beeeb33d8b1eb33e299bf77eaf8117"
+version = "0.21.3"
+source = "git+https://github.com/tyrchen/tensa.git?rev=8cb1b036c4cbf6b97214ef99a45d53aa2d4458f2#8cb1b036c4cbf6b97214ef99a45d53aa2d4458f2"
 dependencies = [
  "blake3",
  "half",
  "safetensors",
  "serde",
  "serde_json",
- "thiserror 2.0.31",
+ "thiserror 2.0.32",
  "tracing",
 ]
 
 [[package]]
 name = "tensa-cpu"
-version = "0.20.3"
-source = "git+https://github.com/tyrchen/tensa.git?rev=af82ae4c82beeeb33d8b1eb33e299bf77eaf8117#af82ae4c82beeeb33d8b1eb33e299bf77eaf8117"
+version = "0.20.4"
+source = "git+https://github.com/tyrchen/tensa.git?rev=8cb1b036c4cbf6b97214ef99a45d53aa2d4458f2#8cb1b036c4cbf6b97214ef99a45d53aa2d4458f2"
 dependencies = [
  "faer",
  "half",
  "pulp",
  "rayon",
  "tensa-core",
- "tensa-cpu-kernels 0.20.0",
-]
-
-[[package]]
-name = "tensa-cpu-kernels"
-version = "0.20.0"
-source = "git+https://github.com/tyrchen/tensa.git?rev=af82ae4c82beeeb33d8b1eb33e299bf77eaf8117#af82ae4c82beeeb33d8b1eb33e299bf77eaf8117"
-dependencies = [
- "pulp",
+ "tensa-cpu-kernels 0.20.1 (git+https://github.com/tyrchen/tensa.git?rev=8cb1b036c4cbf6b97214ef99a45d53aa2d4458f2)",
 ]
 
 [[package]]
@@ -1479,9 +1471,17 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "5f67b7bc9a9c0bfa661576a22bc2f93575db6accb473acd064f3279c7d93332a"
 
 [[package]]
+name = "tensa-cpu-kernels"
+version = "0.20.1"
+source = "git+https://github.com/tyrchen/tensa.git?rev=8cb1b036c4cbf6b97214ef99a45d53aa2d4458f2#8cb1b036c4cbf6b97214ef99a45d53aa2d4458f2"
+dependencies = [
+ "pulp",
+]
+
+[[package]]
 name = "tensa-cuda"
-version = "0.20.3"
-source = "git+https://github.com/tyrchen/tensa.git?rev=af82ae4c82beeeb33d8b1eb33e299bf77eaf8117#af82ae4c82beeeb33d8b1eb33e299bf77eaf8117"
+version = "0.20.4"
+source = "git+https://github.com/tyrchen/tensa.git?rev=8cb1b036c4cbf6b97214ef99a45d53aa2d4458f2#8cb1b036c4cbf6b97214ef99a45d53aa2d4458f2"
 dependencies = [
  "cudarc",
  "tensa-core",
@@ -1490,8 +1490,8 @@ dependencies = [
 
 [[package]]
 name = "tensa-metal"
-version = "0.20.3"
-source = "git+https://github.com/tyrchen/tensa.git?rev=af82ae4c82beeeb33d8b1eb33e299bf77eaf8117#af82ae4c82beeeb33d8b1eb33e299bf77eaf8117"
+version = "0.20.4"
+source = "git+https://github.com/tyrchen/tensa.git?rev=8cb1b036c4cbf6b97214ef99a45d53aa2d4458f2#8cb1b036c4cbf6b97214ef99a45d53aa2d4458f2"
 dependencies = [
  "blake3",
  "block2",
@@ -1506,24 +1506,24 @@ dependencies = [
 
 [[package]]
 name = "tensa-metal-build"
-version = "0.20.3"
-source = "git+https://github.com/tyrchen/tensa.git?rev=af82ae4c82beeeb33d8b1eb33e299bf77eaf8117#af82ae4c82beeeb33d8b1eb33e299bf77eaf8117"
+version = "0.20.4"
+source = "git+https://github.com/tyrchen/tensa.git?rev=8cb1b036c4cbf6b97214ef99a45d53aa2d4458f2#8cb1b036c4cbf6b97214ef99a45d53aa2d4458f2"
 
 [[package]]
 name = "tensa-nn"
-version = "0.20.2"
-source = "git+https://github.com/tyrchen/tensa.git?rev=af82ae4c82beeeb33d8b1eb33e299bf77eaf8117#af82ae4c82beeeb33d8b1eb33e299bf77eaf8117"
+version = "0.20.3"
+source = "git+https://github.com/tyrchen/tensa.git?rev=8cb1b036c4cbf6b97214ef99a45d53aa2d4458f2#8cb1b036c4cbf6b97214ef99a45d53aa2d4458f2"
 dependencies = [
  "tensa-autograd",
  "tensa-core",
  "tensa-tensor",
- "thiserror 2.0.31",
+ "thiserror 2.0.32",
 ]
 
 [[package]]
 name = "tensa-ops"
-version = "0.20.3"
-source = "git+https://github.com/tyrchen/tensa.git?rev=af82ae4c82beeeb33d8b1eb33e299bf77eaf8117#af82ae4c82beeeb33d8b1eb33e299bf77eaf8117"
+version = "0.20.4"
+source = "git+https://github.com/tyrchen/tensa.git?rev=8cb1b036c4cbf6b97214ef99a45d53aa2d4458f2#8cb1b036c4cbf6b97214ef99a45d53aa2d4458f2"
 dependencies = [
  "half",
  "rayon",
@@ -1531,7 +1531,7 @@ dependencies = [
  "serde_json",
  "tensa-core",
  "tensa-cpu",
- "tensa-cpu-kernels 0.20.0",
+ "tensa-cpu-kernels 0.20.1 (git+https://github.com/tyrchen/tensa.git?rev=8cb1b036c4cbf6b97214ef99a45d53aa2d4458f2)",
  "tensa-cuda",
  "tensa-metal",
  "tensa-metal-build",
@@ -1539,8 +1539,8 @@ dependencies = [
 
 [[package]]
 name = "tensa-optim"
-version = "0.20.3"
-source = "git+https://github.com/tyrchen/tensa.git?rev=af82ae4c82beeeb33d8b1eb33e299bf77eaf8117#af82ae4c82beeeb33d8b1eb33e299bf77eaf8117"
+version = "0.20.4"
+source = "git+https://github.com/tyrchen/tensa.git?rev=8cb1b036c4cbf6b97214ef99a45d53aa2d4458f2#8cb1b036c4cbf6b97214ef99a45d53aa2d4458f2"
 dependencies = [
  "rayon",
  "tensa-autograd",
@@ -1550,13 +1550,13 @@ dependencies = [
  "tensa-nn",
  "tensa-ops",
  "tensa-tensor",
- "thiserror 2.0.31",
+ "thiserror 2.0.32",
 ]
 
 [[package]]
 name = "tensa-tensor"
-version = "0.20.3"
-source = "git+https://github.com/tyrchen/tensa.git?rev=af82ae4c82beeeb33d8b1eb33e299bf77eaf8117#af82ae4c82beeeb33d8b1eb33e299bf77eaf8117"
+version = "0.20.4"
+source = "git+https://github.com/tyrchen/tensa.git?rev=8cb1b036c4cbf6b97214ef99a45d53aa2d4458f2#8cb1b036c4cbf6b97214ef99a45d53aa2d4458f2"
 dependencies = [
  "half",
  "rayon",
@@ -1569,14 +1569,14 @@ dependencies = [
  "tensa-metal",
  "tensa-metal-build",
  "tensa-ops",
- "thiserror 2.0.31",
+ "thiserror 2.0.32",
 ]
 
 [[package]]
 name = "tensa-zoo-rt"
 version = "0.3.0"
 dependencies = [
- "tensa-cpu-kernels 0.20.1",
+ "tensa-cpu-kernels 0.20.1 (registry+https://github.com/rust-lang/crates.io-index)",
 ]
 
 [[package]]
@@ -1590,11 +1590,11 @@ dependencies = [
 
 [[package]]
 name = "thiserror"
-version = "2.0.31"
+version = "2.0.32"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "57fbff919f794f6ba95147b59dae8081ef492bc1074df2c8b37ce353e448a76c"
+checksum = "9e8694ddce8283bcba300341399ee0ec1700ca7765170f9b03f85e5ec829a35c"
 dependencies = [
- "thiserror-impl 2.0.31",
+ "thiserror-impl 2.0.32",
 ]
 
 [[package]]
@@ -1610,9 +1610,9 @@ dependencies = [
 
 [[package]]
 name = "thiserror-impl"
-version = "2.0.31"
+version = "2.0.32"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "297f3dfdf5dc109245ee931890ac18b1c6f7402c64f9d30f011c9130f85afe1e"
+checksum = "dfb610aeb9fc84e5366be6490386efb0ea1525a3a194ddb143c6b2bfe6478a79"
 dependencies = [
  "proc-macro2",
  "quote",
