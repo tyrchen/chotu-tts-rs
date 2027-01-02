@@ -1,0 +1,54 @@
+{
+  "name": "glossa-web",
+  "version": "0.3.0",
+  "description": "Zero-backend offline English-to-Chinese neural machine translator (Glossa V5 6L+4L Pointer-SSRU, Q4_Mixed .glm + Pass-1 .glx glossary locking + Markdown/code shield) powered by a pure-Rust wasm32+simd128 engine",
+  "type": "module",
+  "license": "SEE LICENSE IN LICENSE",
+  "author": "Tyr Chen <tyr.chen@gmail.com>",
+  "homepage": "https://tyrchen.github.io/tensa-zoo/",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/tyrchen/tensa-zoo.git",
+    "directory": "models/glossa/web"
+  },
+  "keywords": [
+    "glossa",
+    "mt",
+    "translation",
+    "en-zh",
+    "glossary",
+    "markdown",
+    "wasm",
+    "simd",
+    "rust",
+    "tensa"
+  ],
+  "publishConfig": {
+    "access": "public"
+  },
+  "exports": {
+    ".": {
+      "types": "./dist/index.d.ts",
+      "import": "./dist/index.js"
+    },
+    "./wasm": "./wasm/glossa_core.js",
+    "./wasm/glossa_core_bg.wasm": "./wasm/glossa_core_bg.wasm",
+    "./wasm/glossa_core_relaxed_bg.wasm": "./wasm/glossa_core_relaxed_bg.wasm"
+  },
+  "main": "./dist/index.js",
+  "types": "./dist/index.d.ts",
+  "files": [
+    "dist",
+    "wasm"
+  ],
+  "scripts": {
+    "build": "bun build src/index.ts --outdir dist --target browser --format esm --external ../wasm/glossa_core.js && tsc --emitDeclarationOnly",
+    "typecheck": "tsc --noEmit",
+    "test": "bun test"
+  },
+  "devDependencies": {
+    "@types/bun": "^1.2.0",
+    "tensa-zoo-rt-web": "file:../../../crates/tensa-zoo-rt/web",
+    "typescript": "^5.8.0"
+  }
+}

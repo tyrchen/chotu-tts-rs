@@ -1,0 +1,26 @@
+[package]
+name = "glossa-core"
+description = "Zero-dependency pure-Rust EN->ZH neural machine translation engine (wasm32+simd128) with Pass-1 glossary locking, Markdown/code shielding, and Pointer-SSRU Q4_Mixed decoder"
+version.workspace = true
+authors.workspace = true
+edition.workspace = true
+license-file.workspace = true
+readme = "../../../README.md"
+repository.workspace = true
+homepage.workspace = true
+rust-version.workspace = true
+keywords = ["glossa", "mt", "translation", "wasm", "simd"]
+categories.workspace = true
+
+[lib]
+crate-type = ["cdylib", "rlib"]
+
+[features]
+default = []
+wasm = ["dep:wasm-bindgen"]
+
+[dependencies]
+wasm-bindgen = { version = "0.2.130", optional = true }
+
+[lints]
+workspace = true

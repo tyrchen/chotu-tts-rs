@@ -161,3 +161,11 @@ Third-Party & Upstream Acknowledgments:
     - models/opus-mt provides a clean-room pure-Rust 6+6 Post-LN MarianMT encoder-decoder
       translator with embedded Viterbi Unigram SentencePiece tokenizer, precomputed cross-KV
       cache, greedy/beam search, and pure-TS `.omt` (Group-64 Q4) weight converter.
+
+26. Glossa V5 EN→ZH Neural Translator (Original Tensa-Trained Model)
+    - Project: Originally developed in tyrchen/glossa and integrated into tyrchen/tensa-zoo
+    - License: MIT + NO CLAUDE License (MITNC-1.0)
+    - models/glossa provides a pure-Rust `#![forbid(unsafe_code)]` Looped Deep Encoder +
+      Shallow Pointer-SSRU Decoder engine (`glossa-core`), pure-Rust `tensa` GPU trainer
+      (`glossa-train`), TypeScript Web SDK (`glossa-web`), Q4_Mixed `.glm` weights,
+      domain-scoped `.glx` v2 lexicon, and 32K Unigram bilingual tokenizer.

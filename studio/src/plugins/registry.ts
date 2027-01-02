@@ -5,6 +5,7 @@ import { chotuTtsPlugin } from "./chotu-tts";
 import { chronosBoltPlugin } from "./chronos-bolt";
 import { depthAnythingPlugin } from "./depth-anything";
 import { ettinPlugin } from "./ettin";
+import { glossaPlugin } from "./glossa";
 import { gtcrnPlugin } from "./gtcrn";
 import { minilmRerankerPlugin } from "./minilm-reranker";
 import { mobilesamPlugin } from "./mobilesam";
@@ -45,6 +46,7 @@ export const ZOO_PLUGINS: readonly ZooModelPlugin[] = [
   minilmRerankerPlugin,
   ettinPlugin,
   smollm2Plugin,
+  glossaPlugin,
   opusMtPlugin,
   tinystoriesPlugin,
   chronosBoltPlugin,

@@ -1,10 +1,10 @@
-.PHONY: check check-chotu check-tinyasr check-vad check-train check-native-ffi check-release pack-inspect test clippy fmt \
+.PHONY: check check-chotu check-tinyasr check-vad check-glossa check-train check-native-ffi check-release pack-inspect test clippy fmt \
 	build-wasm build-asr-wasm build-vad-wasm build-bge-wasm build-modnet-wasm \
 	build-gtcrn-wasm build-smart-turn-wasm build-yolox-wasm build-depth-wasm \
 	build-tinyclip-wasm build-chronos-wasm build-mobilesam-wasm build-ppocr-wasm \
 	build-tinystories-wasm build-realesrgan-wasm build-campplus-wasm build-yunet-wasm \
 	build-rtmpose-wasm build-ced-wasm build-snac-wasm build-minilm-wasm build-ettin-wasm \
-	build-openwakeword-wasm build-smollm2-wasm build-opus-mt-wasm \
+	build-openwakeword-wasm build-smollm2-wasm build-opus-mt-wasm build-glossa-wasm \
 	build-all-wasm build-rt-web build-all-web build-studio studio studio-dev demo demo-tinyasr \
 	pack-lexicon fetch-weights fetch-all-weights publish-crate pack-npm-dry-run
 
@@ -16,7 +16,7 @@ TARGET_DIR := $(shell cargo metadata --format-version 1 --no-deps | bun -e 'cons
 ALL_MODEL_DIRS := \
 	chotu-tts tinyasr silero-vad bge-zh modnet gtcrn smart-turn yolox-nano depth-anything \
 	tinyclip chronos-bolt mobilesam pp-ocrv5 tinystories realesrgan campplus yunet \
-	rtmpose ced-tiny snac minilm-reranker ettin openwakeword smollm2 opus-mt
+	rtmpose ced-tiny snac minilm-reranker ettin openwakeword smollm2 opus-mt glossa
 
 ALL_WASM_CRATES := \
 	tensa-zoo-rt chotu-tts-core tinyasr-core silero-vad-core bge-zh-core modnet-core \
@@ -24,7 +24,7 @@ ALL_WASM_CRATES := \
 	tinyclip-core chronos-bolt-core mobilesam-core pp-ocrv5-core \
 	tinystories-core realesrgan-core campplus-core yunet-core \
 	rtmpose-core ced-tiny-core snac-core minilm-reranker-core ettin-core \
-	openwakeword-core smollm2-core opus-mt-core
+	openwakeword-core smollm2-core opus-mt-core glossa-core
 
 define build_wasm_single
 	RUSTFLAGS="-C target-feature=+simd128 -C panic=abort -C opt-level=$(4)" \
@@ -64,6 +64,7 @@ fmt:
 	cargo fmt --all -- --check
 	cargo fmt --manifest-path models/chotu-tts/train/Cargo.toml -- --check
 	cargo fmt --manifest-path models/tinyasr/train/Cargo.toml -- --check
+	cargo fmt --manifest-path models/glossa/train/Cargo.toml -- --check
 	cargo fmt --manifest-path sdk/native/Cargo.toml -- --check
 
 clippy:
@@ -156,13 +157,16 @@ build-smollm2-wasm:
 build-opus-mt-wasm:
 	$(call build_wasm_dual,opus-mt-core,opus-mt,opus_mt_core)
 
+build-glossa-wasm:
+	$(call build_wasm_dual,glossa-core,glossa,glossa_core)
+
 build-all-wasm: \
 	build-wasm build-asr-wasm build-vad-wasm build-bge-wasm build-modnet-wasm \
 	build-gtcrn-wasm build-smart-turn-wasm build-yolox-wasm build-depth-wasm \
 	build-tinyclip-wasm build-chronos-wasm build-mobilesam-wasm build-ppocr-wasm \
 	build-tinystories-wasm build-realesrgan-wasm build-campplus-wasm build-yunet-wasm \
 	build-rtmpose-wasm build-ced-wasm build-snac-wasm build-minilm-wasm build-ettin-wasm \
-	build-openwakeword-wasm build-smollm2-wasm build-opus-mt-wasm
+	build-openwakeword-wasm build-smollm2-wasm build-opus-mt-wasm build-glossa-wasm
 
 build-rt-web:
 	cd crates/tensa-zoo-rt/web && bun install
@@ -196,11 +200,19 @@ check-vad:
 	cargo test -p silero-vad-core
 	cd models/silero-vad/web && bun run typecheck && bun test && bun run build
 
+check-glossa:
+	cargo clippy -p glossa-core --all-targets -- -D warnings
+	cargo clippy --target wasm32-unknown-unknown -p glossa-core --features wasm -- -D warnings
+	cargo test -p glossa-core --release
+	cd models/glossa/web && (bun install --frozen-lockfile || bun install) && bun run typecheck && bun test && bun run build
+
 check-train:
 	cargo clippy --manifest-path models/chotu-tts/train/Cargo.toml --all-targets -- -D warnings
 	cargo test --release --manifest-path models/chotu-tts/train/Cargo.toml
 	cargo clippy --manifest-path models/tinyasr/train/Cargo.toml --all-targets -- -D warnings
 	cargo test --release --manifest-path models/tinyasr/train/Cargo.toml
+	cargo clippy --manifest-path models/glossa/train/Cargo.toml --all-targets -- -D warnings
+	cargo test --release --manifest-path models/glossa/train/Cargo.toml
 
 check-native-ffi:
 	cargo clippy --manifest-path sdk/native/Cargo.toml --all-targets -- -D warnings
@@ -231,6 +243,9 @@ ALL_HF_MODEL_FILES := \
 	chronos_bolt_tiny_q4.cbolt \
 	depth_anything_v2_small_q4.dpt \
 	ettin_encoder_17m_q4.ettin \
+	glossa_en2zh_v5_5.glx \
+	glossa_en2zh_v5_q4_mixed.glm \
+	glossa_vocab_32k.json \
 	gtcrn_fp16.gtcrn \
 	minilm_l6_reranker_q4.rerank \
 	mobilesam_q4.msam \

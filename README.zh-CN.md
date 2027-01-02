@@ -6,9 +6,9 @@
 
 ---
 
-## 已收录端侧模型（25 个全模态小模型）
+## 已收录端侧模型（26 个全模态小模型）
 
-全部 25 个模型均基于 [`tensa-cpu-kernels`](https://github.com/tyrchen/tensa) 以纯 Rust + WebAssembly（自动选择 `+simd128` / `+relaxed-simd` 双引擎）在浏览器端 100% 本地运行，`#![forbid(unsafe_code)]`、零运行时依赖、零 Python。
+全部 26 个模型均基于 [`tensa-cpu-kernels`](https://github.com/tyrchen/tensa) 以纯 Rust + WebAssembly（自动选择 `+simd128` / `+relaxed-simd` 双引擎）在浏览器端 100% 本地运行，`#![forbid(unsafe_code)]`、零运行时依赖、零 Python。
 
 | 模型 | 领域 / 任务 | 压缩权重体积 | WASM 引擎（原始 / gz） | 浏览器速度（V8 `relaxed-simd`） | 目录 |
 | :--- | :--- | :---: | :---: | :---: | :--- |
@@ -25,6 +25,7 @@
 | **`minilm-reranker`** | 交叉编码器检索重排（MiniLM-L6） | **`12.32 MiB`**（`.rerank` Q4） | `85 KB` / `~35 KB` | **`39 ms`** / 对（JSC `38 ms`） | [`models/minilm-reranker/`](./models/minilm-reranker/) |
 | **`ettin`** | ModernBERT 17M 掩码预测与向量 | **`11.46 MiB`**（`.ettin` Q4） | `119 KB` / `~49 KB` | **`5.1 ms`** / 句 | [`models/ettin/`](./models/ettin/) |
 | **`smollm2`** | 指令对话大模型（SmolLM2-135M，30 层 Llama GQA） | **`69.27 MiB`**（`.sllm` Q4） | `126 KB` / `~53 KB` | **`72–77 tok/s`**（KV-Cache） | [`models/smollm2/`](./models/smollm2/) |
+| **`glossa`** | 技术文档英译中与术语锁定（52.6M Pointer-SSRU + Pass-1 `.glx`） | **`32.60 MiB`**（`.glm` Q4_Mixed） | `346 KB` / `~152 KB` | **`3.1–4.7×`** 多 Worker 并行 | [`models/glossa/`](./models/glossa/) |
 | **`opus-mt`** | 离线英译中神经网络翻译（MarianMT 6+6） | **`41.41 MiB`**（`.omt` Q4） | `110 KB` / `~47 KB` | **`22–50 ms`** / 句 | [`models/opus-mt/`](./models/opus-mt/) |
 | **`tinystories`** | 自回归语言模型（GPT-Neo 33M） | **`38.03 MiB`**（`.tllm` Q4） | `105 KB` / `~45 KB` | **`130–139 tok/s`**（KV-Cache） | [`models/tinystories/`](./models/tinystories/) |
 | **`tinyclip`** | 图文跨模态零样本检索（ViT-8M） | **`16.20 MiB`**（`.tclip` Q4） | `131 KB` / `~56 KB` | 图像 **`81 ms`** / 文本 **`1.8 ms`** | [`models/tinyclip/`](./models/tinyclip/) |

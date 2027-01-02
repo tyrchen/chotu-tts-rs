@@ -22,6 +22,9 @@ studio/public/models/*.ced
 studio/public/models/*.cbolt
 studio/public/models/*.dpt
 studio/public/models/*.ettin
+studio/public/models/*.glm
+studio/public/models/*.glx
+studio/public/models/glossa_vocab_*.json
 studio/public/models/*.gtcrn
 studio/public/models/*.rerank
 studio/public/models/*.msam

@@ -1,0 +1,60 @@
+[workspace]
+
+[package]
+name = "glossa-train"
+description = "Pure-Rust GPU trainer for Glossa neural machine translation powered by tensa (Metal & CUDA)"
+version = "0.1.0"
+authors = ["Tyr Chen <tyr.chen@gmail.com>"]
+edition = "2024"
+rust-version = "1.88"
+license-file = "../../../LICENSE"
+repository = "https://github.com/tyrchen/tensa-zoo"
+publish = false
+
+[[bin]]
+name = "glossa-train"
+path = "src/main.rs"
+
+[features]
+default = []
+cuda = [
+    "tensa-ops/cuda",
+    "tensa-tensor/cuda",
+    "tensa-autograd/cuda",
+    "tensa-nn/cuda",
+    "tensa-optim/cuda",
+    "dep:tensa-cuda",
+]
+
+[dependencies]
+clap = { version = "4.6.10", features = ["derive", "env"] }
+glossa-core = { path = "../core" }
+rand = "0.9"
+safetensors = "0.8.0"
+serde = { version = "1.0.228", features = ["derive"] }
+serde_json = "1.0.145"
+tensa-autograd = { git = "https://github.com/tyrchen/tensa.git", rev = "af82ae4c82beeeb33d8b1eb33e299bf77eaf8117" }
+tensa-core = { git = "https://github.com/tyrchen/tensa.git", rev = "af82ae4c82beeeb33d8b1eb33e299bf77eaf8117" }
+tensa-cpu = { git = "https://github.com/tyrchen/tensa.git", rev = "af82ae4c82beeeb33d8b1eb33e299bf77eaf8117" }
+tensa-nn = { git = "https://github.com/tyrchen/tensa.git", rev = "af82ae4c82beeeb33d8b1eb33e299bf77eaf8117" }
+tensa-ops = { git = "https://github.com/tyrchen/tensa.git", rev = "af82ae4c82beeeb33d8b1eb33e299bf77eaf8117" }
+tensa-optim = { git = "https://github.com/tyrchen/tensa.git", rev = "af82ae4c82beeeb33d8b1eb33e299bf77eaf8117" }
+tensa-tensor = { git = "https://github.com/tyrchen/tensa.git", rev = "af82ae4c82beeeb33d8b1eb33e299bf77eaf8117" }
+zstd = { version = "0.14.6", default-features = false }
+
+[target.'cfg(target_os = "macos")'.dependencies]
+tensa-metal = { git = "https://github.com/tyrchen/tensa.git", rev = "af82ae4c82beeeb33d8b1eb33e299bf77eaf8117" }
+
+[dependencies.tensa-cuda]
+git = "https://github.com/tyrchen/tensa.git"
+rev = "af82ae4c82beeeb33d8b1eb33e299bf77eaf8117"
+optional = true
+
+[dev-dependencies]
+tempfile = "3"
+
+[lints.rust]
+unsafe_code = "forbid"
+missing_docs = "warn"
+missing_debug_implementations = "warn"
+rust_2024_compatibility = { level = "warn", priority = -1 }

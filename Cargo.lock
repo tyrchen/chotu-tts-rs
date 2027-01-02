@@ -71,6 +71,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "glossa-core"
+version = "0.3.0"
+dependencies = [
+ "wasm-bindgen",
+]
+
+[[package]]
 name = "gtcrn-core"
 version = "0.3.0"
 dependencies = [
