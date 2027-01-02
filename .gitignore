@@ -33,6 +33,7 @@ studio/public/models/*.msam
 studio/public/models/*.mnet
 studio/public/models/*.oww
 studio/public/models/*.omt
+studio/public/models/*.pii
 studio/public/models/*.pocr
 studio/public/models/*.esr
 studio/public/models/*.rpose

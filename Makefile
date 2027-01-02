@@ -6,7 +6,8 @@ TARGET_DIR := $(shell cargo metadata --format-version 1 --no-deps | bun -e 'cons
 ALL_MODEL_DIRS := \
 	chotu-tts tinyasr silero-vad bge-zh modnet gtcrn smart-turn yolox-nano depth-anything \
 	tinyclip chronos-bolt mobilesam pp-ocrv5 tinystories realesrgan campplus yunet \
-	rtmpose ced-tiny snac minilm-reranker ettin openwakeword smollm2 opus-mt glossa
+	rtmpose ced-tiny snac minilm-reranker ettin openwakeword smollm2 opus-mt glossa \
+	openmed-pii
 
 ALL_WASM_CRATES := tensa-zoo-rt $(addsuffix -core,$(ALL_MODEL_DIRS))
 TRAIN_CRATES := chotu-tts tinyasr glossa
@@ -38,7 +39,8 @@ WASM_BUILD_SPECS := \
 	build-openwakeword-wasm:openwakeword:3:dual \
 	build-smollm2-wasm:smollm2:3:dual \
 	build-opus-mt-wasm:opus-mt:3:dual \
-	build-glossa-wasm:glossa:p:dual
+	build-glossa-wasm:glossa:p:dual \
+	build-pii-wasm:openmed-pii:3:dual
 
 ALL_WASM_TARGETS := $(foreach s,$(WASM_BUILD_SPECS),$(word 1,$(subst :, ,$(s))))
 
@@ -179,7 +181,7 @@ ALL_HF_MODEL_FILES := \
 	bge_small_zh_v15_q4.bge campplus_voxceleb_i8.camp ced_tiny_q4.ced chronos_bolt_tiny_q4.cbolt \
 	depth_anything_v2_small_q4.dpt ettin_encoder_17m_q4.ettin glossa_en2zh_v5_6.glx \
 	glossa_en2zh_v5_q4_mixed.glm glossa_vocab_32k.json gtcrn_fp16.gtcrn minilm_l6_reranker_q4.rerank \
-	mobilesam_q4.msam modnet_i8.mnet openwakeword_v01_i8.oww opus_mt_en_zh_q4.omt \
+	mobilesam_q4.msam modnet_i8.mnet openmed_pii_33m_q4.pii openwakeword_v01_i8.oww opus_mt_en_zh_q4.omt \
 	pp_ocrv5_mobile_i8.pocr realesrgan_general_x4v3_i8.esr rtmpose_t_i8.rpose \
 	silero_vad_v5_fp16.svad silero_vad_v5_i8.svad smart_turn_v3_q4.sturn \
 	smollm2_135m_instruct_q4.sllm snac_24khz_i8.snac tinyasr_zh_rvq3b.tzf.gz \

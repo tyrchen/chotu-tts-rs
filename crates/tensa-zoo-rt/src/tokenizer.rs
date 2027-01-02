@@ -15,6 +15,21 @@ pub const BERT_CLS_ID: u32 = 101;
 /// Standard BERT `[SEP]` token ID.
 pub const BERT_SEP_ID: u32 = 102;
 
+/// A single WordPiece token mapped back to its exact UTF-8 byte span in the source text.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct WordPieceToken {
+    /// Vocabulary token ID.
+    pub id: u32,
+    /// Inclusive UTF-8 byte start offset in the original input (`0` for special tokens).
+    pub byte_start: usize,
+    /// Exclusive UTF-8 byte end offset in the original input (`0` for special tokens).
+    pub byte_end: usize,
+    /// `true` for continuation subwords (`##...`) within a multi-piece word.
+    pub is_continuation: bool,
+    /// `true` for special framing tokens (`[CLS]`, `[SEP]`).
+    pub is_special: bool,
+}
+
 /// Compact BERT WordPiece tokenizer initialized from newline-delimited `vocab.txt`.
 #[derive(Debug, Clone)]
 pub struct WordPieceTokenizer {
@@ -50,6 +65,70 @@ impl WordPieceTokenizer {
     #[must_use]
     pub fn vocab_size(&self) -> usize {
         self.vocab.len()
+    }
+
+    /// Returns the `[CLS]` token ID.
+    #[must_use]
+    pub const fn cls_id(&self) -> u32 {
+        self.cls_id
+    }
+
+    /// Returns the `[SEP]` token ID.
+    #[must_use]
+    pub const fn sep_id(&self) -> u32 {
+        self.sep_id
+    }
+
+    /// Returns the `[UNK]` token ID.
+    #[must_use]
+    pub const fn unk_id(&self) -> u32 {
+        self.unk_id
+    }
+
+    /// Tokenizes `text` into content WordPiece tokens (without `[CLS]` / `[SEP]`) along with
+    /// exact UTF-8 byte spans `(byte_start, byte_end)` in `text`.
+    ///
+    /// Matches Hugging Face `BertNormalizer(clean_text=true, handle_chinese_chars=true,
+    /// lowercase=do_lower_case, strip_accents=do_lower_case)` + `BertPreTokenizer` + `WordPiece`.
+    #[must_use]
+    pub fn tokenize_with_offsets(&self, text: &str, do_lower_case: bool) -> Vec<WordPieceToken> {
+        let mut out = Vec::with_capacity((text.len() / 3).max(8));
+        for basic in basic_tokenize_with_offsets(text, do_lower_case) {
+            self.wordpiece_with_offsets_into(&basic, &mut out);
+        }
+        out
+    }
+
+    /// Encodes `text` into `[CLS] ... [SEP]` [`WordPieceToken`] items truncated to `max_len`,
+    /// preserving exact UTF-8 byte spans for every content token.
+    #[must_use]
+    pub fn encode_with_offsets(
+        &self,
+        text: &str,
+        max_len: usize,
+        do_lower_case: bool,
+    ) -> Vec<WordPieceToken> {
+        let limit = max_len.max(2);
+        let content_limit = limit - 2;
+        let mut content = self.tokenize_with_offsets(text, do_lower_case);
+        content.truncate(content_limit);
+        let mut out = Vec::with_capacity(content.len() + 2);
+        out.push(WordPieceToken {
+            id: self.cls_id,
+            byte_start: 0,
+            byte_end: 0,
+            is_continuation: false,
+            is_special: true,
+        });
+        out.extend_from_slice(&content);
+        out.push(WordPieceToken {
+            id: self.sep_id,
+            byte_start: 0,
+            byte_end: 0,
+            is_continuation: false,
+            is_special: true,
+        });
+        out
     }
 
     /// Encodes a single text into `[CLS] ... [SEP]` token IDs truncated to `max_len`.
@@ -156,6 +235,83 @@ impl WordPieceTokenizer {
             }
             out.push(id);
         }
+    }
+
+    fn wordpiece_with_offsets_into(
+        &self,
+        basic: &[(char, usize, usize)],
+        out: &mut Vec<WordPieceToken>,
+    ) {
+        if basic.is_empty() {
+            return;
+        }
+        let full_start = basic[0].1;
+        let full_end = basic[basic.len() - 1].2;
+        if basic.len() > 100 {
+            out.push(WordPieceToken {
+                id: self.unk_id,
+                byte_start: full_start,
+                byte_end: full_end,
+                is_continuation: false,
+                is_special: false,
+            });
+            return;
+        }
+
+        let mut buf = String::with_capacity(basic.len() * 2 + 2);
+        for &(ch, _, _) in basic {
+            buf.push(ch);
+        }
+        if let Some(&id) = self.vocab.get(buf.as_str()) {
+            out.push(WordPieceToken {
+                id,
+                byte_start: full_start,
+                byte_end: full_end,
+                is_continuation: false,
+                is_special: false,
+            });
+            return;
+        }
+
+        let mut sub_tokens: Vec<WordPieceToken> = Vec::new();
+        let mut start = 0usize;
+        while start < basic.len() {
+            let mut end = basic.len();
+            let mut found = None;
+            while start < end {
+                buf.clear();
+                if start > 0 {
+                    buf.push_str("##");
+                }
+                for &(ch, _, _) in &basic[start..end] {
+                    buf.push(ch);
+                }
+                if let Some(&id) = self.vocab.get(buf.as_str()) {
+                    found = Some(id);
+                    break;
+                }
+                end -= 1;
+            }
+            let Some(id) = found else {
+                out.push(WordPieceToken {
+                    id: self.unk_id,
+                    byte_start: full_start,
+                    byte_end: full_end,
+                    is_continuation: false,
+                    is_special: false,
+                });
+                return;
+            };
+            sub_tokens.push(WordPieceToken {
+                id,
+                byte_start: basic[start].1,
+                byte_end: basic[end - 1].2,
+                is_continuation: start > 0,
+                is_special: false,
+            });
+            start = end;
+        }
+        out.extend_from_slice(&sub_tokens);
     }
 }
 
@@ -507,6 +663,81 @@ fn clip_pretokenize(text: &str) -> Vec<String> {
     out
 }
 
+fn basic_tokenize_with_offsets(text: &str, do_lower_case: bool) -> Vec<Vec<(char, usize, usize)>> {
+    let mut tokens: Vec<Vec<(char, usize, usize)>> = Vec::new();
+    let mut cur: Vec<(char, usize, usize)> = Vec::new();
+
+    for (byte_start, ch) in text.char_indices() {
+        let cp = ch as u32;
+        let byte_end = byte_start + ch.len_utf8();
+        if cp == 0 || cp == 0xfffd || is_control(ch) {
+            continue;
+        }
+        if ch.is_whitespace() {
+            if !cur.is_empty() {
+                tokens.push(core::mem::take(&mut cur));
+            }
+            continue;
+        }
+        if is_cjk_char(cp) {
+            if !cur.is_empty() {
+                tokens.push(core::mem::take(&mut cur));
+            }
+            tokens.push(vec![(ch, byte_start, byte_end)]);
+            continue;
+        }
+        if do_lower_case && is_combining_mark(cp) {
+            // Attach combining mark's byte span to preceding char in the same word if present.
+            if let Some(last) = cur.last_mut() {
+                last.2 = byte_end;
+            }
+            continue;
+        }
+        if is_punctuation(ch) {
+            if !cur.is_empty() {
+                tokens.push(core::mem::take(&mut cur));
+            }
+            tokens.push(vec![(ch, byte_start, byte_end)]);
+            continue;
+        }
+        if do_lower_case {
+            for lc in ch.to_lowercase() {
+                let stripped = strip_latin_accent(lc);
+                if !is_combining_mark(stripped as u32) {
+                    cur.push((stripped, byte_start, byte_end));
+                }
+            }
+        } else {
+            cur.push((ch, byte_start, byte_end));
+        }
+    }
+
+    if !cur.is_empty() {
+        tokens.push(cur);
+    }
+    tokens
+}
+
+#[inline]
+fn is_combining_mark(cp: u32) -> bool {
+    matches!(cp, 0x0300..=0x036f | 0x1ab0..=0x1aff | 0x1dc0..=0x1dff | 0xfe20..=0xfe2f)
+}
+
+#[inline]
+fn strip_latin_accent(ch: char) -> char {
+    match ch {
+        'à' | 'á' | 'â' | 'ã' | 'ä' | 'å' => 'a',
+        'ç' => 'c',
+        'è' | 'é' | 'ê' | 'ë' => 'e',
+        'ì' | 'í' | 'î' | 'ï' => 'i',
+        'ñ' => 'n',
+        'ò' | 'ó' | 'ô' | 'õ' | 'ö' => 'o',
+        'ù' | 'ú' | 'û' | 'ü' => 'u',
+        'ý' | 'ÿ' => 'y',
+        _ => ch,
+    }
+}
+
 fn basic_tokenize(text: &str) -> Vec<String> {
     let mut spaced = String::with_capacity(text.len() + 16);
     for ch in text.chars() {
@@ -601,6 +832,18 @@ mod tests {
         let (ids, types) = tok.encode_pair("rust", "wasm", 16);
         assert_eq!(ids, vec![101, 103, 102, 104, 105, 102]);
         assert_eq!(types, vec![0, 0, 0, 1, 1, 1]);
+
+        let text = "José: Rust wasm!";
+        let toks = tok.encode_with_offsets(text, 16, true);
+        assert!(toks[0].is_special && toks[0].id == 101);
+        assert!(toks[toks.len() - 1].is_special && toks[toks.len() - 1].id == 102);
+        let content: Vec<&str> = toks[1..toks.len() - 1]
+            .iter()
+            .map(|t| &text[t.byte_start..t.byte_end])
+            .collect();
+        assert_eq!(content, vec!["José", ":", "Rust", "wa", "sm", "!"]);
+        assert!(toks[5].is_continuation);
+        assert!(!toks[4].is_continuation);
     }
 
     #[test]

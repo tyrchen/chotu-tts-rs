@@ -6,9 +6,9 @@
 
 ---
 
-## 已收录端侧模型（26 个全模态小模型）
+## 已收录端侧模型（27 个全模态小模型）
 
-全部 26 个模型均基于 [`tensa-cpu-kernels`](https://github.com/tyrchen/tensa) 以纯 Rust + WebAssembly（自动选择 `+simd128` / `+relaxed-simd` 双引擎）在浏览器端 100% 本地运行，`#![forbid(unsafe_code)]`、零运行时依赖、零 Python。
+全部 27 个模型均基于 [`tensa-cpu-kernels`](https://github.com/tyrchen/tensa) 以纯 Rust + WebAssembly（自动选择 `+simd128` / `+relaxed-simd` 双引擎）在浏览器端 100% 本地运行，`#![forbid(unsafe_code)]`、零运行时依赖、零 Python。
 
 | 模型 | 领域 / 任务 | 压缩权重体积 | WASM 引擎（原始 / gz） | 浏览器速度（V8 `relaxed-simd`） | 目录 |
 | :--- | :--- | :---: | :---: | :---: | :--- |
@@ -23,6 +23,7 @@
 | **`snac`** | 0.98 kbps 多尺度神经音频编解码器 | **`18.84 MiB`**（`.snac` INT8） | `62 KB` / `~27 KB` | 编码 **`3.7× RT`** / 解码 **`2.0× RT`** | [`models/snac/`](./models/snac/) |
 | **`bge-zh`** | 中文语义向量嵌入（512 维） | **`12.8 MiB`**（`.bge` Q4） | `84 KB` / `~35 KB` | **`37 ms`** / 句（JSC `34 ms`） | [`models/bge-zh/`](./models/bge-zh/) |
 | **`minilm-reranker`** | 交叉编码器检索重排（MiniLM-L6） | **`12.32 MiB`**（`.rerank` Q4） | `85 KB` / `~35 KB` | **`39 ms`** / 对（JSC `38 ms`） | [`models/minilm-reranker/`](./models/minilm-reranker/) |
+| **`openmed-pii`** | 54 类 PII 隐私脱敏与 NER（OpenMed-PII 33M） | **`17.68 MiB`**（`.pii` Q4） | `135 KB` / `~55 KB` | **`~38 ms`** / 句（12 层 BERT） | [`models/openmed-pii/`](./models/openmed-pii/) |
 | **`ettin`** | ModernBERT 17M 掩码预测与向量 | **`11.46 MiB`**（`.ettin` Q4） | `119 KB` / `~49 KB` | **`5.1 ms`** / 句 | [`models/ettin/`](./models/ettin/) |
 | **`smollm2`** | 指令对话大模型（SmolLM2-135M，30 层 Llama GQA） | **`69.27 MiB`**（`.sllm` Q4） | `126 KB` / `~53 KB` | **`72–77 tok/s`**（KV-Cache） | [`models/smollm2/`](./models/smollm2/) |
 | **`glossa`** | 技术文档英译中与术语锁定（52.6M Pointer-SSRU + Pass-1 `.glx`） | **`32.60 MiB`**（`.glm` Q4_Mixed） | `256 KB` / `~106 KB` | **`3.1–4.7×`** 多 Worker 并行 | [`models/glossa/`](./models/glossa/) |

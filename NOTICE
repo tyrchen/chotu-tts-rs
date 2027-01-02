@@ -169,3 +169,10 @@ Third-Party & Upstream Acknowledgments:
       Shallow Pointer-SSRU Decoder engine (`glossa-core`), pure-Rust `tensa` GPU trainer
       (`glossa-train`), TypeScript Web SDK (`glossa-web`), Q4_Mixed `.glm` weights,
       domain-scoped `.glx` v2 lexicon, and 32K Unigram bilingual tokenizer.
+
+27. OpenMed-PII ClinicalE5-Small-33M Pretrained Weights
+    - Project: OpenMed/OpenMed-PII-ClinicalE5-Small-33M-v1 (https://huggingface.co/OpenMed/OpenMed-PII-ClinicalE5-Small-33M-v1)
+    - License: Apache License 2.0 (http://www.apache.org/licenses/LICENSE-2.0)
+    - models/openmed-pii provides a clean-room pure-Rust 12-layer BERT 54-class PII token
+      classification and privacy redaction engine with offset-preserving WordPiece tokenization
+      and pure-TS `.pii` (`PII1` v1, Group-64 Q4 / INT8) weight converter.

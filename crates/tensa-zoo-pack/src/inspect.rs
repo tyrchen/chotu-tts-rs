@@ -476,6 +476,46 @@ pub fn inspect_bytes(bytes: &[u8]) -> Result<CheckpointInfo, PackError> {
                 fields,
             })
         }
+        b"PII1" => {
+            let version = u32::from(r.u16()?);
+            let prec = match r.u16()? {
+                2 => "INT8",
+                3 => "Q4Group64",
+                other => {
+                    return Err(PackError::Format(format!(
+                        "pii1: unknown precision {other}"
+                    )));
+                }
+            };
+            let vocab_size = r.u32()?;
+            let max_pos = r.u16()?;
+            let hidden = r.u16()?;
+            let num_layers = r.u16()?;
+            let num_heads = r.u16()?;
+            let intermediate = r.u16()?;
+            let num_labels = r.u16()?;
+            let flags = r.u16()?;
+            let _reserved = r.u16()?;
+            let ln_eps = r.f32()?;
+            fields.insert("vocab_size".into(), vocab_size.to_string());
+            fields.insert("max_pos".into(), max_pos.to_string());
+            fields.insert("hidden".into(), hidden.to_string());
+            fields.insert("num_layers".into(), num_layers.to_string());
+            fields.insert("num_heads".into(), num_heads.to_string());
+            fields.insert("intermediate".into(), intermediate.to_string());
+            fields.insert("num_labels".into(), num_labels.to_string());
+            fields.insert("flags".into(), format!("0x{flags:04x}"));
+            fields.insert("ln_eps".into(), format!("{ln_eps:e}"));
+            Ok(CheckpointInfo {
+                format: "PII1".into(),
+                model: "openmed-pii".into(),
+                version,
+                precision: prec.into(),
+                byte_len: bytes.len(),
+                sha256,
+                fields,
+            })
+        }
         b"RRK1" | b"RRNK" => {
             let fmt_str = core::str::from_utf8(magic).unwrap_or("RRK1").to_owned();
             let version = u32::from(r.u16()?);
@@ -1525,6 +1565,25 @@ mod tests {
         assert_eq!(info.version, 2);
         assert_eq!(info.precision, "MixedQ4G64+INT8");
         assert_eq!(info.fields.get("d_model").map(String::as_str), Some("512"));
+
+        // PII1 header
+        let mut pii1 = Vec::new();
+        pii1.extend_from_slice(b"PII1");
+        pii1.extend_from_slice(&1u16.to_le_bytes());
+        pii1.extend_from_slice(&3u16.to_le_bytes());
+        pii1.extend_from_slice(&30522u32.to_le_bytes());
+        for v in [512u16, 384, 12, 12, 1536, 106, 1, 0] {
+            pii1.extend_from_slice(&v.to_le_bytes());
+        }
+        pii1.extend_from_slice(&1e-12f32.to_le_bytes());
+        let info = inspect_bytes(&pii1)?;
+        assert_eq!(info.format, "PII1");
+        assert_eq!(info.model, "openmed-pii");
+        assert_eq!(info.precision, "Q4Group64");
+        assert_eq!(
+            info.fields.get("num_labels").map(String::as_str),
+            Some("106")
+        );
 
         // GLX1 header
         let mut glx1 = Vec::new();
