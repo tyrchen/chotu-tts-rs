@@ -188,7 +188,7 @@ dependencies = [
 [[package]]
 name = "tensa-cpu-kernels"
 version = "0.20.0"
-source = "git+https://github.com/tyrchen/tensa?branch=feat%2Fcpu-kernels-v2#4f646d780f327fd2605c9251bef4351afa31a63a"
+source = "git+https://github.com/tyrchen/tensa?branch=feat%2Fcpu-kernels-v2#94a1d50b072a0290f15fabcd7f9ec5ad969a54af"
 
 [[package]]
 name = "tensa-zoo-rt"
