@@ -13,6 +13,7 @@ import { selectWasmVariant } from "../../../../crates/tensa-zoo-rt/web/index";
 import { TelemetryChip } from "../../components/TelemetryCard";
 import { usePrefs } from "../../i18n";
 import { decodeAudioBlobTo16k, resampleTo16k } from "../../lib/audio";
+import { loadStudioModelBytes } from "../../lib/modelLoader";
 import type { PluginWorkspaceProps } from "../types";
 
 interface WasmOpenWakeWordHandle {
@@ -46,9 +47,7 @@ interface DetectionEvent {
 const CHUNK_SAMPLES = 1280;
 const CHUNK_MS = 80;
 const MAX_HISTORY = 125; // 10 seconds @ 80 ms/step
-const LOCAL_MODEL_URL = "./models/openwakeword_v01_i8.oww";
-const HF_MODEL_URL =
-  "https://huggingface.co/mlpupil/tensa-zoo-models/resolve/main/openwakeword_v01_i8.oww";
+const MODEL_FILE = "openwakeword_v01_i8.oww";
 
 const WAKE_WORD_META: Record<
   string,
@@ -94,36 +93,14 @@ function displayMeta(name: string) {
   );
 }
 
-async function fetchModelWithFallback(): Promise<{ bytes: Uint8Array; source: string }> {
-  const candidates = [
-    { url: LOCAL_MODEL_URL, label: "Local" },
-    { url: HF_MODEL_URL, label: "HuggingFace" },
-  ];
-  let lastErr = "Unable to load openwakeword_v01_i8.oww";
-  for (const c of candidates) {
-    try {
-      const res = await fetch(c.url);
-      if (res.ok) {
-        const buf = await res.arrayBuffer();
-        const bytes = new Uint8Array(buf);
-        if (
-          bytes.length >= 4 &&
-          bytes[0] === 0x4f &&
-          bytes[1] === 0x57 &&
-          bytes[2] === 0x57 &&
-          bytes[3] === 0x31
-        ) {
-          return { bytes, source: c.label };
-        }
-        lastErr = `${c.label} returned non-OWW1 payload`;
-      } else {
-        lastErr = `${c.label} HTTP ${res.status}`;
-      }
-    } catch (err) {
-      lastErr = `${c.label}: ${err instanceof Error ? err.message : String(err)}`;
-    }
-  }
-  throw new Error(lastErr);
+function isOwwMagic(bytes: Uint8Array): boolean {
+  return (
+    bytes.length >= 4 &&
+    bytes[0] === 0x4f &&
+    bytes[1] === 0x57 &&
+    bytes[2] === 0x57 &&
+    bytes[3] === 0x31
+  );
 }
 
 function WakeWordTimelineCanvas({
@@ -232,8 +209,16 @@ export function OpenWakeWordWorkspace(_props: PluginWorkspaceProps) {
         );
         const mod = (await import(/* @vite-ignore */ jsUrl)) as WasmOpenWakeWordModule;
         await mod.default({ module_or_path: wasmUrl });
-        const { bytes, source } = await fetchModelWithFallback();
+        const { bytes, source } = await loadStudioModelBytes(MODEL_FILE, {
+          label: "OpenWakeWord",
+          onStatus: (msg) => {
+            if (!cancelled) setStatusMsg(msg);
+          },
+        });
         if (cancelled) return;
+        if (!isOwwMagic(bytes)) {
+          throw new Error(`Invalid OpenWakeWord checkpoint payload (${source}): expected OWW1 header`);
+        }
         const handle = new mod.WasmOpenWakeWord(bytes);
         const names = JSON.parse(handle.wake_word_names_json()) as string[];
         engineRef.current = handle;
@@ -243,10 +228,11 @@ export function OpenWakeWordWorkspace(_props: PluginWorkspaceProps) {
         setTriggerCounts(new Array(names.length).fill(0));
         const sizeMiB = `${(bytes.length / (1024 * 1024)).toFixed(2)} MiB`;
         const simdLabel = relaxed ? "WASM Relaxed-SIMD" : "WASM SIMD128";
+        const sourceLabel = source === "local" ? "Local" : source === "cache" ? "Cache" : "HF Hub";
         setMetrics((m) => ({ ...m, engine: simdLabel, modelSize: sizeMiB }));
         setStatus("ready");
         setStatusMsg(
-          `Ready · ${names.length} wake words · ${sizeMiB} (${source}) · ${simdLabel}`,
+          `Ready · ${names.length} wake words · ${sizeMiB} (${sourceLabel}) · ${simdLabel}`,
         );
       } catch (err) {
         if (cancelled) return;

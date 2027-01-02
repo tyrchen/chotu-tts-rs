@@ -6,7 +6,7 @@
 	build-rtmpose-wasm build-ced-wasm build-snac-wasm build-minilm-wasm build-ettin-wasm \
 	build-openwakeword-wasm \
 	build-all-wasm build-rt-web build-all-web build-studio studio studio-dev demo demo-tinyasr \
-	pack-lexicon fetch-weights fetch-all-weights publish-crate
+	pack-lexicon fetch-weights fetch-all-weights publish-crate pack-npm-dry-run
 
 WASM_BINDGEN ?= wasm-bindgen
 STUDIO_VENDOR := studio/public/vendor
@@ -253,11 +253,21 @@ check: fmt clippy build-all-web build-studio test
 
 publish-crate:
 	cargo publish -p tensa-zoo-rt
+	cargo publish -p tensa-zoo-pack
 	cargo publish -p chotu-tts-core
 
 check-release:
-	cargo package --allow-dirty -p tensa-zoo-rt
+	cargo package --allow-dirty -p tensa-zoo-rt -p tensa-zoo-pack
 	cargo test -p tensa-zoo-pack
+
+TOP_NPM_MODEL_DIRS := silero-vad gtcrn openwakeword yunet bge-zh pp-ocrv5
+
+pack-npm-dry-run: build-rt-web build-vad-wasm build-gtcrn-wasm build-openwakeword-wasm build-yunet-wasm build-bge-wasm build-ppocr-wasm
+	@set -e; for m in $(TOP_NPM_MODEL_DIRS); do \
+		echo "=== npm pack --dry-run: models/$$m/web ==="; \
+		cp LICENSE NOTICE "models/$$m/web/"; \
+		(cd "models/$$m/web" && (bun install --frozen-lockfile || bun install) && bun run typecheck && bun test && bun run build && npm pack --dry-run); \
+	done
 
 pack-inspect:
 	@if [ -z "$(FILE)" ]; then \

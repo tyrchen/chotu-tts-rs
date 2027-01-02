@@ -1,7 +1,13 @@
-import { useCallback, useEffect, useState } from "react";
+import { lazy, Suspense, useCallback, useEffect, useState } from "react";
+import { WorkspaceErrorBoundary, WorkspaceSkeleton } from "./components/WorkspaceBoundary";
 import { AppPreferencesProvider } from "./i18n";
-import { LandingPage } from "./pages/LandingPage";
-import { StudioShell } from "./pages/StudioShell";
+
+const LandingPage = lazy(() =>
+  import("./pages/LandingPage").then((m) => ({ default: m.LandingPage })),
+);
+const StudioShell = lazy(() =>
+  import("./pages/StudioShell").then((m) => ({ default: m.StudioShell })),
+);
 
 function readHashRoute(): string {
   const raw = window.location.hash.replace(/^#/, "");
@@ -25,12 +31,20 @@ function RouterView() {
     return () => window.removeEventListener("hashchange", onHashChange);
   }, []);
 
-  if (route === "/studio" || route.startsWith("/studio/")) {
-    const subRoute = route.replace(/^\/studio\/?/, "");
-    return <StudioShell subRoute={subRoute} onNavigate={navigate} />;
-  }
+  const isStudio = route === "/studio" || route.startsWith("/studio/");
+  const subRoute = isStudio ? route.replace(/^\/studio\/?/, "") : "";
 
-  return <LandingPage onNavigate={navigate} />;
+  return (
+    <WorkspaceErrorBoundary key={isStudio ? "studio" : "landing"}>
+      <Suspense fallback={<WorkspaceSkeleton />}>
+        {isStudio ? (
+          <StudioShell subRoute={subRoute} onNavigate={navigate} />
+        ) : (
+          <LandingPage onNavigate={navigate} />
+        )}
+      </Suspense>
+    </WorkspaceErrorBoundary>
+  );
 }
 
 export function App() {

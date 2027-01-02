@@ -1,6 +1,5 @@
 import { Image as ImageIcon } from "lucide-react";
-import type { ZooModelPlugin } from "../types";
-import { ModnetWorkspace } from "./ModnetWorkspace";
+import { lazyWorkspace, type ZooModelPlugin } from "../types";
 
 export const modnetPlugin: ZooModelPlugin = {
   id: "modnet",
@@ -44,5 +43,5 @@ export const modnetPlugin: ZooModelPlugin = {
   ],
   trainCommand:
     "bun models/modnet/web/scripts/convert-onnx.ts modnet.onnx studio/public/models/modnet_i8.mnet i8",
-  Component: ModnetWorkspace,
+  Component: lazyWorkspace(() => import("./ModnetWorkspace"), "ModnetWorkspace"),
 };

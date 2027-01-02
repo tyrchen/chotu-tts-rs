@@ -1,6 +1,5 @@
 import { AudioLines } from "lucide-react";
-import type { ZooModelPlugin } from "../types";
-import { ChotuTtsWorkspace } from "./ChotuTtsWorkspace";
+import { lazyWorkspace, type ZooModelPlugin } from "../types";
 
 export const chotuTtsPlugin: ZooModelPlugin = {
   id: "chotu-tts",
@@ -35,5 +34,5 @@ export const chotuTtsPlugin: ZooModelPlugin = {
   ],
   trainCommand:
     "cargo run --release --manifest-path models/chotu-tts/train/Cargo.toml -- --help",
-  Component: ChotuTtsWorkspace,
+  Component: lazyWorkspace(() => import("./ChotuTtsWorkspace"), "ChotuTtsWorkspace"),
 };

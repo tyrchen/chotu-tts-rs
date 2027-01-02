@@ -1,6 +1,5 @@
 import { Layers } from "lucide-react";
-import type { ZooModelPlugin } from "../types";
-import { DepthAnythingWorkspace } from "./DepthAnythingWorkspace";
+import { lazyWorkspace, type ZooModelPlugin } from "../types";
 
 export const depthAnythingPlugin: ZooModelPlugin = {
   id: "depth-anything",
@@ -44,5 +43,5 @@ export const depthAnythingPlugin: ZooModelPlugin = {
   ],
   trainCommand:
     "bun models/depth-anything/web/scripts/convert-safetensors.ts model.safetensors studio/public/models/depth_anything_v2_small_q4.dpt q4 i8",
-  Component: DepthAnythingWorkspace,
+  Component: lazyWorkspace(() => import("./DepthAnythingWorkspace"), "DepthAnythingWorkspace"),
 };

@@ -9,8 +9,9 @@ import {
   Sun,
   X,
 } from "lucide-react";
-import { useState } from "react";
+import { Suspense, useState } from "react";
 import { TensaZooLogo } from "../components/TensaZooLogo";
+import { WorkspaceErrorBoundary, WorkspaceSkeleton } from "../components/WorkspaceBoundary";
 import { usePrefs } from "../i18n";
 import { findPlugin, ZOO_PLUGINS } from "../plugins/registry";
 import { CatalogPage } from "./CatalogPage";
@@ -229,8 +230,15 @@ export function StudioShell({ subRoute, onNavigate }: StudioShellProps) {
         <main className="w-full flex-1">
           {subRoute === "runtime" ? (
             <RuntimePage />
-          ) : ActiveComponent ? (
-            <ActiveComponent onNavigate={onNavigate} />
+          ) : ActiveComponent && activePlugin ? (
+            <WorkspaceErrorBoundary
+              key={activePlugin.id}
+              onBack={() => onNavigate("/studio")}
+            >
+              <Suspense fallback={<WorkspaceSkeleton label={t(activePlugin.name)} />}>
+                <ActiveComponent onNavigate={onNavigate} />
+              </Suspense>
+            </WorkspaceErrorBoundary>
           ) : (
             <CatalogPage onNavigate={onNavigate} />
           )}

@@ -1,6 +1,5 @@
 import { TrendingUp } from "lucide-react";
-import type { ZooModelPlugin } from "../types";
-import { ChronosBoltWorkspace } from "./ChronosBoltWorkspace";
+import { lazyWorkspace, type ZooModelPlugin } from "../types";
 
 export const chronosBoltPlugin: ZooModelPlugin = {
   id: "chronos-bolt",
@@ -44,5 +43,5 @@ export const chronosBoltPlugin: ZooModelPlugin = {
   ],
   trainCommand:
     "curl -fsSL https://huggingface.co/mlpupil/tensa-zoo-models/resolve/main/chronos_bolt_tiny_q4.cbolt -o studio/public/models/chronos_bolt_tiny_q4.cbolt",
-  Component: ChronosBoltWorkspace,
+  Component: lazyWorkspace(() => import("./ChronosBoltWorkspace"), "ChronosBoltWorkspace"),
 };

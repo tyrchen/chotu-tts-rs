@@ -1,6 +1,5 @@
 import { AudioLines } from "lucide-react";
-import type { ZooModelPlugin } from "../types";
-import { CedTinyWorkspace } from "./CedTinyWorkspace";
+import { lazyWorkspace, type ZooModelPlugin } from "../types";
 
 export const cedTinyPlugin: ZooModelPlugin = {
   id: "ced-tiny",
@@ -44,5 +43,5 @@ export const cedTinyPlugin: ZooModelPlugin = {
   ],
   trainCommand:
     "curl -fsSL https://huggingface.co/mlpupil/tensa-zoo-models/resolve/main/ced_tiny_q4.ced -o studio/public/models/ced_tiny_q4.ced",
-  Component: CedTinyWorkspace,
+  Component: lazyWorkspace(() => import("./CedTinyWorkspace"), "CedTinyWorkspace"),
 };

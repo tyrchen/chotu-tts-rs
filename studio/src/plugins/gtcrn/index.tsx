@@ -1,6 +1,5 @@
 import { AudioWaveform } from "lucide-react";
-import type { ZooModelPlugin } from "../types";
-import { GtcrnWorkspace } from "./GtcrnWorkspace";
+import { lazyWorkspace, type ZooModelPlugin } from "../types";
 
 export const gtcrnPlugin: ZooModelPlugin = {
   id: "gtcrn",
@@ -39,5 +38,5 @@ export const gtcrnPlugin: ZooModelPlugin = {
   ],
   trainCommand:
     "bun models/gtcrn/web/scripts/convert-onnx.ts gtcrn_simple.onnx studio/public/models/gtcrn_fp16.gtcrn fp16",
-  Component: GtcrnWorkspace,
+  Component: lazyWorkspace(() => import("./GtcrnWorkspace"), "GtcrnWorkspace"),
 };

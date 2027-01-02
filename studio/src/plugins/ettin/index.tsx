@@ -1,6 +1,5 @@
 import { Braces } from "lucide-react";
-import type { ZooModelPlugin } from "../types";
-import { EttinWorkspace } from "./EttinWorkspace";
+import { lazyWorkspace, type ZooModelPlugin } from "../types";
 
 export const ettinPlugin: ZooModelPlugin = {
   id: "ettin",
@@ -44,5 +43,5 @@ export const ettinPlugin: ZooModelPlugin = {
   ],
   trainCommand:
     "curl -fsSL https://huggingface.co/mlpupil/tensa-zoo-models/resolve/main/ettin_encoder_17m_q4.ettin -o studio/public/models/ettin_encoder_17m_q4.ettin",
-  Component: EttinWorkspace,
+  Component: lazyWorkspace(() => import("./EttinWorkspace"), "EttinWorkspace"),
 };

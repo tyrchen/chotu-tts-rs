@@ -1,6 +1,5 @@
 import { MessageSquareDashed } from "lucide-react";
-import type { ZooModelPlugin } from "../types";
-import { SmartTurnWorkspace } from "./SmartTurnWorkspace";
+import { lazyWorkspace, type ZooModelPlugin } from "../types";
 
 export const smartTurnPlugin: ZooModelPlugin = {
   id: "smart-turn",
@@ -44,5 +43,5 @@ export const smartTurnPlugin: ZooModelPlugin = {
   ],
   trainCommand:
     "bun models/smart-turn/web/scripts/convert-onnx.ts smart-turn-v3-fp32.onnx studio/public/models/smart_turn_v3_q4.sturn q4",
-  Component: SmartTurnWorkspace,
+  Component: lazyWorkspace(() => import("./SmartTurnWorkspace"), "SmartTurnWorkspace"),
 };
