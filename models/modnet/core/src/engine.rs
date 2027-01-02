@@ -10,6 +10,7 @@ use tensa_zoo_rt::simd::{EpilogueAct, add_slice_f32, linear_vec, relu_inplace, s
 use tensa_zoo_rt::vision::{
     ResizeMode, bilinear_resize_2d_f32, concat_channels_f32, global_avg_pool_2d_f32,
 };
+use tensa_zoo_rt::vision_io::{RgbaNorm, rgba_to_chw_norm};
 
 const MAGIC: &[u8; 4] = b"MNET";
 const FORMAT_VERSION: u16 = 1;
@@ -320,11 +321,7 @@ impl ModnetEngine {
 
         // Convert RGBA [0..255] -> CHW [-1.0..1.0]
         let mut input = vec![0.0f32; 3 * hw];
-        for i in 0..hw {
-            input[i] = f32::from(rgba[i * 4]) * (2.0 / 255.0) - 1.0;
-            input[hw + i] = f32::from(rgba[i * 4 + 1]) * (2.0 / 255.0) - 1.0;
-            input[2 * hw + i] = f32::from(rgba[i * 4 + 2]) * (2.0 / 255.0) - 1.0;
-        }
+        rgba_to_chw_norm(rgba, width, height, &RgbaNorm::MINUS1_1, &mut input);
         Ok(self.forward_chw(&input, height, width))
     }
 

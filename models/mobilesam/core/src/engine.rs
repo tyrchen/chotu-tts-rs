@@ -7,15 +7,16 @@ use tensa_zoo_rt::BinaryReader;
 use tensa_zoo_rt::attn::{MhaSdpaParams, sdpa_mha_strided_f32};
 use tensa_zoo_rt::conv::{ConvTranspose2dParams, conv_transpose_2d_f32};
 use tensa_zoo_rt::math::sin_cos_fast;
-use tensa_zoo_rt::nn::{Conv2dLayer, Q4Linear, prepare_q4_batch_activations_i8};
+use tensa_zoo_rt::nn::{Conv2dLayer, QuantLinear};
 use tensa_zoo_rt::norm::{layer_norm_2d_chw_inplace, layer_norm_inplace};
-use tensa_zoo_rt::quant::{QuantizedActivationsI8, linear_q8_per_channel_batch_with_scratch};
+use tensa_zoo_rt::quant::QuantizedActivationsI8;
 use tensa_zoo_rt::simd::{
     EpilogueAct, add_slice_f32, gelu_exact_inplace, relu_inplace, sigmoid_inplace,
 };
 use tensa_zoo_rt::vision::{
     ResizeMode, bilinear_resize_2d_f32, window_partition_2d_f32, window_unpartition_2d_f32,
 };
+use tensa_zoo_rt::vision_io::{RgbaNorm, rgba_to_chw_bilinear_norm_strided};
 
 const MAGIC: &[u8; 4] = b"MSAM";
 const FORMAT_VERSION: u16 = 1;
@@ -43,113 +44,8 @@ pub enum ConvPrecision {
 }
 
 #[derive(Debug, Clone)]
-enum QuantMatrix {
-    Int8 {
-        rows: usize,
-        cols: usize,
-        scales: Vec<f32>,
-        data: Vec<i8>,
-    },
-    Q4(Q4Linear),
-}
-
-impl QuantMatrix {
-    fn from_reader(
-        r: &mut BinaryReader<'_>,
-        precision: LinearPrecision,
-        group_size: usize,
-        rows: usize,
-        cols: usize,
-    ) -> Result<Self, &'static str> {
-        match precision {
-            LinearPrecision::Int8 => {
-                let scales = r.vec_f16_as_f32(rows)?;
-                let raw = r.take(rows.checked_mul(cols).ok_or("msam: i8 matrix overflow")?)?;
-                let data: Vec<i8> = raw.iter().map(|&b| b as i8).collect();
-                Ok(Self::Int8 {
-                    rows,
-                    cols,
-                    scales,
-                    data,
-                })
-            }
-            LinearPrecision::Q4Group => Ok(Self::Q4(Q4Linear::from_reader(
-                r, rows, cols, group_size, false,
-            )?)),
-        }
-    }
-
-    fn linear_batch(
-        &self,
-        x: &[f32],
-        seq_len: usize,
-        bias: &[f32],
-        out: &mut [f32],
-        scratch: &mut Vec<f32>,
-    ) {
-        match self {
-            Self::Int8 {
-                rows,
-                cols,
-                scales,
-                data,
-            } => {
-                linear_q8_per_channel_batch_with_scratch(
-                    x,
-                    *cols,
-                    seq_len,
-                    *cols,
-                    data,
-                    scales,
-                    *rows,
-                    Some(bias),
-                    out,
-                    false,
-                    scratch,
-                );
-            }
-            Self::Q4(q4) => q4.linear_batch(x, seq_len, Some(bias), out, scratch),
-        }
-    }
-
-    fn linear_batch_prequant(
-        &self,
-        x: &[f32],
-        xq: &QuantizedActivationsI8,
-        seq_len: usize,
-        bias: &[f32],
-        out: &mut [f32],
-        scratch: &mut Vec<f32>,
-    ) {
-        match self {
-            Self::Int8 {
-                rows,
-                cols,
-                scales,
-                data,
-            } => {
-                linear_q8_per_channel_batch_with_scratch(
-                    x,
-                    *cols,
-                    seq_len,
-                    *cols,
-                    data,
-                    scales,
-                    *rows,
-                    Some(bias),
-                    out,
-                    false,
-                    scratch,
-                );
-            }
-            Self::Q4(q4) => q4.linear_batch_prequant(x, xq, Some(bias), out, scratch),
-        }
-    }
-}
-
-#[derive(Debug, Clone)]
 struct LinearLayer {
-    weight: QuantMatrix,
+    weight: QuantLinear,
     bias: Vec<f32>,
 }
 
@@ -161,26 +57,30 @@ impl LinearLayer {
         out_dim: usize,
         in_dim: usize,
     ) -> Result<Self, &'static str> {
-        let weight = QuantMatrix::from_reader(r, prec, group_size, out_dim, in_dim)?;
+        let weight = match prec {
+            LinearPrecision::Int8 => QuantLinear::from_reader_q8_f16(r, out_dim, in_dim)?,
+            LinearPrecision::Q4Group => {
+                QuantLinear::from_reader_q4(r, out_dim, in_dim, group_size, false)?
+            }
+        };
         let bias = r.vec_f32(out_dim)?;
         Ok(Self { weight, bias })
     }
 
     fn forward(&self, x: &[f32], seq_len: usize, out: &mut [f32], scratch: &mut Vec<f32>) {
         self.weight
-            .linear_batch(x, seq_len, &self.bias, out, scratch);
+            .linear_batch(x, seq_len, Some(&self.bias), out, scratch);
     }
 
     fn forward_prequant(
         &self,
         x: &[f32],
         xq: &QuantizedActivationsI8,
-        seq_len: usize,
         out: &mut [f32],
         scratch: &mut Vec<f32>,
     ) {
         self.weight
-            .linear_batch_prequant(x, xq, seq_len, &self.bias, out, scratch);
+            .linear_batch_prequant(x, xq, Some(&self.bias), out, scratch);
     }
 }
 
@@ -497,7 +397,6 @@ impl TinyViTBlock {
         x: &mut [f32], // [h * w, dim]
         h: usize,
         w: usize,
-        q4_group: usize,
         win_buf: &mut Vec<f32>,
         ab_buf: &mut Vec<f32>,
         xq: &mut QuantizedActivationsI8,
@@ -521,17 +420,16 @@ impl TinyViTBlock {
         let total_tok = num_win * win_area;
 
         self.attn_norm.apply_tokens(win_buf, total_tok, dim, LN_EPS);
-        prepare_q4_batch_activations_i8(win_buf, dim, total_tok, dim, q4_group, xq);
+        self.q
+            .weight
+            .prepare_batch_activations_i8(win_buf, total_tok, xq);
 
         let mut q_buf = vec![0.0f32; total_tok * dim];
         let mut k_buf = vec![0.0f32; total_tok * dim];
         let mut v_buf = vec![0.0f32; total_tok * dim];
-        self.q
-            .forward_prequant(win_buf, xq, total_tok, &mut q_buf, scratch);
-        self.k
-            .forward_prequant(win_buf, xq, total_tok, &mut k_buf, scratch);
-        self.v
-            .forward_prequant(win_buf, xq, total_tok, &mut v_buf, scratch);
+        self.q.forward_prequant(win_buf, xq, &mut q_buf, scratch);
+        self.k.forward_prequant(win_buf, xq, &mut k_buf, scratch);
+        self.v.forward_prequant(win_buf, xq, &mut v_buf, scratch);
 
         self.expand_attn_bias(ab_buf);
         let mut attn_out = vec![0.0f32; total_tok * dim];
@@ -931,7 +829,6 @@ pub struct MobileSamEngine {
     linear_precision: LinearPrecision,
     conv_precision: ConvPrecision,
     input_size: usize,
-    q4_group_size: usize,
     prompt_dim: usize,
     pixel_mean: [f32; 3],
     pixel_std: [f32; 3],
@@ -1216,7 +1113,6 @@ impl MobileSamEngine {
             linear_precision,
             conv_precision,
             input_size,
-            q4_group_size,
             prompt_dim,
             pixel_mean,
             pixel_std,
@@ -1303,51 +1199,12 @@ impl MobileSamEngine {
         let resized_w = ((orig_w as f32) * scale).round().clamp(1.0, sz as f32) as usize;
         let resized_h = ((orig_h as f32) * scale).round().clamp(1.0, sz as f32) as usize;
 
-        // Convert RGBA [H, W, 4] -> planar RGB [3, H, W]
-        let orig_hw = orig_h * orig_w;
-        let mut rgb = vec![0.0f32; 3 * orig_hw];
-        for i in 0..orig_hw {
-            let p = i * 4;
-            rgb[i] = f32::from(rgba[p]);
-            rgb[orig_hw + i] = f32::from(rgba[p + 1]);
-            rgb[2 * orig_hw + i] = f32::from(rgba[p + 2]);
-        }
-
-        // Resize preserving aspect ratio
-        let resized = if resized_w == orig_w && resized_h == orig_h {
-            rgb
-        } else {
-            let mut dst = vec![0.0f32; 3 * resized_h * resized_w];
-            bilinear_resize_2d_f32(
-                &rgb,
-                3,
-                orig_h,
-                orig_w,
-                resized_h,
-                resized_w,
-                ResizeMode::PytorchHalfPixel,
-                &mut dst,
-            );
-            dst
-        };
-
-        // Normalize and zero-pad bottom/right to [3, sz, sz] (exact official SAM preprocess)
+        // Single-pass fused bilinear resize + SAM normalization + bottom/right zero-pad to [3, sz, sz]
+        let sam_norm = RgbaNorm::from_255(self.pixel_mean, self.pixel_std, false);
         let mut input = vec![0.0f32; 3 * sz * sz];
-        let res_hw = resized_h * resized_w;
-        let sz_hw = sz * sz;
-        for c in 0..3 {
-            let mean = self.pixel_mean[c];
-            let inv_std = 1.0 / self.pixel_std[c];
-            let src_c = &resized[c * res_hw..(c + 1) * res_hw];
-            let dst_c = &mut input[c * sz_hw..(c + 1) * sz_hw];
-            for y in 0..resized_h {
-                let s_row = &src_c[y * resized_w..(y + 1) * resized_w];
-                let d_row = &mut dst_c[y * sz..y * sz + resized_w];
-                for (d, &s) in d_row.iter_mut().zip(s_row.iter()) {
-                    *d = (s - mean) * inv_std;
-                }
-            }
-        }
+        rgba_to_chw_bilinear_norm_strided(
+            rgba, orig_w, orig_h, resized_w, resized_h, sz, sz, &sam_norm, true, &mut input,
+        );
 
         let mut scratch = Vec::new();
         // PatchEmbed
@@ -1376,7 +1233,6 @@ impl MobileSamEngine {
                     &mut tokens,
                     cur_h,
                     cur_w,
-                    self.q4_group_size,
                     &mut win_buf,
                     &mut ab_buf,
                     &mut xq,
@@ -1423,22 +1279,19 @@ impl MobileSamEngine {
         let mut layer0_t2i_k = vec![0.0f32; n_img * internal_dim];
         let mut layer0_t2i_v = vec![0.0f32; n_img * internal_dim];
         let mut layer0_i2t_q = vec![0.0f32; n_img * internal_dim];
-        prepare_q4_batch_activations_i8(
-            &k0_in,
-            self.prompt_dim,
-            n_img,
-            self.prompt_dim,
-            self.q4_group_size,
-            &mut xq,
-        );
         self.two_way_layers[0]
             .cross_attn_t2i
             .k_proj
-            .forward_prequant(&k0_in, &xq, n_img, &mut layer0_t2i_k, &mut scratch);
+            .weight
+            .prepare_batch_activations_i8(&k0_in, n_img, &mut xq);
+        self.two_way_layers[0]
+            .cross_attn_t2i
+            .k_proj
+            .forward_prequant(&k0_in, &xq, &mut layer0_t2i_k, &mut scratch);
         self.two_way_layers[0]
             .cross_attn_i2t
             .q_proj
-            .forward_prequant(&k0_in, &xq, n_img, &mut layer0_i2t_q, &mut scratch);
+            .forward_prequant(&k0_in, &xq, &mut layer0_i2t_q, &mut scratch);
         self.two_way_layers[0].cross_attn_t2i.v_proj.forward(
             &src_tokens,
             n_img,

@@ -4,14 +4,13 @@
 use tensa_zoo_rt::BinaryReader;
 use tensa_zoo_rt::attn::{MhaSdpaParams, sdpa_mha_strided_f32};
 use tensa_zoo_rt::conv::{Conv2dParams, conv2d_f32_fused};
+use tensa_zoo_rt::nn::Q8Linear;
 use tensa_zoo_rt::norm::layer_norm_inplace;
-use tensa_zoo_rt::quant::linear_q8_per_channel_batch_with_scratch;
 use tensa_zoo_rt::simd::{
     EpilogueAct, add_slice_f32, ctc_greedy_decode_f32, linear_batch, silu_inplace,
 };
-use tensa_zoo_rt::vision::{
-    ResizeMode, avg_pool_2d_f32, bilinear_resize_2d_f32, concat_channels_f32,
-};
+use tensa_zoo_rt::vision::{avg_pool_2d_f32, concat_channels_f32};
+use tensa_zoo_rt::vision_io::{RgbaNorm, rgba_to_chw_bilinear_norm_strided};
 
 use crate::backbone::{PplcNetV3, REC_STAGE_SPECS};
 use crate::engine::{OcrPrecision, read_matrix};
@@ -265,7 +264,7 @@ impl SvtrBlock {
 
 #[derive(Debug, Clone)]
 enum CtcHeadWeights {
-    Int8 { q: Vec<i8>, scales: Vec<f32> },
+    Int8(Q8Linear),
     F32(Vec<f32>),
 }
 
@@ -306,12 +305,11 @@ impl SvtrRecModel {
         // Keep massive `[18385, 120]` CTC head in per-channel INT8 at runtime for hardware SDOT
         // and ~6.6 MB lower WASM memory footprint.
         let ctc_w = match prec {
-            OcrPrecision::Int8 => {
-                let scales = r.vec_f32(vocab_size)?;
-                let raw = r.take(vocab_size * SVTR_HIDDEN)?;
-                let q = raw.iter().map(|&b| b as i8).collect();
-                CtcHeadWeights::Int8 { q, scales }
-            }
+            OcrPrecision::Int8 => CtcHeadWeights::Int8(Q8Linear::from_reader_f32_scales(
+                r,
+                vocab_size,
+                SVTR_HIDDEN,
+            )?),
             OcrPrecision::Fp16 => CtcHeadWeights::F32(r.vec_f16_as_f32(vocab_size * SVTR_HIDDEN)?),
         };
         let ctc_b = r.vec_f32(vocab_size)?;
@@ -462,20 +460,8 @@ impl SvtrRecModel {
         // CTC projection [T, 120] -> [T, 18385]
         let mut logits = vec![0.0f32; t_len * self.vocab_size];
         match &self.ctc_w {
-            CtcHeadWeights::Int8 { q, scales } => {
-                linear_q8_per_channel_batch_with_scratch(
-                    &feat_t,
-                    SVTR_HIDDEN,
-                    t_len,
-                    SVTR_HIDDEN,
-                    q,
-                    scales,
-                    self.vocab_size,
-                    Some(&self.ctc_b),
-                    &mut logits,
-                    false,
-                    &mut scratch,
-                );
+            CtcHeadWeights::Int8(q8) => {
+                q8.linear_batch(&feat_t, t_len, Some(&self.ctc_b), &mut logits, &mut scratch);
             }
             CtcHeadWeights::F32(w) => {
                 linear_batch(
@@ -528,50 +514,19 @@ pub(crate) fn preprocess_rec_rgba(
         .clamp(8.0, REC_MAX_WIDTH as f32) as usize;
     let pad_w = resized_w.max(REC_MIN_PAD_WIDTH);
 
-    // Pack RGBA -> RGB [-1, 1] CHW
-    let src_hw = width * height;
-    let mut rgb_src = vec![0.0f32; 3 * src_hw];
-    let scale = 2.0 / 255.0;
-    for i in 0..src_hw {
-        let base = i * 4;
-        rgb_src[i] = f32::from(rgba[base]) * scale - 1.0;
-        rgb_src[src_hw + i] = f32::from(rgba[base + 1]) * scale - 1.0;
-        rgb_src[2 * src_hw + i] = f32::from(rgba[base + 2]) * scale - 1.0;
-    }
-
-    let resized = if height == REC_INPUT_HEIGHT && width == resized_w {
-        rgb_src
-    } else {
-        let mut dst = vec![0.0f32; 3 * REC_INPUT_HEIGHT * resized_w];
-        bilinear_resize_2d_f32(
-            &rgb_src,
-            3,
-            height,
-            width,
-            REC_INPUT_HEIGHT,
-            resized_w,
-            ResizeMode::PytorchHalfPixel,
-            &mut dst,
-        );
-        dst
-    };
-
-    if resized_w == pad_w {
-        return Ok((resized, pad_w));
-    }
-
-    // Right-pad with 0.0 (equivalent to neutral gray after [-1, 1] normalization)
+    // Single-pass fused RGBA -> bilinear resize -> RGB [-1, 1] CHW right-padded with 0.0
     let mut padded = vec![0.0f32; 3 * REC_INPUT_HEIGHT * pad_w];
-    let src_plane = REC_INPUT_HEIGHT * resized_w;
-    let dst_plane = REC_INPUT_HEIGHT * pad_w;
-    for c in 0..3 {
-        let s = &resized[c * src_plane..(c + 1) * src_plane];
-        let d = &mut padded[c * dst_plane..(c + 1) * dst_plane];
-        for y in 0..REC_INPUT_HEIGHT {
-            let s_row = &s[y * resized_w..(y + 1) * resized_w];
-            let d_row = &mut d[y * pad_w..y * pad_w + resized_w];
-            d_row.copy_from_slice(s_row);
-        }
-    }
+    rgba_to_chw_bilinear_norm_strided(
+        rgba,
+        width,
+        height,
+        resized_w,
+        REC_INPUT_HEIGHT,
+        pad_w,
+        REC_INPUT_HEIGHT,
+        &RgbaNorm::MINUS1_1,
+        true,
+        &mut padded,
+    );
     Ok((padded, pad_w))
 }

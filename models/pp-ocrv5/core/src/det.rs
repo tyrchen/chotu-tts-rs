@@ -6,9 +6,8 @@ use tensa_zoo_rt::conv::{
     Conv2dParams, ConvTranspose2dParams, conv_transpose_2d_f32, conv2d_f32_fused,
 };
 use tensa_zoo_rt::simd::{EpilogueAct, add_slice_f32, relu_inplace, sigmoid_inplace};
-use tensa_zoo_rt::vision::{
-    ResizeMode, bilinear_resize_2d_f32, concat_channels_f32, nearest_resize_2d_f32,
-};
+use tensa_zoo_rt::vision::{concat_channels_f32, nearest_resize_2d_f32};
+use tensa_zoo_rt::vision_io::{RgbaNorm, rgba_to_chw_bilinear_norm};
 
 use crate::backbone::{DET_STAGE_SPECS, PplcNetV3, SeModule};
 use crate::engine::{OcrPrecision, read_matrix};
@@ -426,47 +425,18 @@ pub(crate) fn preprocess_det_rgba(
     let rh = ((((height as f32) * ratio) / 32.0).round() as usize * 32).max(32);
     let rw = ((((width as f32) * ratio) / 32.0).round() as usize * 32).max(32);
 
-    // First pack RGBA -> BGR [0, 1] CHW, then bilinear resize if needed, then normalize.
-    let src_hw = width * height;
-    let mut bgr_src = vec![0.0f32; 3 * src_hw];
-    let inv255 = 1.0 / 255.0;
-    for i in 0..src_hw {
-        let base = i * 4;
-        bgr_src[i] = f32::from(rgba[base + 2]) * inv255;
-        bgr_src[src_hw + i] = f32::from(rgba[base + 1]) * inv255;
-        bgr_src[2 * src_hw + i] = f32::from(rgba[base]) * inv255;
-    }
-
-    let mut chw = if rh == height && rw == width {
-        bgr_src
-    } else {
-        let mut dst = vec![0.0f32; 3 * rh * rw];
-        bilinear_resize_2d_f32(
-            &bgr_src,
-            3,
-            height,
-            width,
-            rh,
-            rw,
-            ResizeMode::PytorchHalfPixel,
-            &mut dst,
-        );
-        dst
-    };
-
-    // Official Det normalization after BGR ordering:
-    // ch0 (B): (x - 0.485) / 0.229, ch1 (G): (x - 0.456) / 0.224, ch2 (R): (x - 0.406) / 0.225
-    let means = [0.485f32, 0.456, 0.406];
-    let inv_stds = [1.0 / 0.229f32, 1.0 / 0.224, 1.0 / 0.225];
-    let dst_hw = rh * rw;
-    for c in 0..3 {
-        let m = means[c];
-        let s = inv_stds[c];
-        let plane = &mut chw[c * dst_hw..(c + 1) * dst_hw];
-        for v in plane.iter_mut() {
-            *v = (*v - m) * s;
-        }
-    }
+    // Single-pass fused RGBA -> bilinear resize -> BGR ImageNet-normalized CHW
+    let mut chw = vec![0.0f32; 3 * rh * rw];
+    rgba_to_chw_bilinear_norm(
+        rgba,
+        width,
+        height,
+        rw,
+        rh,
+        &RgbaNorm::IMAGENET_BGR,
+        true,
+        &mut chw,
+    );
 
     Ok((chw, rh, rw))
 }

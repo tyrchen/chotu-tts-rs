@@ -5,21 +5,20 @@
 use tensa_zoo_rt::BinaryReader;
 use tensa_zoo_rt::attn::{MhaSdpaParams, sdpa_mha_strided_f32};
 use tensa_zoo_rt::conv::{ConvTranspose2dParams, conv_transpose_2d_f32};
-use tensa_zoo_rt::nn::{Conv2dLayer, Q4Linear, prepare_q4_batch_activations_i8};
-use tensa_zoo_rt::quant::{QuantizedActivationsI8, linear_q8_per_channel_batch_with_scratch};
+use tensa_zoo_rt::nn::{Conv2dLayer, QuantLinear};
+use tensa_zoo_rt::quant::QuantizedActivationsI8;
 use tensa_zoo_rt::simd::{
     EpilogueAct, add_slice_f32, gelu_exact_inplace, layer_norm_inplace,
     layer_scale_add_residual_f32, relu_inplace,
 };
 use tensa_zoo_rt::vision::{ResizeMode, bicubic_resize_2d_f32, bilinear_resize_2d_f32};
+use tensa_zoo_rt::vision_io::{RgbaNorm, rgba_to_chw_norm};
 
 const MAGIC: &[u8; 4] = b"DPT2";
 const FORMAT_VERSION: u16 = 1;
 const LN_EPS: f32 = 1e-6;
 const Q4_GROUP_SIZE: usize = 64;
 
-const IMAGENET_MEAN: [f32; 3] = [0.485, 0.456, 0.406];
-const IMAGENET_INV_STD: [f32; 3] = [1.0 / 0.229, 1.0 / 0.224, 1.0 / 0.225];
 const NECK_HIDDEN: [usize; 4] = [48, 96, 192, 384];
 const OUT_LAYER_INDICES: [usize; 4] = [2, 5, 8, 11];
 
@@ -41,113 +40,16 @@ pub enum ConvPrecision {
     Int8 = 2,
 }
 
-#[derive(Debug, Clone)]
-enum QuantMatrix {
-    Int8 {
-        rows: usize,
-        cols: usize,
-        scales: Vec<f32>,
-        data: Vec<i8>,
-    },
-    Q4(Q4Linear),
-}
-
-impl QuantMatrix {
-    fn from_reader(
-        r: &mut BinaryReader<'_>,
-        precision: DepthPrecision,
-        rows: usize,
-        cols: usize,
-    ) -> Result<Self, &'static str> {
-        match precision {
-            DepthPrecision::Int8 => {
-                let scales = r.vec_f16_as_f32(rows)?;
-                let raw = r.take(rows.checked_mul(cols).ok_or("dpt: i8 matrix overflow")?)?;
-                let data: Vec<i8> = raw.iter().map(|&b| b as i8).collect();
-                Ok(Self::Int8 {
-                    rows,
-                    cols,
-                    scales,
-                    data,
-                })
-            }
-            DepthPrecision::Q4Group64 => Ok(Self::Q4(Q4Linear::from_reader(
-                r,
-                rows,
-                cols,
-                Q4_GROUP_SIZE,
-                false,
-            )?)),
-        }
-    }
-
-    fn linear_batch(
-        &self,
-        x: &[f32],
-        seq_len: usize,
-        bias: &[f32],
-        out: &mut [f32],
-        xq_scratch: &mut QuantizedActivationsI8,
-        scratch: &mut Vec<f32>,
-    ) {
-        match self {
-            Self::Int8 {
-                rows,
-                cols,
-                scales,
-                data,
-            } => {
-                linear_q8_per_channel_batch_with_scratch(
-                    x,
-                    *cols,
-                    seq_len,
-                    *cols,
-                    data,
-                    scales,
-                    *rows,
-                    Some(bias),
-                    out,
-                    false,
-                    scratch,
-                );
-            }
-            Self::Q4(q4) => {
-                q4.linear_batch_with_xq(x, seq_len, Some(bias), out, xq_scratch, scratch)
-            }
-        }
-    }
-
-    fn linear_batch_prequant(
-        &self,
-        x: &[f32],
-        xq: &QuantizedActivationsI8,
-        seq_len: usize,
-        bias: &[f32],
-        out: &mut [f32],
-        scratch: &mut Vec<f32>,
-    ) {
-        match self {
-            Self::Int8 {
-                rows,
-                cols,
-                scales,
-                data,
-            } => {
-                linear_q8_per_channel_batch_with_scratch(
-                    x,
-                    *cols,
-                    seq_len,
-                    *cols,
-                    data,
-                    scales,
-                    *rows,
-                    Some(bias),
-                    out,
-                    false,
-                    scratch,
-                );
-            }
-            Self::Q4(q4) => q4.linear_batch_prequant(x, xq, Some(bias), out, scratch),
+fn read_quant_matrix(
+    r: &mut BinaryReader<'_>,
+    precision: DepthPrecision,
+    rows: usize,
+    cols: usize,
+) -> Result<QuantLinear, &'static str> {
+    match precision {
+        DepthPrecision::Int8 => QuantLinear::from_reader_q8_f16(r, rows, cols),
+        DepthPrecision::Q4Group64 => {
+            QuantLinear::from_reader_q4(r, rows, cols, Q4_GROUP_SIZE, false)
         }
     }
 }
@@ -266,20 +168,20 @@ impl ConvTransposeLayer {
 struct Dinov2Block {
     norm1_w: Vec<f32>,
     norm1_b: Vec<f32>,
-    q_w: QuantMatrix,
+    q_w: QuantLinear,
     q_b: Vec<f32>,
-    k_w: QuantMatrix,
+    k_w: QuantLinear,
     k_b: Vec<f32>,
-    v_w: QuantMatrix,
+    v_w: QuantLinear,
     v_b: Vec<f32>,
-    o_w: QuantMatrix,
+    o_w: QuantLinear,
     o_b: Vec<f32>,
     ls1: Vec<f32>,
     norm2_w: Vec<f32>,
     norm2_b: Vec<f32>,
-    fc1_w: QuantMatrix,
+    fc1_w: QuantLinear,
     fc1_b: Vec<f32>,
-    fc2_w: QuantMatrix,
+    fc2_w: QuantLinear,
     fc2_b: Vec<f32>,
     ls2: Vec<f32>,
 }
@@ -492,20 +394,20 @@ impl DepthAnythingEngine {
         for _ in 0..num_layers {
             let norm1_w = r.vec_f32(hidden)?;
             let norm1_b = r.vec_f32(hidden)?;
-            let q_w = QuantMatrix::from_reader(&mut r, vit_precision, hidden, hidden)?;
+            let q_w = read_quant_matrix(&mut r, vit_precision, hidden, hidden)?;
             let q_b = r.vec_f32(hidden)?;
-            let k_w = QuantMatrix::from_reader(&mut r, vit_precision, hidden, hidden)?;
+            let k_w = read_quant_matrix(&mut r, vit_precision, hidden, hidden)?;
             let k_b = r.vec_f32(hidden)?;
-            let v_w = QuantMatrix::from_reader(&mut r, vit_precision, hidden, hidden)?;
+            let v_w = read_quant_matrix(&mut r, vit_precision, hidden, hidden)?;
             let v_b = r.vec_f32(hidden)?;
-            let o_w = QuantMatrix::from_reader(&mut r, vit_precision, hidden, hidden)?;
+            let o_w = read_quant_matrix(&mut r, vit_precision, hidden, hidden)?;
             let o_b = r.vec_f32(hidden)?;
             let ls1 = r.vec_f32(hidden)?;
             let norm2_w = r.vec_f32(hidden)?;
             let norm2_b = r.vec_f32(hidden)?;
-            let fc1_w = QuantMatrix::from_reader(&mut r, vit_precision, mlp_dim, hidden)?;
+            let fc1_w = read_quant_matrix(&mut r, vit_precision, mlp_dim, hidden)?;
             let fc1_b = r.vec_f32(mlp_dim)?;
-            let fc2_w = QuantMatrix::from_reader(&mut r, vit_precision, hidden, mlp_dim)?;
+            let fc2_w = read_quant_matrix(&mut r, vit_precision, hidden, mlp_dim)?;
             let fc2_b = r.vec_f32(hidden)?;
             let ls2 = r.vec_f32(hidden)?;
             blocks.push(Dinov2Block {
@@ -757,14 +659,7 @@ impl DepthAnythingEngine {
 
         // ImageNet RGB normalization into CHW layout
         let mut img = vec![0.0f32; 3 * hw];
-        let (r_ch, gb) = img.split_at_mut(hw);
-        let (g_ch, b_ch) = gb.split_at_mut(hw);
-        const INV_255: f32 = 1.0 / 255.0;
-        for (i, px) in rgba[..needed].as_chunks::<4>().0.iter().enumerate() {
-            r_ch[i] = (f32::from(px[0]) * INV_255 - IMAGENET_MEAN[0]) * IMAGENET_INV_STD[0];
-            g_ch[i] = (f32::from(px[1]) * INV_255 - IMAGENET_MEAN[1]) * IMAGENET_INV_STD[1];
-            b_ch[i] = (f32::from(px[2]) * INV_255 - IMAGENET_MEAN[2]) * IMAGENET_INV_STD[2];
-        }
+        rgba_to_chw_norm(rgba, width, height, &RgbaNorm::IMAGENET, &mut img);
 
         self.predict_chw(&img, width, height)
     }
@@ -866,31 +761,14 @@ impl DepthAnythingEngine {
                     LN_EPS,
                 );
             }
-            prepare_q4_batch_activations_i8(&norm_buf, d, seq_len, d, Q4_GROUP_SIZE, &mut xq_buf);
-            blk.q_w.linear_batch_prequant(
-                &norm_buf,
-                &xq_buf,
-                seq_len,
-                &blk.q_b,
-                &mut q,
-                &mut scratch,
-            );
-            blk.k_w.linear_batch_prequant(
-                &norm_buf,
-                &xq_buf,
-                seq_len,
-                &blk.k_b,
-                &mut k,
-                &mut scratch,
-            );
-            blk.v_w.linear_batch_prequant(
-                &norm_buf,
-                &xq_buf,
-                seq_len,
-                &blk.v_b,
-                &mut v,
-                &mut scratch,
-            );
+            blk.q_w
+                .prepare_batch_activations_i8(&norm_buf, seq_len, &mut xq_buf);
+            blk.q_w
+                .linear_batch_prequant(&norm_buf, &xq_buf, Some(&blk.q_b), &mut q, &mut scratch);
+            blk.k_w
+                .linear_batch_prequant(&norm_buf, &xq_buf, Some(&blk.k_b), &mut k, &mut scratch);
+            blk.v_w
+                .linear_batch_prequant(&norm_buf, &xq_buf, Some(&blk.v_b), &mut v, &mut scratch);
 
             sdpa_mha_strided_f32(
                 &q,
@@ -911,10 +789,10 @@ impl DepthAnythingEngine {
                 &mut scores,
             );
 
-            blk.o_w.linear_batch(
+            blk.o_w.linear_batch_with_xq(
                 &ctx,
                 seq_len,
-                &blk.o_b,
+                Some(&blk.o_b),
                 &mut proj,
                 &mut xq_buf,
                 &mut scratch,
@@ -931,19 +809,19 @@ impl DepthAnythingEngine {
                     LN_EPS,
                 );
             }
-            blk.fc1_w.linear_batch(
+            blk.fc1_w.linear_batch_with_xq(
                 &norm_buf,
                 seq_len,
-                &blk.fc1_b,
+                Some(&blk.fc1_b),
                 &mut mid,
                 &mut xq_buf,
                 &mut scratch,
             );
             gelu_exact_inplace(&mut mid);
-            blk.fc2_w.linear_batch(
+            blk.fc2_w.linear_batch_with_xq(
                 &mid,
                 seq_len,
-                &blk.fc2_b,
+                Some(&blk.fc2_b),
                 &mut proj,
                 &mut xq_buf,
                 &mut scratch,
