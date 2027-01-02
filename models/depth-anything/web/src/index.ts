@@ -1,14 +1,17 @@
 import {
+  WebGpuDepthAnythingEngine,
   assertNotDisposed,
   initZooWasm,
   isRelaxedSimdEnabled,
   isSimdEnabled,
+  resolveModelBytes,
   toUint8Array,
   type WasmSource,
 } from "tensa-zoo-rt-web";
 import { type DepthColormap, colorizeDepthToRgba, sampleColormap } from "./colormap";
 
 export {
+  WebGpuDepthAnythingEngine,
   colorizeDepthToRgba,
   isRelaxedSimdEnabled,
   isSimdEnabled,
@@ -16,9 +19,12 @@ export {
   type DepthColormap,
 };
 
-export type ActiveDepthBackend = "wasm-relaxed-simd" | "wasm-simd128";
+export type DepthBackendPreference = "auto" | "webgpu" | "wasm";
+export type ActiveDepthBackend = "webgpu" | "wasm-relaxed-simd" | "wasm-simd128";
 
 export interface DepthAnythingOptions {
+  /** Execution backend preference (`"auto"` tries WebGPU -> Relaxed-SIMD -> SIMD128). */
+  backend?: DepthBackendPreference;
   /** Pre-loaded `.dpt` (`DPT2` v1) binary blob (skips `fetch`). */
   modelBytes?: Uint8Array | ArrayBuffer;
   /** Explicit URL to a `.dpt` checkpoint. */
@@ -56,30 +62,86 @@ interface WasmDepthAnythingModule {
   };
 }
 
+function summarizeDepth(
+  depth: Float32Array,
+  width: number,
+  height: number,
+  elapsedMs: number,
+  backend: ActiveDepthBackend,
+): DepthResult {
+  let minDepth = Infinity;
+  let maxDepth = -Infinity;
+  for (let i = 0; i < depth.length; i++) {
+    const v = depth[i]!;
+    if (v < minDepth) minDepth = v;
+    if (v > maxDepth) maxDepth = v;
+  }
+  return {
+    depth,
+    minDepth: Number.isFinite(minDepth) ? minDepth : 0,
+    maxDepth: Number.isFinite(maxDepth) ? maxDepth : 0,
+    width,
+    height,
+    elapsedMs,
+    backend,
+  };
+}
+
 /**
  * High-level browser/Bun SDK for `Depth-Anything-V2-Small` monocular 3D depth estimation
- * powered by pure-Rust WASM SIMD128 / Relaxed-SIMD (`tensa-cpu-kernels`).
+ * supporting tiered acceleration:
+ * WebGPU Compute (Q4 Group-64 / INT8 DINOv2 ViT + DPT head) -> WASM Relaxed-SIMD -> WASM SIMD128.
  */
 export class DepthAnythingEstimator {
-  private handle: WasmDepthAnythingHandle;
+  private wasmHandle: WasmDepthAnythingHandle | null;
+  private webgpuEngine: WebGpuDepthAnythingEngine | null;
   private disposed = false;
   public readonly patchSize: number;
   public readonly backend: ActiveDepthBackend;
   public readonly capabilities: Record<string, unknown>;
 
   private constructor(
-    handle: WasmDepthAnythingHandle,
+    wasmHandle: WasmDepthAnythingHandle | null,
+    webgpuEngine: WebGpuDepthAnythingEngine | null,
+    patchSize: number,
     backend: ActiveDepthBackend,
     capabilities: Record<string, unknown>,
   ) {
-    this.handle = handle;
-    this.patchSize = handle.patch_size;
+    this.wasmHandle = wasmHandle;
+    this.webgpuEngine = webgpuEngine;
+    this.patchSize = patchSize;
     this.backend = backend;
     this.capabilities = capabilities;
   }
 
-  /** Initializes WASM (auto-selecting `+relaxed-simd` when supported) and loads `.dpt` weights. */
+  /**
+   * Initializes WebGPU (when `backend` is `"auto"` or `"webgpu"` and `navigator.gpu` is
+   * available) or falls back seamlessly to WASM Relaxed-SIMD / SIMD128, loading `.dpt` weights.
+   */
   static async create(options: DepthAnythingOptions = {}): Promise<DepthAnythingEstimator> {
+    const bytes = await resolveModelBytes({
+      modelBytes: options.modelBytes,
+      modelUrl: options.modelUrl,
+      assetBaseUrl: options.assetBaseUrl,
+      defaultModelFile: "depth_anything_v2_small_q4.dpt",
+    });
+
+    const pref = options.backend ?? "auto";
+    if (pref === "auto" || pref === "webgpu") {
+      const gpu = await WebGpuDepthAnythingEngine.create(bytes);
+      if (gpu) {
+        return new DepthAnythingEstimator(null, gpu, gpu.patchSize, "webgpu", {
+          runtime: "tensa-zoo-rt",
+          webgpu: true,
+          simd128: isSimdEnabled(),
+          relaxedSimd: isRelaxedSimdEnabled(),
+        });
+      }
+      if (pref === "webgpu") {
+        throw new Error("WebGPU backend requested, but navigator.gpu is unavailable");
+      }
+    }
+
     const { handle, backend, capabilities } = await initZooWasm<
       WasmDepthAnythingModule,
       WasmDepthAnythingHandle
@@ -88,49 +150,54 @@ export class DepthAnythingEstimator {
         import("../wasm/depth_anything_core.js" as string) as Promise<WasmDepthAnythingModule>,
       wasmUrl: options.wasmUrl,
       relaxedWasmUrl: options.relaxedWasmUrl,
-      modelBytes: options.modelBytes,
-      modelUrl: options.modelUrl,
-      assetBaseUrl: options.assetBaseUrl,
-      defaultModelFile: "depth_anything_v2_small_q4.dpt",
-      instantiate: (m, bytes) => new m.WasmDepthAnything(bytes),
+      modelBytes: bytes,
+      instantiate: (m, b) => new m.WasmDepthAnything(b),
     });
     const activeBackend: ActiveDepthBackend =
       backend === "wasm-relaxed-simd" ? "wasm-relaxed-simd" : "wasm-simd128";
-    return new DepthAnythingEstimator(handle, activeBackend, capabilities);
+    return new DepthAnythingEstimator(handle, null, handle.patch_size, activeBackend, capabilities);
   }
 
   /**
-   * Estimates a `[height * width]` relative inverse-depth map from an RGBA buffer.
+   * Synchronous WASM depth prediction (throws if active backend is async `"webgpu"` — use
+   * {@link predictRgbaAsync} for unified WebGPU + WASM execution).
    * `width` and `height` must be positive multiples of `14` (e.g. `196`, `224`, `280`, `518`).
    */
   predictRgba(rgba: Uint8Array | Uint8ClampedArray, width: number, height: number): DepthResult {
     assertNotDisposed(this.disposed, "DepthAnythingEstimator");
-    const t0 = performance.now();
-    const depth = this.handle.predict_rgba(toUint8Array(rgba), width, height);
-    const elapsedMs = performance.now() - t0;
-
-    let minDepth = Infinity;
-    let maxDepth = -Infinity;
-    for (let i = 0; i < depth.length; i++) {
-      const v = depth[i]!;
-      if (v < minDepth) minDepth = v;
-      if (v > maxDepth) maxDepth = v;
+    if (!this.wasmHandle) {
+      throw new Error(
+        "Active Depth Anything backend is WebGPU; call predictRgbaAsync() instead",
+      );
     }
-    return {
-      depth,
-      minDepth: Number.isFinite(minDepth) ? minDepth : 0,
-      maxDepth: Number.isFinite(maxDepth) ? maxDepth : 0,
-      width,
-      height,
-      elapsedMs,
-      backend: this.backend,
-    };
+    const t0 = performance.now();
+    const depth = this.wasmHandle.predict_rgba(toUint8Array(rgba), width, height);
+    return summarizeDepth(depth, width, height, performance.now() - t0, this.backend);
   }
 
-  /** Releases underlying WASM memory. */
+  /**
+   * Unified async depth prediction running seamlessly on WebGPU or WASM.
+   * `width` and `height` must be positive multiples of `14` (e.g. `196`, `224`, `280`, `518`).
+   */
+  async predictRgbaAsync(
+    rgba: Uint8Array | Uint8ClampedArray,
+    width: number,
+    height: number,
+  ): Promise<DepthResult> {
+    assertNotDisposed(this.disposed, "DepthAnythingEstimator");
+    if (this.webgpuEngine) {
+      const t0 = performance.now();
+      const depth = await this.webgpuEngine.predictRgba(rgba, width, height);
+      return summarizeDepth(depth, width, height, performance.now() - t0, "webgpu");
+    }
+    return this.predictRgba(rgba, width, height);
+  }
+
+  /** Releases underlying GPU or WASM memory. */
   dispose(): void {
     if (this.disposed) return;
     this.disposed = true;
-    this.handle.free();
+    this.wasmHandle?.free();
+    this.webgpuEngine?.dispose();
   }
 }

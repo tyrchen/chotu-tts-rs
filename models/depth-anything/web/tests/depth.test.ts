@@ -4,10 +4,11 @@ import { resolve } from "node:path";
 import { DepthAnythingEstimator, colorizeDepthToRgba, sampleColormap } from "../src/index";
 
 const WASM_PATH = resolve(import.meta.dir, "../wasm/depth_anything_core_bg.wasm");
-const DPT_MODEL = resolve(
-  import.meta.dir,
-  "../../../../studio/public/models/depth_anything_v2_small_q4.dpt",
-);
+const DPT_MODEL_CANDIDATES = [
+  resolve(import.meta.dir, "../../../../studio/public/models/depth_anything_v2_small_q4.dpt"),
+  "/Users/tchen/projects/mycode/rust/tensa-zoo/studio/public/models/depth_anything_v2_small_q4.dpt",
+];
+const DPT_MODEL = DPT_MODEL_CANDIDATES.find((p) => existsSync(p));
 
 describe("Depth Anything V2 Small SDK", () => {
   it("colorizes normalized depth maps across Inferno, Viridis, Turbo, and Grayscale", () => {
@@ -24,15 +25,30 @@ describe("Depth Anything V2 Small SDK", () => {
     }
   });
 
-  it("predicts finite depth with non-zero variance at 224x224 on a synthetic 3D scene", async () => {
-    if (!existsSync(WASM_PATH) || !existsSync(DPT_MODEL)) {
+  it("rejects backend: 'webgpu' cleanly when navigator.gpu is unavailable", async () => {
+    if (!DPT_MODEL) return;
+    await expect(
+      DepthAnythingEstimator.create({
+        backend: "webgpu",
+        modelBytes: new Uint8Array(readFileSync(DPT_MODEL)),
+      }),
+    ).rejects.toThrow(/WebGPU backend requested/i);
+  });
+
+  it("falls back automatically from backend: 'auto' to WASM and predicts finite depth at 224x224", async () => {
+    if (!existsSync(WASM_PATH) || !DPT_MODEL) {
       return;
     }
 
     const estimator = await DepthAnythingEstimator.create({
+      backend: "auto",
       wasmUrl: new Uint8Array(readFileSync(WASM_PATH)),
       modelBytes: new Uint8Array(readFileSync(DPT_MODEL)),
     });
+    expect(estimator.backend === "wasm-simd128" || estimator.backend === "wasm-relaxed-simd").toBe(
+      true,
+    );
+    expect(estimator.patchSize).toBe(14);
 
     const W = 224;
     const H = 224;
@@ -81,6 +97,12 @@ describe("Depth Anything V2 Small SDK", () => {
     expect(res.depth.length).toBe(W * H);
     expect(res.width).toBe(W);
     expect(res.height).toBe(H);
+    expect(res.backend).toBe(estimator.backend);
+
+    // Unified async API produces identical output on WASM fallback
+    const asyncRes = await estimator.predictRgbaAsync(rgba, W, H);
+    expect(asyncRes.backend).toBe(estimator.backend);
+    expect(asyncRes.depth).toEqual(res.depth);
 
     let sum = 0;
     let sumSq = 0;
