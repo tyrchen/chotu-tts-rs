@@ -784,6 +784,55 @@ export class WebGpuQ4Linear {
     return this.disposed;
   }
 
+  /** Read-only access to the persistent GPU packed `u32` nibble buffer (for tied embeddings). */
+  get packedBuffer(): WebGpuBufferLike {
+    this.assertActive();
+    return this.packedBuf;
+  }
+
+  /** Read-only access to the persistent GPU `f32` group-scale buffer (for tied embeddings). */
+  get scalesBuffer(): WebGpuBufferLike {
+    this.assertActive();
+    return this.scalesBuf;
+  }
+
+  /**
+   * Pre-builds a reusable static single-vector GEMV dispatch (`m = 1`) bound to fixed
+   * `xBuf` and `outBuf` storage buffers so autoregressive decode loops incur zero per-token
+   * uniform-buffer or bind-group allocations.
+   */
+  prepareStaticGemv(
+    xBuf: WebGpuBufferLike,
+    outBuf: WebGpuBufferLike,
+  ): { pipeline: WebGpuComputePipelineLike; bindGroup: unknown; wgX: number } {
+    this.assertActive();
+    const u = this.runner.createUniformBuffer(
+      new Uint32Array([
+        this.rows,
+        this.cols,
+        this.wordsPerRow,
+        this.groupsPerRow,
+        this.groupSize,
+        this.hasBias ? 1 : 0,
+        0,
+        0,
+      ]),
+      { track: this.ownsRunner },
+    );
+    if (!this.ownsRunner) {
+      this.ownedBuffers.push(u);
+    }
+    const bindGroup = this.runner.createBindGroup(this.gemvPipeline, [
+      u,
+      xBuf,
+      this.packedBuf,
+      this.scalesBuf,
+      this.biasBuf,
+      outBuf,
+    ]);
+    return { pipeline: this.gemvPipeline, bindGroup, wgX: this.rows };
+  }
+
   private assertActive(): void {
     if (this.disposed || this.runner.isDisposed) {
       throw new Error("q4: WebGpuQ4Linear has been disposed");

@@ -1,13 +1,16 @@
 /**
  * Live in-browser benchmark runners for representative Tensa-Zoo model families:
  * Audio (Silero VAD), Text/Embedding (BGE-zh, MiniLM-Reranker, Ettin-17M),
- * Translation/LLM (OPUS-MT, SmolLM2-135M), and Vision (YuNet, MODNet CPU/WebGPU,
- * Real-ESRGAN CPU/WebGPU).
+ * Translation/LLM (OPUS-MT, SmolLM2-135M CPU/WebGPU), and Vision (YuNet, MODNet CPU/WebGPU,
+ * Real-ESRGAN CPU/WebGPU, Depth Anything V2 WebGPU, TinyCLIP CPU/WebGPU).
  */
 
 import {
+  WebGpuDepthAnythingEngine,
   WebGpuModnetEngine,
   WebGpuRealEsrganEngine,
+  WebGpuSmolLm2Engine,
+  WebGpuTinyClipVisionEngine,
   formatFetchProgress,
   loadChunkedWasmModel,
   type ChunkedWasmLoaderConstructor,
@@ -202,6 +205,17 @@ interface WasmRealEsrganMod {
   WasmRealEsrgan: {
     new (bytes: Uint8Array): {
       upscale_rgba(rgba: Uint8Array, w: number, h: number): Uint8Array;
+      free(): void;
+    };
+    capabilities_json(): string;
+  };
+}
+
+interface WasmTinyClipMod {
+  default: (input?: unknown) => Promise<unknown>;
+  WasmTinyClip: {
+    new (bytes: Uint8Array): {
+      encode_image_rgba(rgba: Uint8Array, w: number, h: number): Float32Array;
       free(): void;
     };
     capabilities_json(): string;
@@ -647,6 +661,87 @@ export const BENCHMARK_CASES: readonly BenchmarkCase[] = [
     },
   },
   {
+    id: "smollm2-135m-webgpu",
+    name: "SmolLM2-135M (WebGPU)",
+    family: "llm",
+    weightLabel: "69.3 MiB",
+    defaultSelected: false,
+    requiresWebGpu: true,
+    taskDescription: {
+      en: "30L Llama GQA single-submit GPU decode + GPU KV-cache · 32 tokens",
+      zh: "30 层 Llama GQA 单提交 WebGPU 解码 + GPU KV-Cache · 32 Token",
+    },
+    run: async ({ onStatus, signal }) => {
+      const tLoad0 = performance.now();
+      onStatus("Loading 69.3 MiB .sllm + uploading Q4 weights to WebGPU...");
+      const { bytes } = await loadStudioModelBytes("./models/smollm2_135m_instruct_q4.sllm", {
+        label: "SmolLM2-135M Q4",
+        signal,
+        onStatus,
+      });
+      const gpu = await WebGpuSmolLm2Engine.create(bytes);
+      const loadMs = performance.now() - tLoad0;
+      if (!gpu) {
+        return {
+          acceleratorTier: "WebGPU Unavailable",
+          loadMs,
+          warmupMs: 0,
+          measuredMs: 0,
+          iterations: 0,
+          throughputValue: 0,
+          throughputUnit: "tok/s",
+          detail: "30L Llama GQA · Q4 Group-64",
+          skippedReason: "WebGPU adapter unavailable in this browser",
+        };
+      }
+
+      try {
+        const system = "You are a helpful AI assistant named SmolLM, trained by Hugging Face";
+        const prompt = "Explain what Rust is in one sentence.";
+        onStatus("Warming up GPU decode pipelines (4 tokens)...");
+        await yieldFrame();
+        const tWarm0 = performance.now();
+        await gpu.chatStart(system, "Hi");
+        for (let i = 0; i < 4; i++) {
+          const tok = await gpu.generateNextToken(0, 1, 1, 0.5);
+          if (tok === gpu.eosTokenId || tok === 0) break;
+        }
+        const warmupMs = performance.now() - tWarm0;
+
+        onStatus("Benchmarking WebGPU prefill + 32 decode tokens...");
+        await yieldFrame();
+        const tPrefill0 = performance.now();
+        await gpu.chatStart(system, prompt);
+        const prefillMs = performance.now() - tPrefill0;
+
+        const targetTokens = 32;
+        let generated = 0;
+        const tDecode0 = performance.now();
+        for (let i = 0; i < targetTokens; i++) {
+          if (signal.aborted) throw new DOMException("Aborted", "AbortError");
+          const tok = await gpu.generateNextToken(0, 1, 1, 0.5);
+          if (tok === gpu.eosTokenId || tok === 0) break;
+          generated++;
+        }
+        const decodeMs = performance.now() - tDecode0;
+        const tokPerSec = (generated * 1000) / Math.max(0.01, decodeMs);
+
+        return {
+          acceleratorTier: "WebGPU Compute (WGSL Q4)",
+          loadMs,
+          warmupMs,
+          measuredMs: decodeMs / Math.max(1, generated),
+          iterations: generated,
+          throughputValue: tokPerSec,
+          throughputUnit: "tok/s",
+          detail: `prefill ${prefillMs.toFixed(0)} ms · ${generated} tok single-submit`,
+        };
+      } finally {
+        gpu.dispose();
+      }
+    },
+  },
+  {
     id: "yunet",
     name: "YuNet Face Detection (FP16)",
     family: "vision",
@@ -965,6 +1060,209 @@ export const BENCHMARK_CASES: readonly BenchmarkCase[] = [
           throughputValue: fps,
           throughputUnit: "FPS",
           detail: "64×64 → 256×256 · single submit",
+        };
+      } finally {
+        gpu.dispose();
+      }
+    },
+  },
+  {
+    id: "depth-anything-webgpu",
+    name: "Depth Anything V2 (WebGPU)",
+    family: "vision",
+    weightLabel: "14.6 MiB",
+    defaultSelected: true,
+    requiresWebGpu: true,
+    taskDescription: {
+      en: "224×224 DINOv2 ViT-Small + DPT depth on WebGPU Q4/INT8 · 3 frames",
+      zh: "224×224 DINOv2 ViT-Small + DPT 深度估计（WebGPU）· 3 帧实测",
+    },
+    run: async ({ onStatus, signal }) => {
+      const tLoad0 = performance.now();
+      onStatus("Loading 14.6 MiB .dpt + WebGPU ViT/DPT shaders...");
+      const { bytes } = await loadStudioModelBytes("./models/depth_anything_v2_small_q4.dpt", {
+        label: "Depth Anything V2 Q4",
+        signal,
+        onStatus,
+      });
+      const gpu = await WebGpuDepthAnythingEngine.create(bytes);
+      const loadMs = performance.now() - tLoad0;
+      if (!gpu) {
+        return {
+          acceleratorTier: "WebGPU Unavailable",
+          loadMs,
+          warmupMs: 0,
+          measuredMs: 0,
+          iterations: 0,
+          throughputValue: 0,
+          throughputUnit: "FPS",
+          detail: "224×224 DINOv2 + DPT",
+          skippedReason: "WebGPU adapter unavailable in this browser",
+        };
+      }
+
+      try {
+        const rgba = makeSyntheticRgba(224, 224);
+        onStatus("Warming up GPU pipelines...");
+        await yieldFrame();
+        const tWarm0 = performance.now();
+        await gpu.predictRgba(rgba, 224, 224);
+        const warmupMs = performance.now() - tWarm0;
+
+        const iterations = 3;
+        onStatus(`Benchmarking WebGPU (${iterations} frames)...`);
+        await yieldFrame();
+        const tRun0 = performance.now();
+        for (let i = 0; i < iterations; i++) {
+          if (signal.aborted) throw new DOMException("Aborted", "AbortError");
+          await gpu.predictRgba(rgba, 224, 224);
+        }
+        const measuredMs = (performance.now() - tRun0) / iterations;
+        const fps = 1000 / Math.max(0.01, measuredMs);
+
+        return {
+          acceleratorTier: "WebGPU Compute (WGSL Q4)",
+          loadMs,
+          warmupMs,
+          measuredMs,
+          iterations,
+          throughputValue: fps,
+          throughputUnit: "FPS",
+          detail: "224×224 ViT-S + DPT · single submit",
+        };
+      } finally {
+        gpu.dispose();
+      }
+    },
+  },
+  {
+    id: "tinyclip-image-cpu",
+    name: "TinyCLIP Image (CPU WASM)",
+    family: "vision",
+    weightLabel: "16.0 MiB",
+    defaultSelected: true,
+    taskDescription: {
+      en: "224×224 ViT-8M-16 image embedding on WASM SIMD · 3 frames",
+      zh: "224×224 ViT-8M-16 图像向量编码（WASM CPU）· 3 帧实测",
+    },
+    run: async ({ onStatus, signal }) => {
+      const tLoad0 = performance.now();
+      onStatus("Loading WASM + 16.0 MiB .tclip...");
+      const mod = await loadWasmModule<WasmTinyClipMod>(
+        "tinyclip_core.js",
+        "tinyclip_core_bg.wasm",
+        "tinyclip_core_relaxed_bg.wasm",
+      );
+      const { bytes } = await loadStudioModelBytes("./models/tinyclip_vit8m_q4.tclip", {
+        label: "TinyCLIP ViT-8M Q4",
+        signal,
+        onStatus,
+      });
+      const engine = new mod.WasmTinyClip(bytes);
+      const loadMs = performance.now() - tLoad0;
+      const { backendLabel } = formatCapabilitiesTier(mod.WasmTinyClip.capabilities_json(), {
+        relaxed: "WASM Relaxed-SIMD (SDOT)",
+        simd: "WASM SIMD128",
+        scalar: "WASM Scalar",
+      });
+
+      try {
+        const rgba = makeSyntheticRgba(224, 224);
+        onStatus("Warming up...");
+        await yieldFrame();
+        const tWarm0 = performance.now();
+        engine.encode_image_rgba(rgba, 224, 224);
+        const warmupMs = performance.now() - tWarm0;
+
+        const iterations = 3;
+        onStatus(`Benchmarking (${iterations} frames)...`);
+        await yieldFrame();
+        const tRun0 = performance.now();
+        for (let i = 0; i < iterations; i++) {
+          if (signal.aborted) throw new DOMException("Aborted", "AbortError");
+          engine.encode_image_rgba(rgba, 224, 224);
+        }
+        const measuredMs = (performance.now() - tRun0) / iterations;
+        const fps = 1000 / Math.max(0.01, measuredMs);
+
+        return {
+          acceleratorTier: backendLabel,
+          loadMs,
+          warmupMs,
+          measuredMs,
+          iterations,
+          throughputValue: fps,
+          throughputUnit: "FPS",
+          detail: "224×224 → 512-d L2 · CPU baseline",
+        };
+      } finally {
+        engine.free();
+      }
+    },
+  },
+  {
+    id: "tinyclip-image-webgpu",
+    name: "TinyCLIP Image (WebGPU)",
+    family: "vision",
+    weightLabel: "16.0 MiB",
+    defaultSelected: true,
+    requiresWebGpu: true,
+    taskDescription: {
+      en: "224×224 ViT-8M-16 image embedding on WebGPU Compute · 5 frames",
+      zh: "224×224 ViT-8M-16 图像向量编码（WebGPU）· 5 帧实测",
+    },
+    run: async ({ onStatus, signal }) => {
+      const tLoad0 = performance.now();
+      onStatus("Loading 16.0 MiB .tclip + WebGPU ViT shaders...");
+      const { bytes } = await loadStudioModelBytes("./models/tinyclip_vit8m_q4.tclip", {
+        label: "TinyCLIP ViT-8M Q4",
+        signal,
+        onStatus,
+      });
+      const gpu = await WebGpuTinyClipVisionEngine.create(bytes);
+      const loadMs = performance.now() - tLoad0;
+      if (!gpu) {
+        return {
+          acceleratorTier: "WebGPU Unavailable",
+          loadMs,
+          warmupMs: 0,
+          measuredMs: 0,
+          iterations: 0,
+          throughputValue: 0,
+          throughputUnit: "FPS",
+          detail: "224×224 → 512-d L2",
+          skippedReason: "WebGPU adapter unavailable in this browser",
+        };
+      }
+
+      try {
+        const rgba = makeSyntheticRgba(224, 224);
+        onStatus("Warming up GPU pipelines...");
+        await yieldFrame();
+        const tWarm0 = performance.now();
+        await gpu.encodeImageRgba(rgba, 224, 224);
+        const warmupMs = performance.now() - tWarm0;
+
+        const iterations = 5;
+        onStatus(`Benchmarking WebGPU (${iterations} frames)...`);
+        await yieldFrame();
+        const tRun0 = performance.now();
+        for (let i = 0; i < iterations; i++) {
+          if (signal.aborted) throw new DOMException("Aborted", "AbortError");
+          await gpu.encodeImageRgba(rgba, 224, 224);
+        }
+        const measuredMs = (performance.now() - tRun0) / iterations;
+        const fps = 1000 / Math.max(0.01, measuredMs);
+
+        return {
+          acceleratorTier: "WebGPU Compute (WGSL Q4/Q8)",
+          loadMs,
+          warmupMs,
+          measuredMs,
+          iterations,
+          throughputValue: fps,
+          throughputUnit: "FPS",
+          detail: "224×224 → 512-d L2 · single submit",
         };
       } finally {
         gpu.dispose();
