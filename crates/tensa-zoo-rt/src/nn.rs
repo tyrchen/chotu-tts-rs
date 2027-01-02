@@ -725,6 +725,49 @@ impl Q8Linear {
             );
         }
     }
+
+    /// Single-vector FP32-activation × INT8-weight projection (bypasses dynamic INT8 activation
+    /// quantization for outlier-heavy inputs such as GeGLU/SwiGLU down-projections).
+    #[inline]
+    pub fn linear_vec_f32_act(&self, x: &[f32], bias: Option<&[f32]>, out: &mut [f32]) {
+        if self.rows == 0 || self.cols == 0 {
+            return;
+        }
+        linear_q8_per_channel_vec(x, self.cols, &self.data, &self.scales, self.rows, bias, out);
+    }
+
+    /// Batched FP32-activation × INT8-weight projection (bypasses dynamic INT8 activation
+    /// quantization for outlier-heavy inputs such as GeGLU/SwiGLU down-projections).
+    #[inline]
+    pub fn linear_batch_f32_act(
+        &self,
+        x: &[f32],
+        seq_len: usize,
+        bias: Option<&[f32]>,
+        out: &mut [f32],
+        scratch: &mut Vec<f32>,
+    ) {
+        if seq_len == 0 || self.rows == 0 || self.cols == 0 {
+            return;
+        }
+        if seq_len == 1 {
+            self.linear_vec_f32_act(x, bias, out);
+            return;
+        }
+        linear_q8_per_channel_batch_with_scratch(
+            x,
+            self.cols,
+            seq_len,
+            self.cols,
+            &self.data,
+            &self.scales,
+            self.rows,
+            bias,
+            out,
+            false,
+            scratch,
+        );
+    }
 }
 
 /// Unified quantized linear weight matrix supporting both group-quantized 4-bit
@@ -909,6 +952,34 @@ impl QuantLinear {
         match self {
             Self::Q4(m) => m.linear_batch_prequant(x, xq, bias, out, scratch),
             Self::Q8(m) => m.linear_batch_prequant(x, xq, bias, out, scratch),
+        }
+    }
+
+    /// Single-vector linear projection preserving FP32 activations on [`QuantLinear::Q8`]
+    /// weights (useful for outlier-heavy inputs such as GeGLU/SwiGLU down-projections).
+    #[inline]
+    pub fn linear_vec_f32_act(&self, x: &[f32], bias: Option<&[f32]>, out: &mut [f32]) {
+        match self {
+            Self::Q4(m) => m.linear_vec(x, bias, out),
+            Self::Q8(m) => m.linear_vec_f32_act(x, bias, out),
+        }
+    }
+
+    /// Batched linear projection preserving FP32 activations on [`QuantLinear::Q8`] weights
+    /// (useful for outlier-heavy inputs such as GeGLU/SwiGLU down-projections).
+    #[inline]
+    pub fn linear_batch_f32_act(
+        &self,
+        x: &[f32],
+        seq_len: usize,
+        bias: Option<&[f32]>,
+        out: &mut [f32],
+        xq_scratch: &mut QuantizedActivationsI8,
+        scratch: &mut Vec<f32>,
+    ) {
+        match self {
+            Self::Q4(m) => m.linear_batch_with_xq(x, seq_len, bias, out, xq_scratch, scratch),
+            Self::Q8(m) => m.linear_batch_f32_act(x, seq_len, bias, out, scratch),
         }
     }
 }
@@ -1536,6 +1607,53 @@ mod tests {
             &mut scratch,
         );
         assert_eq!(out_fb, ref_fb);
+
+        // FP32-activation bypass matches FP32xINT8 reference exactly even under severe outliers
+        let q8_ref = match &ql {
+            QuantLinear::Q8(m) => m,
+            QuantLinear::Q4(_) => return Err("expected Q8Linear"),
+        };
+        let mut x_outlier = x_batch.clone();
+        x_outlier[0] = 250.0;
+        x_outlier[cols + 3] = -300.0;
+        let mut ref_out_vec = vec![0.0f32; rows];
+        let mut f32_out_vec = vec![0.0f32; rows];
+        let mut ref_out_batch = vec![0.0f32; seq_len * rows];
+        let mut f32_out_batch = vec![0.0f32; seq_len * rows];
+        linear_q8_per_channel_vec(
+            &x_outlier[..cols],
+            cols,
+            q8_ref.data(),
+            q8_ref.scales(),
+            rows,
+            Some(&bias),
+            &mut ref_out_vec,
+        );
+        ql.linear_vec_f32_act(&x_outlier[..cols], Some(&bias), &mut f32_out_vec);
+        assert_eq!(f32_out_vec, ref_out_vec);
+
+        linear_q8_per_channel_batch_with_scratch(
+            &x_outlier,
+            cols,
+            seq_len,
+            cols,
+            q8_ref.data(),
+            q8_ref.scales(),
+            rows,
+            Some(&bias),
+            &mut ref_out_batch,
+            false,
+            &mut scratch,
+        );
+        ql.linear_batch_f32_act(
+            &x_outlier,
+            seq_len,
+            Some(&bias),
+            &mut f32_out_batch,
+            &mut xq_scratch,
+            &mut scratch,
+        );
+        assert_eq!(f32_out_batch, ref_out_batch);
         Ok(())
     }
 }
