@@ -17,9 +17,10 @@ crate-type = ["cdylib", "rlib"]
 
 [features]
 default = []
-wasm = ["dep:wasm-bindgen"]
+wasm = ["dep:wasm-bindgen", "tensa-zoo-rt/wasm"]
 
 [dependencies]
+tensa-zoo-rt = { path = "../../../crates/tensa-zoo-rt" }
 wasm-bindgen = { version = "0.2.130", optional = true }
 
 [lints]

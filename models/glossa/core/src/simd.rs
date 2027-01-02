@@ -1,6 +1,12 @@
-//! Pure-Rust SIMD math kernels (`wasm32` `simd128` `i8x16`/`i32x4_dot_i16x8` + `f32x4`
-//! acceleration, 4-row-tiled GEMV, 2x4-tiled Encoder GEMM, and zero-`libm` transcendental
-//! approximations accurate to `< 5e-7`). Strictly `#![forbid(unsafe_code)]`.
+//! Pure-Rust SIMD math & quantized inference kernels built on `tensa-zoo-rt`
+//! (`tensa-cpu-kernels`, `clade:DES-605`). Strictly `#![forbid(unsafe_code)]`.
+//!
+//! All standard transcendentals, FP16 decode, FP32 dot/axpy/FMA/add, RMSNorm, softmax, and
+//! half-split RoPE delegate directly to `tensa_zoo_rt` (`tensa-cpu-kernels 0.20`).
+//! The remaining pre-quantized INT8 (`extmul`), split-16 `Q4_G64`, indexed row-subset GEMV,
+//! `axpy4`, in-place SwiGLU, and gated linear recurrence microkernels have been upstreamed in
+//! `tyrchen/tensa#377` and will switch to direct re-exports once `tensa-cpu-kernels 0.20.1`
+//! is published.
 
 #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
 use core::arch::wasm32::{
@@ -8,175 +14,32 @@ use core::arch::wasm32::{
     f32x4_nearest, f32x4_neg, f32x4_pmax, f32x4_pmin, f32x4_splat, f32x4_sub, i8x16_narrow_i16x8,
     i16x8_add, i16x8_extadd_pairwise_i8x16, i16x8_extmul_high_i8x16, i16x8_extmul_low_i8x16,
     i16x8_narrow_i32x4, i32x4, i32x4_add, i32x4_extadd_pairwise_i16x8, i32x4_extract_lane,
-    i32x4_shl, i32x4_splat, i32x4_sub, i32x4_trunc_sat_f32x4, u8x16_shr, u8x16_splat, u64x2,
+    i32x4_splat, i32x4_sub, i32x4_trunc_sat_f32x4, u8x16_shr, u8x16_splat, u64x2,
     u64x2_extract_lane, v128, v128_and,
 };
-use core::f32::consts::{FRAC_2_PI, LN_2, LOG2_E};
 
-/// Returns `true` when compiled with WebAssembly `simd128` enabled.
-#[must_use]
-pub const fn is_wasm_simd_enabled() -> bool {
-    cfg!(all(target_arch = "wasm32", target_feature = "simd128"))
-}
+#[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+use tensa_zoo_rt::simd::{exp_fast_x4, fma_x4};
 
-/// Compact `exp(x)` accurate to `< 5e-7` without linking `libm::expf`.
-#[inline]
-#[must_use]
-pub fn exp_fast(x: f32) -> f32 {
-    let xc = x.clamp(-88.0, 88.0);
-    let kf = (xc * LOG2_E).round_ties_even();
-    let k = kf as i32;
-    let r = (xc - kf * 0.693_115_23) - kf * 3.194_618_3e-5;
-    let poly = 1.0
-        + r * (1.0
-            + r * (0.5
-                + r * (0.166_666_67
-                    + r * (0.041_666_668 + r * (0.008_333_334 + r * 0.001_388_888_9)))));
-    let pow2 = f32::from_bits(((k + 127) as u32) << 23);
-    poly * pow2
-}
+pub use tensa_zoo_rt::math::{
+    exp_fast, f16_to_f32, ln_fast, powf_fast, sigmoid as sigmoid_fast, silu as silu_fast,
+    sin_cos_fast,
+};
+pub use tensa_zoo_rt::simd::{
+    add_slice_f32, axpy_f32, dot_f32, dot4_f32, fma_slice as add_scaled_slice_f32,
+    is_wasm_simd_enabled, softmax_inplace,
+};
 
-/// Compact `ln(x)` for `x > 0` accurate to `< 2e-7` without linking `libm::logf`.
-#[inline]
-#[must_use]
-pub fn ln_fast(x: f32) -> f32 {
-    let bits = x.to_bits();
-    let mut e = ((bits >> 23) & 0xff) as i32 - 127;
-    let mut m = f32::from_bits((bits & 0x007f_ffff) | 0x3f80_0000);
-    if m > core::f32::consts::SQRT_2 {
-        m *= 0.5;
-        e += 1;
-    }
-    let t = (m - 1.0) / (m + 1.0);
-    let t2 = t * t;
-    let poly = 2.0
-        * t
-        * (1.0 + t2 * (0.333_333_34 + t2 * (0.2 + t2 * (0.142_857_15 + t2 * 0.111_111_11))));
-    (e as f32) * LN_2 + poly
-}
-
-/// Compact logistic sigmoid `1 / (1 + exp(-x))`.
-#[inline]
-#[must_use]
-pub fn sigmoid_fast(x: f32) -> f32 {
-    1.0 / (1.0 + exp_fast(-x))
-}
-
-/// Compact SiLU activation `x * sigmoid(x)`.
-#[inline]
-#[must_use]
-pub fn silu_fast(x: f32) -> f32 {
-    x * sigmoid_fast(x)
-}
-
-/// Compact `(sin(x), cos(x))` accurate to `< 2e-7` without linking `libm`.
-#[inline]
-#[must_use]
-pub fn sin_cos_fast(x: f32) -> (f32, f32) {
-    let qf = (x * FRAC_2_PI).round_ties_even();
-    let q = qf as i32;
-    let r = (x - qf * 1.570_796_4) + qf * 4.371_139e-8;
-    let r2 = r * r;
-    let s = r * (1.0 + r2 * (-0.166_666_67 + r2 * (0.008_333_334 - r2 * 0.000_198_412_7)));
-    let c =
-        1.0 + r2 * (-0.5 + r2 * (0.041_666_668 + r2 * (-0.001_388_888_9 + r2 * 2.480_158_7e-5)));
-    match q & 3 {
-        0 => (s, c),
-        1 => (c, -s),
-        2 => (-s, -c),
-        _ => (-c, s),
-    }
-}
-
-/// Fast `base^exp` for arbitrary float exponent via `exp_fast(exp * ln_fast(base))`.
-#[inline]
-#[must_use]
-pub fn powf_fast(base: f32, exp: f32) -> f32 {
-    if base <= 0.0 {
-        return 0.0;
-    }
-    exp_fast(exp * ln_fast(base))
-}
-
-/// Pure-Rust IEEE-754 binary32 -> binary16 conversion with round-to-nearest-even.
-/// Handles normal, subnormal, and zero values; clamps overflow / ±Inf to max finite f16 (`±65504.0`).
+/// Pure-Rust IEEE-754 binary32 -> binary16 conversion clamping overflow / `±Inf` to max finite
+/// f16 (`±65504.0`) on top of `tensa_zoo_rt::math::f32_to_f16`.
 #[inline]
 #[must_use]
 pub fn f32_to_f16(v: f32) -> u16 {
-    let bits = v.to_bits();
-    let sign = ((bits >> 16) & 0x8000) as u16;
-    let exp = ((bits >> 23) & 0xFF) as i32;
-    let mant = bits & 0x007F_FFFF;
-
-    if exp == 0xFF {
-        if mant != 0 {
-            // Preserve quiet NaN.
-            return sign | 0x7E00;
-        }
-        // Clamp ±Inf to max finite f16 (±65504.0).
-        return sign | 0x7BFF;
+    if v.is_nan() {
+        tensa_zoo_rt::math::f32_to_f16(v)
+    } else {
+        tensa_zoo_rt::math::f32_to_f16(v.clamp(-65_504.0, 65_504.0))
     }
-
-    let unbiased = exp - 127;
-    if unbiased > 15 {
-        return sign | 0x7BFF;
-    }
-    if unbiased >= -14 {
-        let mut f16_exp = (unbiased + 15) as u32;
-        let half_mant = mant >> 13;
-        let round_bit = mant & 0x1000;
-        let sticky = mant & 0x0FFF;
-        let round_up = round_bit != 0 && (sticky != 0 || (half_mant & 1) != 0);
-        let mut rounded = half_mant + u32::from(round_up);
-        if rounded == 0x0400 {
-            rounded = 0;
-            f16_exp += 1;
-        }
-        if f16_exp >= 31 {
-            return sign | 0x7BFF;
-        }
-        return sign | ((f16_exp as u16) << 10) | (rounded as u16);
-    }
-    if unbiased >= -25 {
-        let full = mant | 0x0080_0000;
-        let shift = (-1 - unbiased) as u32; // 14..=24
-        let half_mant = full >> shift;
-        let rem = full & ((1u32 << shift) - 1);
-        let halfway = 1u32 << (shift - 1);
-        let round_up = rem > halfway || (rem == halfway && (half_mant & 1) != 0);
-        let rounded = half_mant + u32::from(round_up);
-        return sign | (rounded as u16);
-    }
-    sign
-}
-
-/// Pure-Rust IEEE-754 binary16 -> binary32 conversion (normal, subnormal, zero, Inf, NaN).
-#[inline]
-#[must_use]
-pub fn f16_to_f32(h: u16) -> f32 {
-    let sign = u32::from(h & 0x8000) << 16;
-    let exp = u32::from((h >> 10) & 0x1F);
-    let mant = u32::from(h & 0x03FF);
-
-    if exp == 0 {
-        if mant == 0 {
-            return f32::from_bits(sign);
-        }
-        // Branchless subnormal normalization: `mant` is in 1..=0x3FF, so `leading_zeros` is in 22..=31.
-        let shift = mant.leading_zeros() - 21;
-        let f32_exp = (113 - shift) << 23;
-        let f32_mant = ((mant << shift) & 0x03FF) << 13;
-        return f32::from_bits(sign | f32_exp | f32_mant);
-    }
-    if exp == 31 {
-        if mant == 0 {
-            return f32::from_bits(sign | 0x7F80_0000);
-        }
-        return f32::from_bits(sign | 0x7FC0_0000 | (mant << 13));
-    }
-    let f32_exp = (exp + 112) << 23;
-    let f32_mant = mant << 13;
-    f32::from_bits(sign | f32_exp | f32_mant)
 }
 
 #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
@@ -264,39 +127,9 @@ fn dot_i8x16_extmul(acc: v128, a: v128, b: v128) -> v128 {
 
 #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
 #[inline(always)]
-fn exp_fast_f32x4(x: v128) -> v128 {
-    let xc = f32x4_pmin(f32x4_pmax(x, f32x4_splat(-88.0)), f32x4_splat(88.0));
-    let kf = f32x4_nearest(f32x4_mul(xc, f32x4_splat(LOG2_E)));
-    let k = i32x4_trunc_sat_f32x4(kf);
-    let r = f32x4_sub(
-        f32x4_sub(xc, f32x4_mul(kf, f32x4_splat(0.693_115_23))),
-        f32x4_mul(kf, f32x4_splat(3.194_618_3e-5)),
-    );
-    let mut poly = f32x4_add(
-        f32x4_splat(0.008_333_334),
-        f32x4_mul(r, f32x4_splat(0.001_388_888_9)),
-    );
-    poly = f32x4_add(f32x4_splat(0.041_666_668), f32x4_mul(r, poly));
-    poly = f32x4_add(f32x4_splat(0.166_666_67), f32x4_mul(r, poly));
-    poly = f32x4_add(f32x4_splat(0.5), f32x4_mul(r, poly));
-    poly = f32x4_add(f32x4_splat(1.0), f32x4_mul(r, poly));
-    poly = f32x4_add(f32x4_splat(1.0), f32x4_mul(r, poly));
-    let pow2 = i32x4_shl(i32x4_add(k, i32x4_splat(127)), 23);
-    f32x4_mul(poly, pow2)
-}
-
-#[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
-#[inline(always)]
 fn hsum_i32x4(v: v128) -> i32 {
     (i32x4_extract_lane::<0>(v) + i32x4_extract_lane::<1>(v))
         + (i32x4_extract_lane::<2>(v) + i32x4_extract_lane::<3>(v))
-}
-
-#[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
-#[inline(always)]
-fn hsum_f32x4(v: v128) -> f32 {
-    (f32x4_extract_lane::<0>(v) + f32x4_extract_lane::<1>(v))
-        + (f32x4_extract_lane::<2>(v) + f32x4_extract_lane::<3>(v))
 }
 
 #[cfg(not(all(target_arch = "wasm32", target_feature = "simd128")))]
@@ -2256,152 +2089,8 @@ pub fn shortlist_logits_pair_q4_g64(
     }
 }
 
-/// 4-wide SIMD dot product of two `f32` slices.
-#[inline]
-#[must_use]
-pub fn dot_f32(a: &[f32], b: &[f32]) -> f32 {
-    let n = a.len().min(b.len());
-    let (ac, ar) = a[..n].as_chunks::<4>();
-    let (bc, br) = b[..n].as_chunks::<4>();
-    #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
-    {
-        let mut acc = f32x4_splat(0.0);
-        for (av, bv) in ac.iter().zip(bc.iter()) {
-            acc = f32x4_add(acc, f32x4_mul(load_f32x4(av), load_f32x4(bv)));
-        }
-        let mut sum = hsum_f32x4(acc);
-        for (&x, &y) in ar.iter().zip(br.iter()) {
-            sum += x * y;
-        }
-        sum
-    }
-    #[cfg(not(all(target_arch = "wasm32", target_feature = "simd128")))]
-    {
-        let mut s0 = 0.0f32;
-        let mut s1 = 0.0f32;
-        let mut s2 = 0.0f32;
-        let mut s3 = 0.0f32;
-        for (&av, &bv) in ac.iter().zip(bc.iter()) {
-            s0 += av[0] * bv[0];
-            s1 += av[1] * bv[1];
-            s2 += av[2] * bv[2];
-            s3 += av[3] * bv[3];
-        }
-        let mut sum = (s0 + s1) + (s2 + s3);
-        for (&x, &y) in ar.iter().zip(br.iter()) {
-            sum += x * y;
-        }
-        sum
-    }
-}
-
-/// Computes 4 simultaneous `f32` dot products sharing one `x` vector (4-way unrolled accumulators).
-#[cfg_attr(not(target_arch = "wasm32"), inline(always))]
-#[cfg_attr(target_arch = "wasm32", inline)]
-#[must_use]
-pub fn dot4_f32(r0: &[f32], r1: &[f32], r2: &[f32], r3: &[f32], x: &[f32]) -> [f32; 4] {
-    let n = x.len();
-    let (xc, xr) = x.as_chunks::<4>();
-    let (c0, t0) = r0[..n].as_chunks::<4>();
-    let (c1, t1) = r1[..n].as_chunks::<4>();
-    let (c2, t2) = r2[..n].as_chunks::<4>();
-    let (c3, t3) = r3[..n].as_chunks::<4>();
-    let m = xc
-        .len()
-        .min(c0.len())
-        .min(c1.len())
-        .min(c2.len())
-        .min(c3.len());
-    let xc = &xc[..m];
-    let c0 = &c0[..m];
-    let c1 = &c1[..m];
-    let c2 = &c2[..m];
-    let c3 = &c3[..m];
-
-    #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
-    {
-        let mut a0 = f32x4_splat(0.0);
-        let mut a1 = f32x4_splat(0.0);
-        let mut a2 = f32x4_splat(0.0);
-        let mut a3 = f32x4_splat(0.0);
-        for k in 0..m {
-            let vx = load_f32x4(&xc[k]);
-            a0 = f32x4_add(a0, f32x4_mul(load_f32x4(&c0[k]), vx));
-            a1 = f32x4_add(a1, f32x4_mul(load_f32x4(&c1[k]), vx));
-            a2 = f32x4_add(a2, f32x4_mul(load_f32x4(&c2[k]), vx));
-            a3 = f32x4_add(a3, f32x4_mul(load_f32x4(&c3[k]), vx));
-        }
-        let mut s0 = hsum_f32x4(a0);
-        let mut s1 = hsum_f32x4(a1);
-        let mut s2 = hsum_f32x4(a2);
-        let mut s3 = hsum_f32x4(a3);
-        let rem = xr
-            .len()
-            .min(t0.len())
-            .min(t1.len())
-            .min(t2.len())
-            .min(t3.len());
-        for k in 0..rem {
-            let xv = xr[k];
-            s0 += t0[k] * xv;
-            s1 += t1[k] * xv;
-            s2 += t2[k] * xv;
-            s3 += t3[k] * xv;
-        }
-        [s0, s1, s2, s3]
-    }
-    #[cfg(not(all(target_arch = "wasm32", target_feature = "simd128")))]
-    {
-        let (mut a00, mut a01, mut a02, mut a03) = (0.0f32, 0.0f32, 0.0f32, 0.0f32);
-        let (mut a10, mut a11, mut a12, mut a13) = (0.0f32, 0.0f32, 0.0f32, 0.0f32);
-        let (mut a20, mut a21, mut a22, mut a23) = (0.0f32, 0.0f32, 0.0f32, 0.0f32);
-        let (mut a30, mut a31, mut a32, mut a33) = (0.0f32, 0.0f32, 0.0f32, 0.0f32);
-        for k in 0..m {
-            let xv = xc[k];
-            let v0 = c0[k];
-            let v1 = c1[k];
-            let v2 = c2[k];
-            let v3 = c3[k];
-            a00 += v0[0] * xv[0];
-            a01 += v0[1] * xv[1];
-            a02 += v0[2] * xv[2];
-            a03 += v0[3] * xv[3];
-            a10 += v1[0] * xv[0];
-            a11 += v1[1] * xv[1];
-            a12 += v1[2] * xv[2];
-            a13 += v1[3] * xv[3];
-            a20 += v2[0] * xv[0];
-            a21 += v2[1] * xv[1];
-            a22 += v2[2] * xv[2];
-            a23 += v2[3] * xv[3];
-            a30 += v3[0] * xv[0];
-            a31 += v3[1] * xv[1];
-            a32 += v3[2] * xv[2];
-            a33 += v3[3] * xv[3];
-        }
-        let mut s0 = (a00 + a01) + (a02 + a03);
-        let mut s1 = (a10 + a11) + (a12 + a13);
-        let mut s2 = (a20 + a21) + (a22 + a23);
-        let mut s3 = (a30 + a31) + (a32 + a33);
-        let rem = xr
-            .len()
-            .min(t0.len())
-            .min(t1.len())
-            .min(t2.len())
-            .min(t3.len());
-        for k in 0..rem {
-            let xv = xr[k];
-            s0 += t0[k] * xv;
-            s1 += t1[k] * xv;
-            s2 += t2[k] * xv;
-            s3 += t3[k] * xv;
-        }
-        [s0, s1, s2, s3]
-    }
-}
-
-/// 4-row-tiled matrix-vector product `out[r] = dot(w[r, ..], x) + bias[r]`.
-/// `w` is row-major `[rows, cols]`.
+/// 4-row-tiled matrix-vector product `out[r] = dot(w[r, ..], x) + bias[r]` backed by
+/// `tensa_zoo_rt::simd::{dot4_f32, dot_f32}`.
 #[inline(never)]
 pub fn matvec_f32(
     w: &[f32],
@@ -2455,8 +2144,7 @@ pub fn matvec_f32(
     }
 }
 
-/// 4-token-tiled FP32 GEMM (`out[t, r] = dot(w[r], x[t])`).
-/// `x` is `[seq, cols]`, `w` is `[rows, cols]`, `out` is `[seq, rows]`.
+/// 4-token-tiled FP32 GEMM (`out[t, r] = dot(w[r], x[t])`) backed by `tensa_zoo_rt::simd::dot4_f32`.
 #[inline(never)]
 pub fn matmul_batch_f32(
     w: &[f32],
@@ -2500,7 +2188,7 @@ pub fn matmul_batch_f32(
     }
 }
 
-/// 4-row-tiled FP32 shortlist output projection.
+/// 4-row-tiled FP32 shortlist output projection (upstreamed as `linear_subset_f32` in `tyrchen/tensa#377`).
 #[inline(never)]
 pub fn shortlist_logits_f32(
     embed_data: &[f32],
@@ -2539,34 +2227,7 @@ pub fn shortlist_logits_f32(
     }
 }
 
-/// Vectorized `dst[i] += alpha * src[i]`.
-#[inline]
-pub fn axpy_f32(dst: &mut [f32], src: &[f32], alpha: f32) {
-    let n = dst.len().min(src.len());
-    let (dc, dr) = dst[..n].as_chunks_mut::<4>();
-    let (sc, sr) = src[..n].as_chunks::<4>();
-    #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
-    {
-        let va = f32x4_splat(alpha);
-        for (dv, sv) in dc.iter_mut().zip(sc.iter()) {
-            store_f32x4(dv, f32x4_add(load_f32x4(dv), f32x4_mul(load_f32x4(sv), va)));
-        }
-    }
-    #[cfg(not(all(target_arch = "wasm32", target_feature = "simd128")))]
-    {
-        for (dv, sv) in dc.iter_mut().zip(sc.iter()) {
-            dv[0] += alpha * sv[0];
-            dv[1] += alpha * sv[1];
-            dv[2] += alpha * sv[2];
-            dv[3] += alpha * sv[3];
-        }
-    }
-    for (d, &s) in dr.iter_mut().zip(sr.iter()) {
-        *d += alpha * s;
-    }
-}
-
-/// 4-way fused attention value accumulation (cuts `dst` loads/stores by 4x):
+/// 4-way fused attention value accumulation (upstreamed as `axpy4_f32` in `tyrchen/tensa#377`):
 /// `dst[i] += w0 * v0[i] + w1 * v1[i] + w2 * v2[i] + w3 * v3[i]`.
 #[allow(clippy::too_many_arguments)]
 #[inline(never)]
@@ -2605,10 +2266,10 @@ pub fn axpy4_f32(
             .zip(c2.iter())
             .zip(c3.iter())
         {
-            let mut acc = f32x4_add(load_f32x4(dv), f32x4_mul(load_f32x4(s0), vw0));
-            acc = f32x4_add(acc, f32x4_mul(load_f32x4(s1), vw1));
-            acc = f32x4_add(acc, f32x4_mul(load_f32x4(s2), vw2));
-            acc = f32x4_add(acc, f32x4_mul(load_f32x4(s3), vw3));
+            let mut acc = fma_x4(load_f32x4(s0), vw0, load_f32x4(dv));
+            acc = fma_x4(load_f32x4(s1), vw1, acc);
+            acc = fma_x4(load_f32x4(s2), vw2, acc);
+            acc = fma_x4(load_f32x4(s3), vw3, acc);
             store_f32x4(dv, acc);
         }
     }
@@ -2631,96 +2292,19 @@ pub fn axpy4_f32(
     }
 }
 
-/// Vectorized in-place slice addition: `dst[i] += src[i]`.
-#[inline(never)]
-pub fn add_slice_f32(dst: &mut [f32], src: &[f32]) {
-    let n = dst.len().min(src.len());
-    let (dc, dr) = dst[..n].as_chunks_mut::<4>();
-    let (sc, sr) = src[..n].as_chunks::<4>();
-    #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
-    {
-        for (dv, sv) in dc.iter_mut().zip(sc.iter()) {
-            store_f32x4(dv, f32x4_add(load_f32x4(dv), load_f32x4(sv)));
-        }
-    }
-    #[cfg(not(all(target_arch = "wasm32", target_feature = "simd128")))]
-    {
-        for (dv, sv) in dc.iter_mut().zip(sc.iter()) {
-            dv[0] += sv[0];
-            dv[1] += sv[1];
-            dv[2] += sv[2];
-            dv[3] += sv[3];
-        }
-    }
-    for (d, &s) in dr.iter_mut().zip(sr.iter()) {
-        *d += s;
-    }
-}
-
-/// Vectorized in-place scaled residual addition: `dst[i] += scale[i] * src[i]`.
-#[inline(never)]
-pub fn add_scaled_slice_f32(dst: &mut [f32], scale: &[f32], src: &[f32]) {
-    let n = dst.len().min(scale.len()).min(src.len());
-    let (dc, dr) = dst[..n].as_chunks_mut::<4>();
-    let (kc, kr) = scale[..n].as_chunks::<4>();
-    let (sc, sr) = src[..n].as_chunks::<4>();
-    #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
-    {
-        for ((dv, kv), sv) in dc.iter_mut().zip(kc.iter()).zip(sc.iter()) {
-            store_f32x4(
-                dv,
-                f32x4_add(load_f32x4(dv), f32x4_mul(load_f32x4(kv), load_f32x4(sv))),
-            );
-        }
-    }
-    #[cfg(not(all(target_arch = "wasm32", target_feature = "simd128")))]
-    {
-        for ((dv, kv), sv) in dc.iter_mut().zip(kc.iter()).zip(sc.iter()) {
-            dv[0] += kv[0] * sv[0];
-            dv[1] += kv[1] * sv[1];
-            dv[2] += kv[2] * sv[2];
-            dv[3] += kv[3] * sv[3];
-        }
-    }
-    for ((d, &k), &s) in dr.iter_mut().zip(kr.iter()).zip(sr.iter()) {
-        *d += k * s;
-    }
-}
-
-/// RMSNorm: `out[i] = x[i] / sqrt(mean(x^2) + eps) * weight[i]`.
-#[inline(never)]
+/// RMSNorm: `out[i] = x[i] / sqrt(mean(x^2) + eps) * weight[i]`, backed by
+/// `tensa_zoo_rt::norm::rms_norm_into`.
+#[inline]
 pub fn rmsnorm_f32(x: &[f32], weight: &[f32], eps: f32, out: &mut [f32]) {
     let n = x.len().min(weight.len()).min(out.len());
     if n == 0 {
         return;
     }
-    let ms = dot_f32(&x[..n], &x[..n]) / (n as f32);
-    let inv_rms = 1.0 / (ms + eps).sqrt();
-    #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
-    {
-        let vinv = f32x4_splat(inv_rms);
-        let (xc, xr) = x[..n].as_chunks::<4>();
-        let (wc, wr) = weight[..n].as_chunks::<4>();
-        let (oc, or) = out[..n].as_chunks_mut::<4>();
-        for ((xv, wv), ov) in xc.iter().zip(wc.iter()).zip(oc.iter_mut()) {
-            store_f32x4(
-                ov,
-                f32x4_mul(f32x4_mul(load_f32x4(xv), vinv), load_f32x4(wv)),
-            );
-        }
-        for ((&xv, &wv), ov) in xr.iter().zip(wr.iter()).zip(or.iter_mut()) {
-            *ov = xv * inv_rms * wv;
-        }
-    }
-    #[cfg(not(all(target_arch = "wasm32", target_feature = "simd128")))]
-    {
-        for i in 0..n {
-            out[i] = x[i] * inv_rms * weight[i];
-        }
-    }
+    tensa_zoo_rt::norm::rms_norm_into(&x[..n], &mut out[..n], Some(&weight[..n]), eps);
 }
 
-/// Vectorized SwiGLU activation: `gate[i] = silu(gate[i]) * up[i]`.
+/// Vectorized SwiGLU activation: `gate[i] = silu(gate[i]) * up[i]`
+/// (upstreamed as `swiglu_inplace_f32` in `tyrchen/tensa#377`).
 #[inline(never)]
 pub fn silu_mul_inplace(gate: &mut [f32], up: &[f32]) {
     let n = gate.len().min(up.len());
@@ -2731,7 +2315,7 @@ pub fn silu_mul_inplace(gate: &mut [f32], up: &[f32]) {
         let (uc, ur) = up[..n].as_chunks::<4>();
         for (gv, uv) in gc.iter_mut().zip(uc.iter()) {
             let g = load_f32x4(gv);
-            let sig = f32x4_div(one, f32x4_add(one, exp_fast_f32x4(f32x4_neg(g))));
+            let sig = f32x4_div(one, f32x4_add(one, exp_fast_x4(f32x4_neg(g))));
             store_f32x4(gv, f32x4_mul(f32x4_mul(g, sig), load_f32x4(uv)));
         }
         for (g, &u) in gr.iter_mut().zip(ur.iter()) {
@@ -2746,7 +2330,8 @@ pub fn silu_mul_inplace(gate: &mut [f32], up: &[f32]) {
     }
 }
 
-/// Vectorized SSRU recurrence step:
+/// Vectorized SSRU recurrence step (upstreamed as `gated_lerp_step_inplace_f32` in
+/// `tyrchen/tensa#377`):
 /// `fg = sigmoid(f_gate[i]); state[i] = fg * state[i] + (1 - fg) * c_cand[i]; x[i] += state[i]`.
 #[inline(never)]
 pub fn ssru_step_inplace(f_gate: &[f32], c_cand: &[f32], state: &mut [f32], x: &mut [f32]) {
@@ -2764,12 +2349,10 @@ pub fn ssru_step_inplace(f_gate: &[f32], c_cand: &[f32], state: &mut [f32], x: &
             .zip(sc.iter_mut())
             .zip(xc.iter_mut())
         {
-            let fg = f32x4_div(
-                one,
-                f32x4_add(one, exp_fast_f32x4(f32x4_neg(load_f32x4(fv)))),
-            );
-            let st = f32x4_add(
-                f32x4_mul(fg, load_f32x4(sv)),
+            let fg = f32x4_div(one, f32x4_add(one, exp_fast_x4(f32x4_neg(load_f32x4(fv)))));
+            let st = fma_x4(
+                fg,
+                load_f32x4(sv),
                 f32x4_mul(f32x4_sub(one, fg), load_f32x4(cv)),
             );
             store_f32x4(sv, st);
@@ -2796,146 +2379,25 @@ pub fn ssru_step_inplace(f_gate: &[f32], c_cand: &[f32], state: &mut [f32], x: &
     }
 }
 
-/// Numerically stable in-place softmax over `logits`.
-#[inline(never)]
-pub fn softmax_inplace(logits: &mut [f32]) {
-    if logits.is_empty() {
-        return;
-    }
-    #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
-    {
-        let (lc, lr) = logits.as_chunks::<4>();
-        let mut vmax = f32x4_splat(f32::NEG_INFINITY);
-        for c in lc {
-            vmax = f32x4_pmax(vmax, load_f32x4(c));
-        }
-        let mut max_v = f32x4_extract_lane::<0>(vmax)
-            .max(f32x4_extract_lane::<1>(vmax))
-            .max(f32x4_extract_lane::<2>(vmax).max(f32x4_extract_lane::<3>(vmax)));
-        for &v in lr {
-            if v > max_v {
-                max_v = v;
-            }
-        }
-
-        let vmax_s = f32x4_splat(max_v);
-        let mut sum = 0.0f32;
-        let (lcm, lrm) = logits.as_chunks_mut::<4>();
-        for c in lcm.iter_mut() {
-            let e = exp_fast_f32x4(f32x4_sub(load_f32x4(c), vmax_s));
-            store_f32x4(c, e);
-            sum = (((sum + c[0]) + c[1]) + c[2]) + c[3];
-        }
-        for v in lrm.iter_mut() {
-            let e = exp_fast(*v - max_v);
-            *v = e;
-            sum += e;
-        }
-        if sum > 0.0 {
-            let inv = 1.0 / sum;
-            let vinv = f32x4_splat(inv);
-            let (lcm2, lrm2) = logits.as_chunks_mut::<4>();
-            for c in lcm2.iter_mut() {
-                store_f32x4(c, f32x4_mul(load_f32x4(c), vinv));
-            }
-            for v in lrm2.iter_mut() {
-                *v *= inv;
-            }
-        }
-    }
-    #[cfg(not(all(target_arch = "wasm32", target_feature = "simd128")))]
-    {
-        let mut max_v = f32::NEG_INFINITY;
-        for &v in logits.iter() {
-            if v > max_v {
-                max_v = v;
-            }
-        }
-        let mut sum = 0.0f32;
-        for v in logits.iter_mut() {
-            let e = exp_fast(*v - max_v);
-            *v = e;
-            sum += e;
-        }
-        if sum > 0.0 {
-            let inv = 1.0 / sum;
-            for v in logits.iter_mut() {
-                *v *= inv;
-            }
-        }
-    }
-}
-
-/// Applies rotary positional embedding (RoPE) in-place using precomputed `(cos, sin)` slices of length `head.len() / 2`.
+/// Applies rotary positional embedding (RoPE) in-place using precomputed `(cos, sin)` slices of
+/// length `head.len() / 2`, backed by `tensa_zoo_rt::attn::rope_apply_cos_sin_half_split_f32`.
 #[inline]
 pub fn apply_rope_head_table(head: &mut [f32], cos: &[f32], sin: &[f32]) {
-    let half = head.len() / 2;
-    let (h0, h1) = head.split_at_mut(half);
-    let (h0c, h0r) = h0.as_chunks_mut::<4>();
-    let (h1c, h1r) = h1[..half].as_chunks_mut::<4>();
-    let (cc, cr) = cos[..half].as_chunks::<4>();
-    let (sc, sr) = sin[..half].as_chunks::<4>();
-
-    #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
-    {
-        for k in 0..h0c.len() {
-            let x0 = load_f32x4(&h0c[k]);
-            let x1 = load_f32x4(&h1c[k]);
-            let c = load_f32x4(&cc[k]);
-            let s = load_f32x4(&sc[k]);
-            let y0 = f32x4_sub(f32x4_mul(x0, c), f32x4_mul(x1, s));
-            let y1 = f32x4_add(f32x4_mul(x0, s), f32x4_mul(x1, c));
-            h0c[k] = [
-                f32x4_extract_lane::<0>(y0),
-                f32x4_extract_lane::<1>(y0),
-                f32x4_extract_lane::<2>(y0),
-                f32x4_extract_lane::<3>(y0),
-            ];
-            h1c[k] = [
-                f32x4_extract_lane::<0>(y1),
-                f32x4_extract_lane::<1>(y1),
-                f32x4_extract_lane::<2>(y1),
-                f32x4_extract_lane::<3>(y1),
-            ];
-        }
-    }
-    #[cfg(not(all(target_arch = "wasm32", target_feature = "simd128")))]
-    {
-        for k in 0..h0c.len() {
-            for j in 0..4 {
-                let x0 = h0c[k][j];
-                let x1 = h1c[k][j];
-                let c = cc[k][j];
-                let s = sc[k][j];
-                h0c[k][j] = x0 * c - x1 * s;
-                h1c[k][j] = x0 * s + x1 * c;
-            }
-        }
-    }
-    for k in 0..h0r.len() {
-        let x0 = h0r[k];
-        let x1 = h1r[k];
-        let c = cr[k];
-        let s = sr[k];
-        h0r[k] = x0 * c - x1 * s;
-        h1r[k] = x0 * s + x1 * c;
-    }
+    tensa_zoo_rt::attn::rope_apply_cos_sin_half_split_f32(head, cos, sin, false);
 }
 
-/// Applies rotary positional embedding (RoPE, base 10000.0) in-place to a single head vector.
+/// Applies rotary positional embedding (RoPE) in-place to a single head vector, backed by
+/// `tensa_zoo_rt::attn::rope_inplace_f32`.
+#[inline]
 pub fn apply_rope_head_inplace(head: &mut [f32], pos: usize, theta_base: f32) {
-    let half = head.len() / 2;
-    let d_f = (half * 2) as f32;
-    let p_f = pos as f32;
-    for i in 0..half {
-        let inv_freq = powf_fast(theta_base, -((2 * i) as f32) / d_f);
-        let angle = p_f * inv_freq;
-        let (s, c) = sin_cos_fast(angle);
-        let x0 = head[i];
-        let x1 = head[i + half];
-        head[i] = x0 * c - x1 * s;
-        head[i + half] = x0 * s + x1 * c;
-    }
+    let dim = head.len();
+    tensa_zoo_rt::attn::rope_inplace_f32(
+        head,
+        dim,
+        pos,
+        theta_base,
+        tensa_zoo_rt::attn::RopeMode::HalfSplit,
+    );
 }
 
 #[cfg(test)]

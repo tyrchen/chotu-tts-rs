@@ -74,6 +74,7 @@ dependencies = [
 name = "glossa-core"
 version = "0.3.0"
 dependencies = [
+ "tensa-zoo-rt",
  "wasm-bindgen",
 ]
 

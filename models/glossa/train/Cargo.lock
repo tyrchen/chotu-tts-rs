@@ -643,6 +643,9 @@ dependencies = [
 [[package]]
 name = "glossa-core"
 version = "0.3.0"
+dependencies = [
+ "tensa-zoo-rt",
+]
 
 [[package]]
 name = "glossa-train"
@@ -1458,8 +1461,14 @@ dependencies = [
  "pulp",
  "rayon",
  "tensa-core",
- "tensa-cpu-kernels",
+ "tensa-cpu-kernels 0.20.0 (git+https://github.com/tyrchen/tensa.git?rev=af82ae4c82beeeb33d8b1eb33e299bf77eaf8117)",
 ]
+
+[[package]]
+name = "tensa-cpu-kernels"
+version = "0.20.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "e3c3a4e570f79b755af57f99d8785ba92ca5d94a8b8f17aec3c9e8c966b25aa7"
 
 [[package]]
 name = "tensa-cpu-kernels"
@@ -1522,7 +1531,7 @@ dependencies = [
  "serde_json",
  "tensa-core",
  "tensa-cpu",
- "tensa-cpu-kernels",
+ "tensa-cpu-kernels 0.20.0 (git+https://github.com/tyrchen/tensa.git?rev=af82ae4c82beeeb33d8b1eb33e299bf77eaf8117)",
  "tensa-cuda",
  "tensa-metal",
  "tensa-metal-build",
@@ -1561,6 +1570,13 @@ dependencies = [
  "tensa-metal-build",
  "tensa-ops",
  "thiserror 2.0.31",
+]
+
+[[package]]
+name = "tensa-zoo-rt"
+version = "0.3.0"
+dependencies = [
+ "tensa-cpu-kernels 0.20.0 (registry+https://github.com/rust-lang/crates.io-index)",
 ]
 
 [[package]]

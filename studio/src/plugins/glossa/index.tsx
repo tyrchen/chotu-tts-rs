@@ -17,7 +17,7 @@ export const glossaPlugin: ZooModelPlugin = {
   },
   badges: ["52.6M Q4_Mixed", "Pass-1 Glossary", "Markdown Shield", "Multi-Worker"],
   metrics: [
-    { label: { en: "WASM Engine", zh: "WASM 引擎" }, value: "346 KB", accent: "accent" },
+    { label: { en: "WASM Engine", zh: "WASM 引擎" }, value: "360 KB", accent: "accent" },
     { label: { en: "Weights (Q4)", zh: "模型权重" }, value: "32.6 MiB", accent: "metal" },
     { label: { en: "WMT24++ chrF", zh: "WMT24++ chrF" }, value: "32.84", accent: "emerald" },
     { label: { en: "Parallel Pool", zh: "并行加速" }, value: "3.1–4.7×" },
@@ -33,12 +33,12 @@ export const glossaPlugin: ZooModelPlugin = {
     {
       label: "glossa_core_bg.wasm (simd128)",
       path: "./vendor/glossa_core_bg.wasm",
-      sizeHint: "345.7 KB (152.2 KB gz)",
+      sizeHint: "360.1 KB (155.1 KB gz)",
     },
     {
       label: "glossa_core_relaxed_bg.wasm (relaxed-simd)",
       path: "./vendor/glossa_core_relaxed_bg.wasm",
-      sizeHint: "345.6 KB (152.3 KB gz)",
+      sizeHint: "360.7 KB (155.2 KB gz)",
     },
   ],
   trainCommand:
