@@ -4,9 +4,14 @@
 //! `global_avg_pool_2d_f32`, `linear_vec`, `relu_inplace`, `relu6_inplace`, `sigmoid_inplace`).
 
 use tensa_zoo_rt::BinaryReader;
-use tensa_zoo_rt::conv::{Conv2dParams, conv2d_f32_fused};
+use tensa_zoo_rt::conv::{
+    Conv2dParams, conv2d_1x1_prepacked_fused, conv2d_f32_fused, conv2d_winograd_3x3_prepacked,
+    prepack_conv2d_1x1_weight, prepack_winograd_3x3_filter, winograd_3x3_packed_filter_len,
+};
 use tensa_zoo_rt::norm::instance_norm_inplace;
-use tensa_zoo_rt::simd::{EpilogueAct, add_slice_f32, linear_vec, relu_inplace, sigmoid_inplace};
+use tensa_zoo_rt::simd::{
+    EpilogueAct, add_slice_f32, linear_vec, packed_rhs_len, relu_inplace, sigmoid_inplace,
+};
 use tensa_zoo_rt::vision::{
     ResizeMode, bilinear_resize_2d_f32, concat_channels_f32, global_avg_pool_2d_f32,
 };
@@ -25,6 +30,13 @@ pub enum ModnetPrecision {
 }
 
 #[derive(Debug, Clone)]
+enum PackedConvWeight {
+    None,
+    Pointwise1x1(Vec<f32>),
+    Winograd3x3(Vec<f32>),
+}
+
+#[derive(Debug, Clone)]
 struct ConvLayer {
     in_c: usize,
     out_c: usize,
@@ -33,6 +45,7 @@ struct ConvLayer {
     pad: usize,
     groups: usize,
     weight: Vec<f32>,
+    packed: PackedConvWeight,
     bias: Vec<f32>,
 }
 
@@ -51,6 +64,17 @@ impl ConvLayer {
         let cols = (in_c / groups) * k * k;
         let weight = read_matrix(r, prec, out_c, cols)?;
         let bias = r.vec_f32(out_c)?;
+        let packed = if groups == 1 && k == 1 && stride == 1 && pad == 0 {
+            let mut p = vec![0.0f32; packed_rhs_len(out_c, in_c)];
+            prepack_conv2d_1x1_weight(&weight, out_c, in_c, &mut p);
+            PackedConvWeight::Pointwise1x1(p)
+        } else if groups == 1 && k == 3 && stride == 1 && pad == 1 && in_c >= 8 && out_c >= 16 {
+            let mut p = vec![0.0f32; winograd_3x3_packed_filter_len(out_c, in_c)];
+            prepack_winograd_3x3_filter(&weight, out_c, in_c, &mut p);
+            PackedConvWeight::Winograd3x3(p)
+        } else {
+            PackedConvWeight::None
+        };
         Ok(Self {
             in_c,
             out_c,
@@ -59,6 +83,7 @@ impl ConvLayer {
             pad,
             groups,
             weight,
+            packed,
             bias,
         })
     }
@@ -90,15 +115,46 @@ impl ConvLayer {
         let (oh, ow) = p.out_hw();
         let need = self.out_c * oh * ow;
         out.resize(need, 0.0);
-        conv2d_f32_fused(
-            input,
-            &self.weight,
-            Some(&self.bias),
-            p,
-            act,
-            &mut out[..need],
-            scratch,
-        );
+        match &self.packed {
+            PackedConvWeight::Pointwise1x1(pw) => {
+                conv2d_1x1_prepacked_fused(
+                    input,
+                    pw,
+                    Some(&self.bias),
+                    self.in_c,
+                    self.out_c,
+                    oh * ow,
+                    act,
+                    &mut out[..need],
+                    scratch,
+                );
+            }
+            PackedConvWeight::Winograd3x3(pw) if oh >= 4 && ow >= 4 => {
+                conv2d_winograd_3x3_prepacked(
+                    input,
+                    pw,
+                    Some(&self.bias),
+                    self.in_c,
+                    self.out_c,
+                    in_h,
+                    in_w,
+                    act,
+                    &mut out[..need],
+                    scratch,
+                );
+            }
+            _ => {
+                conv2d_f32_fused(
+                    input,
+                    &self.weight,
+                    Some(&self.bias),
+                    p,
+                    act,
+                    &mut out[..need],
+                    scratch,
+                );
+            }
+        }
         (oh, ow)
     }
 

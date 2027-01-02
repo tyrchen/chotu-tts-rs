@@ -7,8 +7,9 @@
 use tensa_zoo_rt::BinaryReader;
 use tensa_zoo_rt::attn::{MhaSdpaParams, sdpa_mha_kv_cache_f32, sdpa_mha_windowed_f32};
 use tensa_zoo_rt::quant::{
-    QuantizedActivationsI8, dequant_row_q4_group, linear_q4_group_batch,
-    linear_q4_group_batch_prequant, linear_q4_group_vec, prepare_q4_activations_i8,
+    PackedQ4Rhs, QuantizedActivationsI8, dequant_row_q4_group, linear_q4_group_batch,
+    linear_q4_group_batch_prequant, linear_q4_group_vec, linear_q4_group_vec_prequant,
+    linear_q4_packed_vec, pack_q4_rhs_4row, prepare_q4_activations_i8,
 };
 use tensa_zoo_rt::simd::{
     add_slice_f32, gelu_tanh_inplace, layer_norm_inplace, sample_top_k_top_p,
@@ -82,6 +83,17 @@ impl Q4Matrix {
             bias,
             out,
         );
+    }
+
+    #[inline]
+    fn linear_vec_prequant(
+        &self,
+        x: &[f32],
+        xq: &QuantizedActivationsI8,
+        bias: Option<&[f32]>,
+        out: &mut [f32],
+    ) {
+        linear_q4_group_vec_prequant(x, xq, &self.packed, &self.scales, self.rows, bias, out);
     }
 
     #[inline]
@@ -163,6 +175,7 @@ struct DecodeScratch {
     mid: Vec<f32>,
     logits: Vec<f32>,
     scores: Vec<f32>,
+    xq: QuantizedActivationsI8,
 }
 
 impl DecodeScratch {
@@ -178,6 +191,7 @@ impl DecodeScratch {
             mid: vec![0.0; intermediate],
             logits: vec![0.0; vocab_size],
             scores: Vec::with_capacity(256),
+            xq: QuantizedActivationsI8::default(),
         }
     }
 }
@@ -223,6 +237,7 @@ pub struct TinyStoriesEngine {
     ln_eps: f32,
     tokenizer: ByteBpeTokenizer,
     wte: Q4Matrix,
+    wte_packed: PackedQ4Rhs,
     wpe: Vec<f32>,
     layers: Vec<GptNeoLayer>,
     ln_f_w: Vec<f32>,
@@ -271,6 +286,8 @@ impl TinyStoriesEngine {
         let tokenizer = ByteBpeTokenizer::from_reader(&mut r)?;
 
         let wte = Q4Matrix::from_reader(&mut r, vocab_size, hidden)?;
+        let wte_packed =
+            pack_q4_rhs_4row(&wte.packed, &wte.scales, vocab_size, hidden, Q4_GROUP_SIZE);
         let wpe_len = max_pos.checked_mul(hidden).ok_or("tllm: wpe overflow")?;
         let wpe = r.vec_f16_as_f32(wpe_len)?;
 
@@ -330,6 +347,7 @@ impl TinyStoriesEngine {
             ln_eps,
             tokenizer,
             wte,
+            wte_packed,
             wpe,
             layers,
             ln_f_w,
@@ -543,9 +561,16 @@ impl TinyStoriesEngine {
             sc.x_norm.copy_from_slice(&sc.h);
             layer_norm_inplace(&mut sc.x_norm, &layer.ln1_w, &layer.ln1_b, self.ln_eps);
 
-            layer.q_w.linear_vec(&sc.x_norm, None, &mut sc.q);
-            layer.k_w.linear_vec(&sc.x_norm, None, &mut sc.k);
-            layer.v_w.linear_vec(&sc.x_norm, None, &mut sc.v);
+            prepare_q4_activations_i8(&sc.x_norm, d, 1, d, Q4_GROUP_SIZE, &mut sc.xq);
+            layer
+                .q_w
+                .linear_vec_prequant(&sc.x_norm, &sc.xq, None, &mut sc.q);
+            layer
+                .k_w
+                .linear_vec_prequant(&sc.x_norm, &sc.xq, None, &mut sc.k);
+            layer
+                .v_w
+                .linear_vec_prequant(&sc.x_norm, &sc.xq, None, &mut sc.v);
 
             let k_cache = &mut self.kv_k[layer_idx];
             let v_cache = &mut self.kv_v[layer_idx];
@@ -598,8 +623,13 @@ impl TinyStoriesEngine {
         }
 
         layer_norm_inplace(&mut sc.h, &self.ln_f_w, &self.ln_f_b, self.ln_eps);
-        // Tied output projection: logits = ln_f(h) @ wte^T
-        self.wte.linear_vec(&sc.h, None, &mut sc.logits);
+        // Tied output projection using 4-row interleaved sequential Q4 panels:
+        // logits = ln_f(h) @ wte^T
+        if self.wte_packed.out_dim == self.vocab_size {
+            linear_q4_packed_vec(&sc.h, &self.wte_packed, None, &mut sc.logits);
+        } else {
+            self.wte.linear_vec(&sc.h, None, &mut sc.logits);
+        }
         &sc.logits
     }
 
