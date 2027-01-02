@@ -396,7 +396,7 @@ impl EttinEngine {
                 .linear_batch_prequant(&x_norm, &xq_buf, None, &mut up, &mut q_scratch);
 
             geglu_f32(&gate, &up, &mut mid);
-            layer.mlp_wo_w.linear_batch_with_xq(
+            layer.mlp_wo_w.linear_batch_f32_act(
                 &mid,
                 seq_len,
                 None,
