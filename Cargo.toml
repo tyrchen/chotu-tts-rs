@@ -1,5 +1,5 @@
 [workspace]
-members = ["crates/*", "models/*/core"]
+members = ["crates/*", "models/*/core", "models/glossa/cli"]
 exclude = ["models/*/train", "sdk/native"]
 resolver = "3"
 
