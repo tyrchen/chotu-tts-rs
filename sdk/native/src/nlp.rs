@@ -1,9 +1,10 @@
-//! Text, embedding, reranking, translation, and causal LLM FFI entrypoints:
+//! Text, embedding, reranking, translation, privacy redaction, and causal LLM FFI entrypoints:
 //! - BGE-small-zh-v1.5 Embeddings (`tz_bge_*`)
 //! - TinyStories-33M Causal LM (`tz_tinystories_*`)
 //! - SmolLM2-135M-Instruct Chat LLM with streaming (`tz_smollm2_*`)
 //! - Glossa EN->ZH Markdown Translator (`tz_glossa_*`)
 //! - MiniLM-L6-v2 Cross-Encoder Reranker (`tz_reranker_*`)
+//! - OpenMed-PII 33M 54-Class Privacy Redaction (`tz_pii_*`)
 
 use std::ffi::{c_char, c_int, c_void};
 
@@ -13,14 +14,15 @@ use glossa_core::{
     engine::DEFAULT_MAX_ACTIVE_VOCAB,
 };
 use minilm_reranker_core::MiniLmRerankerEngine;
+use openmed_pii_core::{OpenMedPiiEngine, RedactStyle};
 use smollm2_core::{DEFAULT_SYSTEM_PROMPT, SmolLm2Engine};
 use tinystories_core::TinyStoriesEngine;
 
 use crate::ffi::{
     SplitMix64, TzStatus, catch_ffi, cstr_from_raw, ffi_usize, handle_create,
-    handle_create_from_bytes, handle_free, model_bytes_from_raw, mut_from_raw, opt_cstr_from_raw,
-    precheck_out_buf, ref_from_raw, slice_from_raw, slice_from_raw_mut, validate_sampling_params,
-    write_opt, write_utf8_out,
+    handle_create_from_bytes, handle_create_out_from_bytes, handle_free, model_bytes_from_raw,
+    mut_from_raw, opt_cstr_from_raw, precheck_out_buf, ref_from_raw, slice_from_raw,
+    slice_from_raw_mut, validate_sampling_params, write_opt, write_utf8_out,
 };
 
 /// Default maximum token length for BGE-small-zh when caller passes `max_len == 0`.
@@ -40,7 +42,7 @@ pub type TzTokenCallback = Option<
 /// Opaque FFI handle wrapping [`BgeZhEngine`].
 #[derive(Debug)]
 pub struct TzBgeZh {
-    inner: BgeZhEngine,
+    pub(crate) inner: BgeZhEngine,
 }
 
 /// Opaque FFI handle wrapping [`TinyStoriesEngine`].
@@ -52,19 +54,25 @@ pub struct TzTinyStories {
 /// Opaque FFI handle wrapping [`SmolLm2Engine`].
 #[derive(Debug)]
 pub struct TzSmolLm2 {
-    inner: SmolLm2Engine,
+    pub(crate) inner: SmolLm2Engine,
 }
 
 /// Opaque FFI handle wrapping [`GlossaEngine`].
 #[derive(Debug)]
 pub struct TzGlossa {
-    inner: GlossaEngine,
+    pub(crate) inner: GlossaEngine,
 }
 
 /// Opaque FFI handle wrapping [`MiniLmRerankerEngine`].
 #[derive(Debug)]
 pub struct TzMiniLmReranker {
-    inner: MiniLmRerankerEngine,
+    pub(crate) inner: MiniLmRerankerEngine,
+}
+
+/// Opaque FFI handle wrapping [`OpenMedPiiEngine`].
+#[derive(Debug)]
+pub struct TzPiiHandle {
+    pub(crate) inner: OpenMedPiiEngine,
 }
 
 // ============================================================================
@@ -279,7 +287,7 @@ pub unsafe extern "C" fn tz_smollm2_reset(handle: *mut TzSmolLm2) -> TzStatus {
 /// onto the active KV-cache, then decodes up to `max_new_tokens` tokens, invoking `on_chunk`
 /// with each clean UTF-8 incremental piece (`false` stops generation early).
 #[allow(clippy::too_many_arguments)]
-fn smollm2_run_turn<F>(
+pub(crate) fn smollm2_run_turn<F>(
     engine: &mut SmolLm2Engine,
     system: Option<&str>,
     user: &str,
@@ -555,6 +563,17 @@ pub unsafe extern "C" fn tz_glossa_load_lexicon(
     })
 }
 
+/// Translates UTF-8 English Markdown or plain text using Glossa's active tokenizer settings.
+pub(crate) fn glossa_translate_inner(engine: &GlossaEngine, text: &str) -> String {
+    let is_uni = engine.tokenizer().is_unigram();
+    let max_active = if is_uni {
+        3200
+    } else {
+        DEFAULT_MAX_ACTIVE_VOCAB
+    };
+    engine.translate_document_with_mode(text, None, max_active, is_uni, DecodeMode::Greedy, false)
+}
+
 /// Translates UTF-8 English Markdown or plain text into Chinese and writes the NUL-terminated
 /// UTF-8 translation into `out_buf`.
 ///
@@ -575,20 +594,7 @@ pub unsafe extern "C" fn tz_glossa_translate(
         precheck_out_buf(out_buf, out_cap)?;
         // SAFETY: Caller guarantees `text_utf8` is a valid NUL-terminated C string.
         let text = unsafe { cstr_from_raw(text_utf8, "text_utf8")? };
-        let is_uni = glossa.inner.tokenizer().is_unigram();
-        let max_active = if is_uni {
-            3200
-        } else {
-            DEFAULT_MAX_ACTIVE_VOCAB
-        };
-        let translated = glossa.inner.translate_document_with_mode(
-            text,
-            None,
-            max_active,
-            is_uni,
-            DecodeMode::Greedy,
-            false,
-        );
+        let translated = glossa_translate_inner(&glossa.inner, text);
         // SAFETY: Caller upholds `out_buf` and `out_len` pointer preconditions.
         unsafe { write_utf8_out(&translated, out_buf, out_cap, out_len) }
     })
@@ -669,5 +675,124 @@ pub unsafe extern "C" fn tz_reranker_score(
         // SAFETY: Caller guarantees `out_score` is writable when non-null.
         unsafe { write_opt(out_score, score, "out_score")? };
         Ok(())
+    })
+}
+
+// ============================================================================
+// 15. OpenMed-PII 33M 54-Class Privacy Redaction (openmed-pii-core)
+// ============================================================================
+
+/// Validates `min_score` for OpenMed-PII FFI calls.
+pub(crate) fn validate_pii_min_score(min_score: f32) -> crate::ffi::FfiResult<()> {
+    if !min_score.is_finite() || !(0.0..=1.0).contains(&min_score) {
+        return Err((
+            TzStatus::ErrInvalidArg,
+            format!("openmed-pii min_score must be finite and in [0.0, 1.0], got {min_score}"),
+        ));
+    }
+    Ok(())
+}
+
+/// Converts a C/JNI integer mask style (`0 = label`, `1 = asterisks`) into [`RedactStyle`].
+pub(crate) fn parse_pii_mask_style(mask_style: i32) -> crate::ffi::FfiResult<RedactStyle> {
+    match mask_style {
+        0 => Ok(RedactStyle::LabelTag),
+        1 => Ok(RedactStyle::Asterisks),
+        _ => Err((
+            TzStatus::ErrInvalidArg,
+            format!("openmed-pii mask_style must be 0 (label) or 1 (asterisks), got {mask_style}"),
+        )),
+    }
+}
+
+/// Creates an OpenMed-PII 33M privacy redaction handle from an in-memory `.pii` checkpoint buffer.
+///
+/// Writes the newly allocated handle to `*out` on [`TzStatus::Ok`], or writes null to `*out`
+/// (if non-null) and records diagnostic details in [`crate::tz_last_error`] on failure.
+///
+/// # Safety
+/// `bytes` must point to `len` readable bytes when `len > 0`, and `out` must be aligned and
+/// writable for one `*mut TzPiiHandle`.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn tz_pii_create(
+    bytes: *const u8,
+    len: usize,
+    out: *mut *mut TzPiiHandle,
+) -> TzStatus {
+    // SAFETY: Caller upholds `bytes`/`len` readability and `out` writability preconditions.
+    unsafe {
+        handle_create_out_from_bytes(bytes, len, out, "openmed-pii", |slice| {
+            OpenMedPiiEngine::from_bytes(slice).map(|inner| TzPiiHandle { inner })
+        })
+    }
+}
+
+/// Frees a [`TzPiiHandle`] created by [`tz_pii_create`]. Passing null is a no-op.
+///
+/// # Safety
+/// `handle` must be null or a live pointer returned by [`tz_pii_create`] not yet freed.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn tz_pii_free(handle: *mut TzPiiHandle) {
+    handle_free(handle);
+}
+
+/// Detects PII entity spans in UTF-8 `text_utf8` with confidence `>= min_score` and writes a
+/// NUL-terminated JSON array into `out_json`.
+///
+/// # Safety
+/// `handle` must be valid, `text_utf8` a valid NUL-terminated C string, `out_json` writable for
+/// `out_cap` bytes when `out_cap > 0`, and `out_len` writable when non-null.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn tz_pii_detect_json(
+    handle: *const TzPiiHandle,
+    text_utf8: *const c_char,
+    min_score: f32,
+    out_json: *mut c_char,
+    out_cap: usize,
+    out_len: *mut usize,
+) -> TzStatus {
+    catch_ffi(|| {
+        // SAFETY: Caller guarantees `handle` is a valid `TzPiiHandle`.
+        let pii = unsafe { ref_from_raw(handle, "handle")? };
+        precheck_out_buf(out_json, out_cap)?;
+        // SAFETY: Caller guarantees `text_utf8` is a valid NUL-terminated C string.
+        let text = unsafe { cstr_from_raw(text_utf8, "text_utf8")? };
+        validate_pii_min_score(min_score)?;
+        let json = pii.inner.detect_json(text, min_score);
+        // SAFETY: Caller upholds `out_json` and `out_len` pointer preconditions.
+        unsafe { write_utf8_out(&json, out_json, out_cap, out_len) }
+    })
+}
+
+/// Redacts detected PII spans in UTF-8 `text_utf8` with confidence `>= min_score` and writes a
+/// NUL-terminated JSON object `{"redacted":"...","spans":[...]}` into `out_json`.
+///
+/// `mask_style`: `0` = bracketed entity label tag (e.g. `[EMAIL]`, `[SSN]`), `1` = asterisks
+/// (`***`).
+///
+/// # Safety
+/// `handle` must be valid, `text_utf8` a valid NUL-terminated C string, `out_json` writable for
+/// `out_cap` bytes when `out_cap > 0`, and `out_len` writable when non-null.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn tz_pii_redact_json(
+    handle: *const TzPiiHandle,
+    text_utf8: *const c_char,
+    min_score: f32,
+    mask_style: i32,
+    out_json: *mut c_char,
+    out_cap: usize,
+    out_len: *mut usize,
+) -> TzStatus {
+    catch_ffi(|| {
+        // SAFETY: Caller guarantees `handle` is a valid `TzPiiHandle`.
+        let pii = unsafe { ref_from_raw(handle, "handle")? };
+        precheck_out_buf(out_json, out_cap)?;
+        // SAFETY: Caller guarantees `text_utf8` is a valid NUL-terminated C string.
+        let text = unsafe { cstr_from_raw(text_utf8, "text_utf8")? };
+        validate_pii_min_score(min_score)?;
+        let style = parse_pii_mask_style(mask_style)?;
+        let json = pii.inner.redact_json(text, min_score, style);
+        // SAFETY: Caller upholds `out_json` and `out_len` pointer preconditions.
+        unsafe { write_utf8_out(&json, out_json, out_cap, out_len) }
     })
 }

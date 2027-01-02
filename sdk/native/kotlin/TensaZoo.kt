@@ -7,6 +7,7 @@ import com.sun.jna.Pointer
 import com.sun.jna.Structure
 import com.sun.jna.ptr.FloatByReference
 import com.sun.jna.ptr.LongByReference
+import com.sun.jna.ptr.PointerByReference
 import java.io.File
 import java.nio.charset.StandardCharsets
 
@@ -302,11 +303,125 @@ interface TensaZooNative : Library {
         outScore: FloatByReference?,
     ): Int
 
+    // 14. Moonshine-Tiny 27M English ASR
+    fun tz_moonshine_create(bytes: ByteArray, len: Long, out: PointerByReference): Int
+    fun tz_moonshine_free(handle: Pointer?)
+    fun tz_moonshine_transcribe(
+        handle: Pointer,
+        pcm16khz: FloatArray,
+        numSamples: Long,
+        maxTokens: Long,
+        outUtf8: ByteArray,
+        outCap: Long,
+        outLen: LongByReference?,
+    ): Int
+
+    // 15. OpenMed-PII 33M 54-Class Privacy Redaction
+    fun tz_pii_create(bytes: ByteArray, len: Long, out: PointerByReference): Int
+    fun tz_pii_free(handle: Pointer?)
+    fun tz_pii_detect_json(
+        handle: Pointer,
+        textUtf8: String,
+        minScore: Float,
+        outJson: ByteArray,
+        outCap: Long,
+        outLen: LongByReference?,
+    ): Int
+
+    fun tz_pii_redact_json(
+        handle: Pointer,
+        textUtf8: String,
+        minScore: Float,
+        maskStyle: Int,
+        outJson: ByteArray,
+        outCap: Long,
+        outLen: LongByReference?,
+    ): Int
+
     companion object {
         val INSTANCE: TensaZooNative by lazy {
             Native.load("tensa_zoo_ffi", TensaZooNative::class.java)
         }
     }
+}
+
+/**
+ * Zero-dependency direct JNI bridge matching `sdk/native/src/jni.rs` (`--features jni`).
+ *
+ * Use this object on Android when building `libtensa_zoo_ffi.so` with `--features jni` to avoid
+ * shipping JNA (`net.java.dev.jna`) in your APK. Every method throws `RuntimeException` on error
+ * and matches the exact `Java_io_tensazoo_nativeffi_TensaZooJni_*` C-ABI symbols.
+ */
+object TensaZooJni {
+    init {
+        System.loadLibrary("tensa_zoo_ffi")
+    }
+
+    @JvmStatic external fun version(): String
+    @JvmStatic external fun lastError(): String
+
+    // Silero VAD v5
+    @JvmStatic external fun vadCreate(modelBytes: ByteArray): Long
+    @JvmStatic external fun vadFree(handle: Long)
+    @JvmStatic external fun vadReset(handle: Long)
+    @JvmStatic external fun vadProcessChunk(handle: Long, pcm: FloatArray): Float
+
+    // BGE-small-zh-v1.5
+    @JvmStatic external fun bgeCreate(modelBytes: ByteArray): Long
+    @JvmStatic external fun bgeFree(handle: Long)
+    @JvmStatic external fun bgeDim(handle: Long): Int
+    @JvmStatic external fun bgeEmbedText(handle: Long, text: String, maxLen: Int): FloatArray
+
+    // MiniLM-L6-v2 Reranker (returns 2-element FloatArray [logit, sigmoidScore])
+    @JvmStatic external fun rerankerCreate(modelBytes: ByteArray): Long
+    @JvmStatic external fun rerankerFree(handle: Long)
+    @JvmStatic external fun rerankerScore(
+        handle: Long,
+        query: String,
+        passage: String,
+        maxLen: Int,
+    ): FloatArray
+
+    // OpenMed-PII 33M
+    @JvmStatic external fun piiCreate(modelBytes: ByteArray): Long
+    @JvmStatic external fun piiFree(handle: Long)
+    @JvmStatic external fun piiDetectJson(handle: Long, text: String, minScore: Float): String
+    @JvmStatic external fun piiRedactJson(
+        handle: Long,
+        text: String,
+        minScore: Float,
+        maskStyle: Int,
+    ): String
+
+    // Moonshine-Tiny 27M
+    @JvmStatic external fun moonshineCreate(modelBytes: ByteArray): Long
+    @JvmStatic external fun moonshineFree(handle: Long)
+    @JvmStatic external fun moonshineTranscribe(
+        handle: Long,
+        pcm16khz: FloatArray,
+        maxTokens: Int,
+    ): String
+
+    // SmolLM2-135M-Instruct
+    @JvmStatic external fun smollm2Create(modelBytes: ByteArray): Long
+    @JvmStatic external fun smollm2Free(handle: Long)
+    @JvmStatic external fun smollm2Reset(handle: Long)
+    @JvmStatic external fun smollm2Chat(
+        handle: Long,
+        systemPrompt: String?,
+        userPrompt: String,
+        maxNewTokens: Int,
+        temperature: Float,
+        topK: Int,
+        topP: Float,
+        seed: Long,
+    ): String
+
+    // Glossa EN->ZH
+    @JvmStatic external fun glossaCreate(modelBytes: ByteArray, vocabJsonBytes: ByteArray): Long
+    @JvmStatic external fun glossaFree(handle: Long)
+    @JvmStatic external fun glossaLoadLexicon(handle: Long, lexiconBytes: ByteArray)
+    @JvmStatic external fun glossaTranslate(handle: Long, text: String): String
 }
 
 /** Library-level helpers for `libtensa_zoo_ffi`. */
@@ -1049,6 +1164,127 @@ class MiniLmReranker(modelBytes: ByteArray) : AutoCloseable {
         if (ptr != null) {
             handle = null
             TensaZooNative.INSTANCE.tz_reranker_free(ptr)
+        }
+    }
+}
+
+/** `UsefulSensors/moonshine-tiny` (27.1M) English speech recognition engine. */
+class MoonshineTranscriber(modelBytes: ByteArray) : AutoCloseable {
+    private var handle: Pointer?
+
+    constructor(modelFile: File) : this(modelFile.readBytes())
+
+    init {
+        val out = PointerByReference()
+        val status = TensaZooNative.INSTANCE.tz_moonshine_create(
+            modelBytes,
+            modelBytes.size.toLong(),
+            out,
+        )
+        TensaZoo.checkStatus(status)
+        handle = out.value
+            ?: throw TensaZooException(TzStatusCode.ERR_MODEL_LOAD, TensaZoo.lastError())
+    }
+
+    private fun requireHandle(): Pointer =
+        handle ?: throw IllegalStateException("MoonshineTranscriber has been closed")
+
+    fun transcribe(
+        pcm16khz: FloatArray,
+        maxTokens: Int = 0,
+        initialBufferBytes: Int = 1024,
+    ): String {
+        val h = requireHandle()
+        return TensaZoo.readUtf8WithRetry(initialBufferBytes) { outBuf, cap, outLen ->
+            TensaZooNative.INSTANCE.tz_moonshine_transcribe(
+                h,
+                pcm16khz,
+                pcm16khz.size.toLong(),
+                maxTokens.toLong(),
+                outBuf,
+                cap,
+                outLen,
+            )
+        }
+    }
+
+    override fun close() {
+        val ptr = handle
+        if (ptr != null) {
+            handle = null
+            TensaZooNative.INSTANCE.tz_moonshine_free(ptr)
+        }
+    }
+}
+
+/** Redaction masking style for [OpenMedPii.redactJson]. */
+enum class PiiMaskStyle(val rawValue: Int) {
+    /** Bracketed entity label tag (e.g. `[EMAIL]`, `[SSN]`). */
+    LABEL(0),
+
+    /** Fixed asterisks (`***`). */
+    ASTERISKS(1),
+}
+
+/** `OpenMed/OpenMed-PII-ClinicalE5-Small-33M-v1` 54-class privacy redaction and NER engine. */
+class OpenMedPii(modelBytes: ByteArray) : AutoCloseable {
+    private var handle: Pointer?
+
+    constructor(modelFile: File) : this(modelFile.readBytes())
+
+    init {
+        val out = PointerByReference()
+        val status = TensaZooNative.INSTANCE.tz_pii_create(
+            modelBytes,
+            modelBytes.size.toLong(),
+            out,
+        )
+        TensaZoo.checkStatus(status)
+        handle = out.value
+            ?: throw TensaZooException(TzStatusCode.ERR_MODEL_LOAD, TensaZoo.lastError())
+    }
+
+    private fun requireHandle(): Pointer =
+        handle ?: throw IllegalStateException("OpenMedPii has been closed")
+
+    fun detectJson(
+        text: String,
+        minScore: Float = 0.5f,
+        initialBufferBytes: Int = 4096,
+    ): String {
+        val h = requireHandle()
+        val initCap = maxOf(initialBufferBytes, text.toByteArray(StandardCharsets.UTF_8).size * 4 + 256)
+        return TensaZoo.readUtf8WithRetry(initCap) { outBuf, cap, outLen ->
+            TensaZooNative.INSTANCE.tz_pii_detect_json(h, text, minScore, outBuf, cap, outLen)
+        }
+    }
+
+    fun redactJson(
+        text: String,
+        minScore: Float = 0.5f,
+        maskStyle: PiiMaskStyle = PiiMaskStyle.LABEL,
+        initialBufferBytes: Int = 4096,
+    ): String {
+        val h = requireHandle()
+        val initCap = maxOf(initialBufferBytes, text.toByteArray(StandardCharsets.UTF_8).size * 4 + 256)
+        return TensaZoo.readUtf8WithRetry(initCap) { outBuf, cap, outLen ->
+            TensaZooNative.INSTANCE.tz_pii_redact_json(
+                h,
+                text,
+                minScore,
+                maskStyle.rawValue,
+                outBuf,
+                cap,
+                outLen,
+            )
+        }
+    }
+
+    override fun close() {
+        val ptr = handle
+        if (ptr != null) {
+            handle = null
+            TensaZooNative.INSTANCE.tz_pii_free(ptr)
         }
     }
 }

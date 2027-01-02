@@ -16,12 +16,18 @@ publish = false
 name = "tensa_zoo_ffi"
 crate-type = ["cdylib", "staticlib", "rlib"]
 
+[features]
+default = []
+jni = []
+
 [dependencies]
 bge-zh-core = { path = "../../models/bge-zh/core" }
 chotu-tts-core = { path = "../../models/chotu-tts/core" }
 glossa-core = { path = "../../models/glossa/core" }
 gtcrn-core = { path = "../../models/gtcrn/core" }
 minilm-reranker-core = { path = "../../models/minilm-reranker/core" }
+moonshine-tiny-core = { path = "../../models/moonshine-tiny/core" }
+openmed-pii-core = { path = "../../models/openmed-pii/core" }
 openwakeword-core = { path = "../../models/openwakeword/core" }
 pp-ocrv5-core = { path = "../../models/pp-ocrv5/core" }
 realesrgan-core = { path = "../../models/realesrgan/core" }

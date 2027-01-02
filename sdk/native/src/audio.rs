@@ -4,24 +4,27 @@
 //! - OpenWakeWord KWS (`tz_oww_*`)
 //! - TinyASR Bilingual ASR (`tz_tinyasr_*`)
 //! - Chotu-TTS Streaming Speech Synthesis (`tz_chotu_tts_*`)
+//! - Moonshine-Tiny 27M English ASR (`tz_moonshine_*`)
 
 use std::ffi::c_char;
 
 use chotu_tts_core::{ChotuStreamEngine, VOICE_DIM, weights::FS as CHOTU_SAMPLE_RATE};
 use gtcrn_core::GtcrnEngine;
+use moonshine_tiny_core::MoonshineEngine;
 use openwakeword_core::OpenWakeWordEngine;
 use silero_vad_core::SileroVadEngine;
 use tinyasr_core::{AsrDecodeOptions, TinyAsrEngine};
 
 use crate::ffi::{
-    TzStatus, catch_ffi, ffi_u32, ffi_usize, handle_create_from_bytes, handle_free, mut_from_raw,
-    precheck_out_buf, ref_from_raw, slice_from_raw, slice_from_raw_mut, write_opt, write_utf8_out,
+    TzStatus, catch_ffi, ffi_u32, ffi_usize, handle_create_from_bytes,
+    handle_create_out_from_bytes, handle_free, mut_from_raw, precheck_out_buf, ref_from_raw,
+    slice_from_raw, slice_from_raw_mut, write_opt, write_utf8_out,
 };
 
 /// Opaque FFI handle wrapping [`SileroVadEngine`].
 #[derive(Debug)]
 pub struct TzSileroVad {
-    inner: SileroVadEngine,
+    pub(crate) inner: SileroVadEngine,
 }
 
 /// Opaque FFI handle wrapping [`GtcrnEngine`].
@@ -46,6 +49,12 @@ pub struct TzTinyAsr {
 #[derive(Debug)]
 pub struct TzChotuTts {
     inner: ChotuStreamEngine,
+}
+
+/// Opaque FFI handle wrapping [`MoonshineEngine`].
+#[derive(Debug)]
+pub struct TzMoonshineHandle {
+    pub(crate) inner: MoonshineEngine,
 }
 
 // ============================================================================
@@ -554,5 +563,73 @@ pub unsafe extern "C" fn tz_chotu_tts_synthesize(
         let dst = unsafe { slice_from_raw_mut(pcm_out, pcm.len(), "pcm_out")? };
         dst.copy_from_slice(&pcm);
         Ok(())
+    })
+}
+
+// ============================================================================
+// 14. Moonshine-Tiny 27M English ASR (moonshine-tiny-core)
+// ============================================================================
+
+/// Creates a Moonshine-Tiny 27M English ASR handle from an in-memory `.mshn` checkpoint buffer.
+///
+/// Writes the newly allocated handle to `*out` on [`TzStatus::Ok`], or writes null to `*out`
+/// (if non-null) and records diagnostic details in [`crate::tz_last_error`] on failure.
+///
+/// # Safety
+/// `bytes` must point to `len` readable bytes when `len > 0`, and `out` must be aligned and
+/// writable for one `*mut TzMoonshineHandle`.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn tz_moonshine_create(
+    bytes: *const u8,
+    len: usize,
+    out: *mut *mut TzMoonshineHandle,
+) -> TzStatus {
+    // SAFETY: Caller upholds `bytes`/`len` readability and `out` writability preconditions.
+    unsafe {
+        handle_create_out_from_bytes(bytes, len, out, "moonshine-tiny", |slice| {
+            MoonshineEngine::from_bytes(slice).map(|inner| TzMoonshineHandle { inner })
+        })
+    }
+}
+
+/// Frees a [`TzMoonshineHandle`] created by [`tz_moonshine_create`]. Passing null is a no-op.
+///
+/// # Safety
+/// `handle` must be null or a live pointer returned by [`tz_moonshine_create`] not yet freed.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn tz_moonshine_free(handle: *mut TzMoonshineHandle) {
+    handle_free(handle);
+}
+
+/// Transcribes mono 16 kHz `f32` PCM (`[-1.0, 1.0]`) into English UTF-8 text and writes the
+/// NUL-terminated transcript into `out_utf8`.
+///
+/// Passing `max_tokens == 0` selects Moonshine's duration-adaptive token budget
+/// (`ceil(audio_sec * 6.5)` clamped to `[16, max_pos]`). If `out_len` is non-null, receives the
+/// UTF-8 byte length excluding NUL.
+///
+/// # Safety
+/// `handle` must be valid, `pcm_16khz` readable for `num_samples` floats when `num_samples > 0`,
+/// `out_utf8` writable for `out_cap` bytes when `out_cap > 0`, and `out_len` writable when
+/// non-null.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn tz_moonshine_transcribe(
+    handle: *const TzMoonshineHandle,
+    pcm_16khz: *const f32,
+    num_samples: usize,
+    max_tokens: usize,
+    out_utf8: *mut c_char,
+    out_cap: usize,
+    out_len: *mut usize,
+) -> TzStatus {
+    catch_ffi(|| {
+        // SAFETY: Caller guarantees `handle` is a valid `TzMoonshineHandle`.
+        let asr = unsafe { ref_from_raw(handle, "handle")? };
+        precheck_out_buf(out_utf8, out_cap)?;
+        // SAFETY: Caller guarantees `pcm_16khz` is readable for `num_samples` floats.
+        let samples = unsafe { slice_from_raw(pcm_16khz, num_samples, "pcm_16khz")? };
+        let text = asr.inner.transcribe_16khz(samples, max_tokens);
+        // SAFETY: Caller upholds `out_utf8` and `out_len` pointer preconditions.
+        unsafe { write_utf8_out(&text, out_utf8, out_cap, out_len) }
     })
 }

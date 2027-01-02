@@ -38,6 +38,20 @@ dependencies = [
 ]
 
 [[package]]
+name = "moonshine-tiny-core"
+version = "0.5.0"
+dependencies = [
+ "tensa-zoo-rt",
+]
+
+[[package]]
+name = "openmed-pii-core"
+version = "0.5.0"
+dependencies = [
+ "tensa-zoo-rt",
+]
+
+[[package]]
 name = "openwakeword-core"
 version = "0.5.0"
 dependencies = [
@@ -87,6 +101,8 @@ dependencies = [
  "glossa-core",
  "gtcrn-core",
  "minilm-reranker-core",
+ "moonshine-tiny-core",
+ "openmed-pii-core",
  "openwakeword-core",
  "pp-ocrv5-core",
  "realesrgan-core",

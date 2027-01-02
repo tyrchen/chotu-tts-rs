@@ -53,6 +53,73 @@ static int build_path(char *dst, size_t cap, const char *dir, const char *file) 
     return n > 0 && (size_t)n < cap;
 }
 
+static uint16_t read_u16_le(const uint8_t *p) {
+    return (uint16_t)p[0] | ((uint16_t)p[1] << 8);
+}
+
+static uint32_t read_u32_le(const uint8_t *p) {
+    return (uint32_t)p[0]
+        | ((uint32_t)p[1] << 8)
+        | ((uint32_t)p[2] << 16)
+        | ((uint32_t)p[3] << 24);
+}
+
+/* Parses a 16-bit PCM mono 16 kHz RIFF/WAVE file into normalized [-1.0, 1.0] f32 samples. */
+static float *read_wav_pcm16_mono(const char *path, size_t *out_samples) {
+    size_t len = 0;
+    uint8_t *raw = read_file_bytes(path, &len);
+    if (!raw || len < 44) {
+        free(raw);
+        return NULL;
+    }
+    if (memcmp(raw, "RIFF", 4) != 0 || memcmp(raw + 8, "WAVE", 4) != 0) {
+        free(raw);
+        return NULL;
+    }
+    size_t pos = 12;
+    uint16_t audio_fmt = 0;
+    uint16_t channels = 0;
+    uint16_t bits_per_sample = 0;
+    const uint8_t *data_ptr = NULL;
+    size_t data_len = 0;
+
+    while (pos + 8 <= len) {
+        uint32_t chunk_sz = read_u32_le(raw + pos + 4);
+        if (pos + 8 + (size_t)chunk_sz > len) {
+            break;
+        }
+        if (memcmp(raw + pos, "fmt ", 4) == 0 && chunk_sz >= 16) {
+            audio_fmt = read_u16_le(raw + pos + 8);
+            channels = read_u16_le(raw + pos + 10);
+            bits_per_sample = read_u16_le(raw + pos + 22);
+        } else if (memcmp(raw + pos, "data", 4) == 0) {
+            data_ptr = raw + pos + 8;
+            data_len = (size_t)chunk_sz;
+            break;
+        }
+        pos += 8 + (size_t)chunk_sz + (chunk_sz & 1U);
+    }
+
+    if (audio_fmt != 1 || channels != 1 || bits_per_sample != 16 || !data_ptr || data_len < 2) {
+        free(raw);
+        return NULL;
+    }
+    size_t n = data_len / 2;
+    float *pcm = (float *)malloc(n * sizeof(float));
+    if (!pcm) {
+        free(raw);
+        return NULL;
+    }
+    for (size_t i = 0; i < n; ++i) {
+        uint16_t u = read_u16_le(data_ptr + i * 2);
+        int16_t s = (int16_t)u;
+        pcm[i] = (float)s / 32768.0f;
+    }
+    free(raw);
+    *out_samples = n;
+    return pcm;
+}
+
 static int test_error_and_null_guards(void) {
     const char *ver = tz_version();
     CHECK(ver != NULL && strlen(ver) > 0, "tz_version must be non-empty");
@@ -80,7 +147,27 @@ static int test_error_and_null_guards(void) {
     CHECK(tz_chotu_tts_create(bad_header, sizeof(bad_header)) == NULL, "bad ctts must fail");
     CHECK(tz_reranker_create(bad_header, sizeof(bad_header)) == NULL, "bad rerank must fail");
 
+    TzMoonshineHandle *moonshine_out = NULL;
+    CHECK(tz_moonshine_create(bad_header, sizeof(bad_header), NULL) == TZ_ERR_NULL_PTR,
+          "moonshine create NULL out must fail");
+    CHECK(tz_moonshine_create(NULL, 16, &moonshine_out) == TZ_ERR_NULL_PTR,
+          "moonshine create NULL bytes must fail");
+    CHECK(tz_moonshine_create(bad_header, sizeof(bad_header), &moonshine_out) == TZ_ERR_MODEL_LOAD,
+          "bad mshn must fail");
+    CHECK(moonshine_out == NULL, "bad mshn must leave out NULL");
+
+    TzPiiHandle *pii_out = NULL;
+    CHECK(tz_pii_create(bad_header, sizeof(bad_header), NULL) == TZ_ERR_NULL_PTR,
+          "pii create NULL out must fail");
+    CHECK(tz_pii_create(NULL, 16, &pii_out) == TZ_ERR_NULL_PTR,
+          "pii create NULL bytes must fail");
+    CHECK(tz_pii_create(bad_header, sizeof(bad_header), &pii_out) == TZ_ERR_MODEL_LOAD,
+          "bad pii must fail");
+    CHECK(pii_out == NULL, "bad pii must leave out NULL");
+
     float prob = -1.0f;
+    char tmp_buf[16];
+    size_t tmp_len = 0;
     CHECK(tz_vad_reset(NULL) == TZ_ERR_NULL_PTR, "tz_vad_reset(NULL)");
     CHECK(tz_vad_process_chunk(NULL, NULL, 0, &prob) == TZ_ERR_NULL_PTR, "tz_vad_process_chunk(NULL)");
     CHECK(tz_gtcrn_reset(NULL) == TZ_ERR_NULL_PTR, "tz_gtcrn_reset(NULL)");
@@ -92,8 +179,14 @@ static int test_error_and_null_guards(void) {
           "tz_glossa_load_lexicon(NULL)");
     CHECK(tz_chotu_tts_sample_rate(NULL) == 0, "tz_chotu_tts_sample_rate(NULL)");
     CHECK(tz_chotu_tts_reset(NULL) == TZ_ERR_NULL_PTR, "tz_chotu_tts_reset(NULL)");
+    CHECK(tz_moonshine_transcribe(NULL, &prob, 1, 0, tmp_buf, sizeof(tmp_buf), &tmp_len) == TZ_ERR_NULL_PTR,
+          "tz_moonshine_transcribe(NULL)");
+    CHECK(tz_pii_detect_json(NULL, "hello", 0.5f, tmp_buf, sizeof(tmp_buf), &tmp_len) == TZ_ERR_NULL_PTR,
+          "tz_pii_detect_json(NULL)");
+    CHECK(tz_pii_redact_json(NULL, "hello", 0.5f, 0, tmp_buf, sizeof(tmp_buf), &tmp_len) == TZ_ERR_NULL_PTR,
+          "tz_pii_redact_json(NULL)");
 
-    /* Freeing NULL pointers must be safe no-ops for all 13 handles. */
+    /* Freeing NULL pointers must be safe no-ops for all 15 handles. */
     tz_vad_free(NULL);
     tz_gtcrn_free(NULL);
     tz_oww_free(NULL);
@@ -107,8 +200,10 @@ static int test_error_and_null_guards(void) {
     tz_tinyasr_free(NULL);
     tz_chotu_tts_free(NULL);
     tz_reranker_free(NULL);
+    tz_moonshine_free(NULL);
+    tz_pii_free(NULL);
 
-    printf("[C-API] null/invalid-header guards (13 models): PASS\n");
+    printf("[C-API] null/invalid-header guards (15 models): PASS\n");
     return 0;
 }
 
@@ -142,7 +237,7 @@ static int test_silero_vad(const char *dir) {
     CHECK(isfinite(prob_tone) && prob_tone >= 0.0f && prob_tone <= 1.0f, "vad tone prob range");
     CHECK(tz_vad_reset(vad) == TZ_OK, "tz_vad_reset failed");
 
-    printf("[C-API] 1/13 SileroVAD: silence=%.4f tone=%.4f (PASS)\n", prob_sil, prob_tone);
+    printf("[C-API] 1/15 SileroVAD: silence=%.4f tone=%.4f (PASS)\n", prob_sil, prob_tone);
     tz_vad_free(vad);
     return 0;
 }
@@ -190,7 +285,7 @@ static int test_gtcrn(const char *dir) {
     rms_out = sqrt(rms_out / 1600.0);
     CHECK(tz_gtcrn_reset(gtcrn) == TZ_OK, "tz_gtcrn_reset failed");
 
-    printf("[C-API] 2/13 GTCRN: 1600 samples rms_in=%.4f rms_out=%.4f (PASS)\n", rms_in, rms_out);
+    printf("[C-API] 2/15 GTCRN: 1600 samples rms_in=%.4f rms_out=%.4f (PASS)\n", rms_in, rms_out);
     tz_gtcrn_free(gtcrn);
     return 0;
 }
@@ -226,7 +321,7 @@ static int test_openwakeword(const char *dir) {
           "oww process_pcm failed");
     CHECK(out_count == n_words, "oww out_count");
 
-    printf("[C-API] 3/13 OpenWakeWord (%zu heads):", n_words);
+    printf("[C-API] 3/15 OpenWakeWord (%zu heads):", n_words);
     for (size_t i = 0; i < n_words; ++i) {
         char name[128];
         size_t name_len = 0;
@@ -290,7 +385,7 @@ static int test_bge_zh(const char *dir) {
     CHECK(fabsf(norm1 - 1.0f) < 1e-2f, "bge embedding must be unit L2-normalized");
     CHECK(sim_close > sim_far, "semantic similarity ordering failed");
 
-    printf("[C-API] 4/13 BGE-zh (dim=%zu): norm=%.4f sim_close=%.4f > sim_far=%.4f (PASS)\n",
+    printf("[C-API] 4/15 BGE-zh (dim=%zu): norm=%.4f sim_close=%.4f > sim_far=%.4f (PASS)\n",
            dim, norm1, sim_close, sim_far);
 
     free(v3);
@@ -333,7 +428,7 @@ static int test_yunet(const char *dir) {
     CHECK(tz_yunet_detect_rgba(yunet, rgba, w * h * 4, w, h, 0.6f, 0.3f, boxes, 16, &count) == TZ_OK,
           "yunet detect_rgba failed");
 
-    printf("[C-API] 5/13 YuNet: 64x64 flat image detections=%zu (PASS)\n", count);
+    printf("[C-API] 5/15 YuNet: 64x64 flat image detections=%zu (PASS)\n", count);
     free(rgba);
     tz_yunet_free(yunet);
     return 0;
@@ -385,7 +480,7 @@ static int test_realesrgan(const char *dir) {
     CHECK(written == out_bytes, "esrgan written == 4096");
     CHECK(out_rgba[3] == 255, "esrgan opaque alpha preserved");
 
-    printf("[C-API] 6/13 Real-ESRGAN: %zux%zu -> %zux%zu (%zu bytes) pixel0=(%u,%u,%u,%u) (PASS)\n",
+    printf("[C-API] 6/15 Real-ESRGAN: %zux%zu -> %zux%zu (%zu bytes) pixel0=(%u,%u,%u,%u) (PASS)\n",
            w, h, w * scale, h * scale, written,
            (unsigned)out_rgba[0], (unsigned)out_rgba[1],
            (unsigned)out_rgba[2], (unsigned)out_rgba[3]);
@@ -419,7 +514,7 @@ static int test_tinystories(const char *dir) {
     CHECK(out_len > strlen(prompt), "tinystories generated continuation");
     CHECK(strncmp(out_buf, prompt, strlen(prompt)) == 0, "tinystories preserves prompt prefix");
 
-    printf("[C-API] 7/13 TinyStories (%zu bytes): \"%s\" (PASS)\n", out_len, out_buf);
+    printf("[C-API] 7/15 TinyStories (%zu bytes): \"%s\" (PASS)\n", out_len, out_buf);
     tz_tinystories_free(lm);
     return 0;
 }
@@ -481,7 +576,7 @@ static int test_smollm2(const char *dir) {
     CHECK(tz_smollm2_chat_stream(smol, NULL, "Hi", 4, 0.0f, 1, 1.0f, 42, NULL, NULL, NULL) == TZ_ERR_NULL_PTR,
           "smollm2 stream NULL callback check");
 
-    printf("[C-API] 8/13 SmolLM2: chat=\"%s\" | stream(early-stop@3)=\"%s\" (PASS)\n",
+    printf("[C-API] 8/15 SmolLM2: chat=\"%s\" | stream(early-stop@3)=\"%s\" (PASS)\n",
            out_buf, col.buf);
     tz_smollm2_free(smol);
     return 0;
@@ -529,7 +624,7 @@ static int test_glossa(const char *dir) {
           "glossa translate failed");
     CHECK(out_len > 0, "glossa translation must be non-empty");
 
-    printf("[C-API] 9/13 Glossa (%zu bytes): \"%s\" -> \"%s\" (PASS)\n", out_len, src, out_buf);
+    printf("[C-API] 9/15 Glossa (%zu bytes): \"%s\" -> \"%s\" (PASS)\n", out_len, src, out_buf);
     tz_glossa_free(glossa);
     return 0;
 }
@@ -564,7 +659,7 @@ static int test_ppocr(const char *dir) {
     CHECK(out_len >= 2 && out_json[0] == '[' && out_json[out_len - 1] == ']',
           "ppocr output must be a JSON array");
 
-    printf("[C-API] 10/13 PP-OCRv5: 64x32 blank canvas -> %s (PASS)\n", out_json);
+    printf("[C-API] 10/15 PP-OCRv5: 64x32 blank canvas -> %s (PASS)\n", out_json);
     free(rgba);
     tz_ppocr_free(ocr);
     return 0;
@@ -599,7 +694,7 @@ static int test_tinyasr(const char *dir) {
     CHECK(tz_tinyasr_transcribe(asr, pcm, 16000, 0, 1, out_buf, sizeof(out_buf), &out_len) == TZ_OK,
           "tinyasr transcribe failed");
 
-    printf("[C-API] 11/13 TinyASR: 1.0s silence -> \"%s\" (%zu bytes) (PASS)\n", out_buf, out_len);
+    printf("[C-API] 11/15 TinyASR: 1.0s silence -> \"%s\" (%zu bytes) (PASS)\n", out_buf, out_len);
     free(pcm);
     tz_tinyasr_free(asr);
     return 0;
@@ -658,7 +753,7 @@ static int test_chotu_tts(const char *dir) {
     rms = sqrt(rms / (double)written);
     CHECK(tz_chotu_tts_reset(tts) == TZ_OK, "tz_chotu_tts_reset failed");
 
-    printf("[C-API] 12/13 Chotu-TTS (%u Hz): 5 phonemes -> %zu samples (%.2fs) rms=%.4f (PASS)\n",
+    printf("[C-API] 12/15 Chotu-TTS (%u Hz): 5 phonemes -> %zu samples (%.2fs) rms=%.4f (PASS)\n",
            (unsigned)sr, written, (double)written / (double)sr, rms);
     free(pcm_out);
     tz_chotu_tts_free(tts);
@@ -699,9 +794,117 @@ static int test_reranker(const char *dir) {
     CHECK(score_irr >= 0.0f && score_irr < 0.5f, "irrelevant sigmoid score < 0.5");
     CHECK(logit_rel > logit_irr + 5.0f, "relevant logit must strongly beat irrelevant passage");
 
-    printf("[C-API] 13/13 MiniLM-Reranker: rel=(logit=%.2f, p=%.4f) > irr=(logit=%.2f, p=%.4f) (PASS)\n",
+    printf("[C-API] 13/15 MiniLM-Reranker: rel=(logit=%.2f, p=%.4f) > irr=(logit=%.2f, p=%.4f) (PASS)\n",
            logit_rel, score_rel, logit_irr, score_irr);
     tz_reranker_free(rr);
+    return 0;
+}
+
+static int test_moonshine(const char *dir) {
+    char path[1024];
+    if (!build_path(path, sizeof(path), dir, "moonshine_tiny_q4.mshn")) {
+        return 1;
+    }
+    size_t len = 0;
+    uint8_t *bytes = read_file_bytes(path, &len);
+    if (!bytes) {
+        return 0;
+    }
+
+    TzMoonshineHandle *ms = NULL;
+    CHECK(tz_moonshine_create(bytes, len, &ms) == TZ_OK && ms != NULL,
+          "tz_moonshine_create failed");
+    free(bytes);
+
+    /* Prefer real 16 kHz English demo WAV if present next to models dir; fallback to 1s PCM. */
+    char wav_path[1024];
+    size_t num_samples = 0;
+    float *pcm = NULL;
+    const char *audio_src = "1.0s silence";
+    if (build_path(wav_path, sizeof(wav_path), dir, "../samples/en_demo.wav")) {
+        pcm = read_wav_pcm16_mono(wav_path, &num_samples);
+        if (pcm != NULL && num_samples > 0) {
+            audio_src = "en_demo.wav";
+        }
+    }
+    if (!pcm) {
+        num_samples = 16000;
+        pcm = (float *)calloc(num_samples, sizeof(float));
+        CHECK(pcm != NULL, "alloc moonshine fallback pcm");
+    }
+
+    char out_buf[1024];
+    size_t out_len = 0;
+    CHECK(tz_moonshine_transcribe(ms, pcm, num_samples, 0, out_buf, sizeof(out_buf), &out_len) == TZ_OK,
+          "tz_moonshine_transcribe failed");
+    if (strcmp(audio_src, "en_demo.wav") == 0) {
+        CHECK(out_len > 0, "moonshine must produce non-empty transcript for en_demo.wav");
+        char tiny_buf[4];
+        size_t req_len = 0;
+        CHECK(tz_moonshine_transcribe(ms, pcm, num_samples, 0, tiny_buf, sizeof(tiny_buf), &req_len) == TZ_ERR_BUFFER_TOO_SMALL,
+              "moonshine small buffer check");
+        CHECK(req_len == out_len, "moonshine reported required length");
+    }
+
+    printf("[C-API] 14/15 Moonshine-Tiny (%s, %zu samples): \"%s\" (%zu bytes) (PASS)\n",
+           audio_src, num_samples, out_buf, out_len);
+    free(pcm);
+    tz_moonshine_free(ms);
+    return 0;
+}
+
+static int test_openmed_pii(const char *dir) {
+    char path[1024];
+    if (!build_path(path, sizeof(path), dir, "openmed_pii_33m_q4.pii")) {
+        return 1;
+    }
+    size_t len = 0;
+    uint8_t *bytes = read_file_bytes(path, &len);
+    if (!bytes) {
+        return 0;
+    }
+
+    TzPiiHandle *pii = NULL;
+    CHECK(tz_pii_create(bytes, len, &pii) == TZ_OK && pii != NULL,
+          "tz_pii_create failed");
+    free(bytes);
+
+    const char *sample = "Email john.doe@example.com, SSN 123-45-6789";
+    char detect_buf[2048];
+    char redact_label_buf[2048];
+    char redact_mask_buf[2048];
+    size_t detect_len = 0;
+    size_t label_len = 0;
+    size_t mask_len = 0;
+
+    CHECK(tz_pii_detect_json(pii, sample, 1.5f, detect_buf, sizeof(detect_buf), &detect_len) == TZ_ERR_INVALID_ARG,
+          "pii invalid min_score check");
+    CHECK(tz_pii_redact_json(pii, sample, 0.5f, 99, redact_label_buf, sizeof(redact_label_buf), &label_len) == TZ_ERR_INVALID_ARG,
+          "pii invalid mask_style check");
+
+    CHECK(tz_pii_detect_json(pii, sample, 0.5f, detect_buf, sizeof(detect_buf), &detect_len) == TZ_OK,
+          "tz_pii_detect_json failed");
+    CHECK(detect_len >= 2 && detect_buf[0] == '[' && detect_buf[detect_len - 1] == ']',
+          "pii detect output must be JSON array");
+
+    char tiny_buf[8];
+    size_t req_len = 0;
+    CHECK(tz_pii_redact_json(pii, sample, 0.5f, 0, tiny_buf, sizeof(tiny_buf), &req_len) == TZ_ERR_BUFFER_TOO_SMALL,
+          "pii small buffer check");
+    CHECK(req_len > sizeof(tiny_buf), "pii reported required length");
+
+    CHECK(tz_pii_redact_json(pii, sample, 0.5f, 0, redact_label_buf, sizeof(redact_label_buf), &label_len) == TZ_OK,
+          "tz_pii_redact_json(label) failed");
+    CHECK(strstr(redact_label_buf, "[EMAIL]") != NULL, "pii label redaction must contain [EMAIL]");
+    CHECK(strstr(redact_label_buf, "[SSN]") != NULL, "pii label redaction must contain [SSN]");
+
+    CHECK(tz_pii_redact_json(pii, sample, 0.5f, 1, redact_mask_buf, sizeof(redact_mask_buf), &mask_len) == TZ_OK,
+          "tz_pii_redact_json(asterisks) failed");
+    CHECK(strstr(redact_mask_buf, "***") != NULL, "pii asterisks redaction must contain ***");
+
+    printf("[C-API] 15/15 OpenMed-PII: label=%s | asterisks=%s (PASS)\n",
+           redact_label_buf, redact_mask_buf);
+    tz_pii_free(pii);
     return 0;
 }
 
@@ -732,6 +935,8 @@ int main(int argc, char **argv) {
         if (test_tinyasr(models_dir) != 0) return 1;
         if (test_chotu_tts(models_dir) != 0) return 1;
         if (test_reranker(models_dir) != 0) return 1;
+        if (test_moonshine(models_dir) != 0) return 1;
+        if (test_openmed_pii(models_dir) != 0) return 1;
     } else {
         printf("[C-API] No models dir provided; skipped live checkpoint tests.\n");
     }

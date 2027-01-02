@@ -162,6 +162,53 @@ where
     })
 }
 
+/// Convenience constructor for single-buffer model handles returning [`TzStatus`] and writing
+/// the allocated handle to `*out` (guaranteed null on error whenever `out` is valid).
+///
+/// # Safety
+/// When `len > 0`, `bytes` must point to `len` readable bytes. When `out` is non-null, it must
+/// be aligned and writable for one `*mut T`.
+pub(crate) unsafe fn handle_create_out_from_bytes<T, E, F>(
+    bytes: *const u8,
+    len: usize,
+    out: *mut *mut T,
+    model_label: &str,
+    ctor: F,
+) -> TzStatus
+where
+    E: std::fmt::Display,
+    F: FnOnce(&[u8]) -> Result<T, E>,
+{
+    catch_ffi(|| {
+        if out.is_null() {
+            return Err((TzStatus::ErrNullPtr, "out must not be null".to_owned()));
+        }
+        if !out.is_aligned() {
+            return Err((TzStatus::ErrNullPtr, "out pointer is misaligned".to_owned()));
+        }
+        // SAFETY: `out` is non-null and aligned; initialize to null before fallible work so
+        // callers never observe an uninitialized pointer on failure.
+        unsafe {
+            out.write(ptr::null_mut());
+        }
+        if bytes.is_null() {
+            return Err((TzStatus::ErrNullPtr, "bytes must not be null".to_owned()));
+        }
+        if len == 0 {
+            return Err((TzStatus::ErrInvalidArg, "len must be > 0".to_owned()));
+        }
+        // SAFETY: Non-null and `len > 0` checked above; caller guarantees readable buffer.
+        let slice = unsafe { slice_from_raw(bytes, len, "bytes")? };
+        let value =
+            ctor(slice).map_err(|e| (TzStatus::ErrModelLoad, format!("{model_label}: {e}")))?;
+        // SAFETY: `out` was verified non-null and aligned above.
+        unsafe {
+            out.write(Box::into_raw(Box::new(value)));
+        }
+        Ok(())
+    })
+}
+
 /// Frees a boxed opaque FFI handle created by [`handle_create`]. Null is a safe no-op.
 pub(crate) fn handle_free<T>(ptr: *mut T) {
     let _ = catch_unwind(AssertUnwindSafe(|| {
