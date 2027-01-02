@@ -41,7 +41,7 @@ jobs:
           wasm-bindgen --version
           wasm-opt --version
 
-      - name: Build all 22 pure-Rust wasm32+simd128 engines
+      - name: Build all 23 pure-Rust wasm32+simd128 engines
         run: make build-all-wasm
 
       - name: Fetch compact .ctts model weights from Hugging Face

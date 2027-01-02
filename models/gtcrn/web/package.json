@@ -1,6 +1,6 @@
 {
   "name": "gtcrn-web",
-  "version": "0.1.2",
+  "version": "0.2.0",
   "description": "Zero-backend streaming GTCRN 16 kHz speech enhancement & noise suppression for browsers powered by a pure-Rust wasm32+simd128 engine built on tensa-cpu-kernels",
   "type": "module",
   "license": "SEE LICENSE IN LICENSE",

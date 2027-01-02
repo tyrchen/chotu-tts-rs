@@ -26,6 +26,7 @@ studio/public/models/*.gtcrn
 studio/public/models/*.rerank
 studio/public/models/*.msam
 studio/public/models/*.mnet
+studio/public/models/*.oww
 studio/public/models/*.pocr
 studio/public/models/*.esr
 studio/public/models/*.rpose
