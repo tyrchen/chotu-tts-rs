@@ -210,19 +210,28 @@ impl GlossaTokenizer {
         }
     }
 
-    /// Parses a zero-dependency `vocab_16k.json` (legacy V1/V2) or `vocab_24k.json` (V3 Unigram
+    /// Parses a zero-dependency `vocab_16k.json` (legacy V1/V2) or `vocab_32k.json` (V3 Unigram
     /// with `"scores": [...]`) payload and constructs a [`GlossaTokenizer`].
     ///
     /// # Errors
     /// Returns a static error message if the JSON is missing `"pieces"`, has malformed array
     /// syntax, or contains an unterminated or invalidly escaped string literal.
+    #[cold]
+    #[inline(never)]
     pub fn from_vocab_json(json: &str, vocab_size: usize) -> Result<Self, &'static str> {
         let cap = vocab_size.saturating_sub(usize::from(special::VOCAB_BASE));
         let pieces = parse_vocab_pieces_json(json, cap)?;
         if let Some(scores) = parse_vocab_scores_json(json, pieces.len())? {
             Ok(Self::from_unigram(pieces, scores, vocab_size))
         } else {
-            Ok(Self::from_pieces(pieces, vocab_size))
+            #[cfg(target_arch = "wasm32")]
+            {
+                Ok(Self::from_unigram(pieces, Vec::new(), vocab_size))
+            }
+            #[cfg(not(target_arch = "wasm32"))]
+            {
+                Ok(Self::from_pieces(pieces, vocab_size))
+            }
         }
     }
 
@@ -254,9 +263,21 @@ impl GlossaTokenizer {
     /// `<NUM_0>`, `<PREV>`, etc.) into token IDs.
     #[must_use]
     pub fn encode(&self, text: &str) -> Vec<u16> {
-        if self.is_unigram() {
-            return self.encode_unigram(text);
+        #[cfg(target_arch = "wasm32")]
+        {
+            self.encode_unigram(text)
         }
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            if self.is_unigram() {
+                return self.encode_unigram(text);
+            }
+            self.encode_legacy_morph(text)
+        }
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    fn encode_legacy_morph(&self, text: &str) -> Vec<u16> {
         let mut ids = Vec::with_capacity(text.len() / 2 + 8);
         let bytes = text.as_bytes();
         let mut i = 0usize;
@@ -513,45 +534,59 @@ impl GlossaTokenizer {
                     flush_bytes(&mut byte_buf, &mut out);
                     out.push('|');
                 }
+                #[cfg(not(target_arch = "wasm32"))]
                 special::MORPH_CAP => {
                     flush_bytes(&mut byte_buf, &mut out);
                     pending_cap = true;
                 }
+                #[cfg(not(target_arch = "wasm32"))]
                 special::MORPH_PAST => {
                     flush_bytes(&mut byte_buf, &mut out);
                     out.push_str("ed");
                 }
+                #[cfg(not(target_arch = "wasm32"))]
                 special::MORPH_PLURAL => {
                     flush_bytes(&mut byte_buf, &mut out);
                     out.push('s');
                 }
+                #[cfg(not(target_arch = "wasm32"))]
                 special::MORPH_PROG => {
                     flush_bytes(&mut byte_buf, &mut out);
                     out.push_str("ing");
                 }
+                #[cfg(not(target_arch = "wasm32"))]
                 special::MORPH_COMP => {
                     flush_bytes(&mut byte_buf, &mut out);
                     out.push_str("er");
                 }
+                #[cfg(not(target_arch = "wasm32"))]
                 special::MORPH_SUPER => {
                     flush_bytes(&mut byte_buf, &mut out);
                     out.push_str("est");
                 }
+                #[cfg(not(target_arch = "wasm32"))]
                 special::MORPH_ADV => {
                     flush_bytes(&mut byte_buf, &mut out);
                     out.push_str("ly");
                 }
+                #[cfg(not(target_arch = "wasm32"))]
                 special::MORPH_NEG => {
                     flush_bytes(&mut byte_buf, &mut out);
                     out.push_str("un");
                 }
+                #[cfg(not(target_arch = "wasm32"))]
                 special::MORPH_NOM => {
                     flush_bytes(&mut byte_buf, &mut out);
                     out.push_str("tion");
                 }
+                #[cfg(not(target_arch = "wasm32"))]
                 special::MORPH_ADJ => {
                     flush_bytes(&mut byte_buf, &mut out);
                     out.push_str("able");
+                }
+                #[cfg(target_arch = "wasm32")]
+                special::MORPH_PAST..=special::MORPH_CAP => {
+                    flush_bytes(&mut byte_buf, &mut out);
                 }
                 x if (special::PLACEHOLDER_BASE..special::PLACEHOLDER_END).contains(&x) => {
                     flush_bytes(&mut byte_buf, &mut out);
@@ -580,9 +615,7 @@ impl GlossaTokenizer {
                         if pending_cap {
                             let mut chars = piece.chars();
                             if let Some(first) = chars.next() {
-                                for uc in first.to_uppercase() {
-                                    out.push(uc);
-                                }
+                                out.push(first.to_ascii_uppercase());
                                 out.push_str(chars.as_str());
                             }
                             pending_cap = false;
@@ -615,6 +648,7 @@ impl GlossaTokenizer {
         mask
     }
 
+    #[cfg(not(target_arch = "wasm32"))]
     fn encode_english_word(&self, word: &str, out: &mut Vec<u16>) {
         let first_upper = word.as_bytes().first().is_some_and(u8::is_ascii_uppercase);
         let rest_lower = word.as_bytes().iter().skip(1).all(u8::is_ascii_lowercase);
@@ -680,7 +714,9 @@ impl GlossaTokenizer {
         };
         let mut pos = 0usize;
         while pos < target_str.len() {
-            let sub = &target_str[pos..];
+            let Some(sub) = target_str.get(pos..) else {
+                break;
+            };
             if let Some((tok, consumed)) = self.longest_piece_match(sub) {
                 out.push(tok);
                 pos += consumed;
@@ -696,6 +732,7 @@ impl GlossaTokenizer {
         }
     }
 
+    #[cfg(not(target_arch = "wasm32"))]
     fn longest_piece_match(&self, text: &str) -> Option<(u16, usize)> {
         if self.sorted_index.is_empty() || text.is_empty() {
             return None;
@@ -788,7 +825,7 @@ fn parse_special_tag(s: &str) -> Option<(u16, usize)> {
     if close > 10 {
         return None;
     }
-    let inner = &s[1..close];
+    let inner = s.get(1..close)?;
     let (prefix, num_str) = inner.split_once('_')?;
     let slot: u8 = num_str.parse().ok()?;
     if u16::from(slot) >= special::SLOTS_PER_KIND {
@@ -843,7 +880,9 @@ fn parse_vocab_scores_json(json: &str, cap_hint: usize) -> Result<Option<Vec<f32
     let Some(start_arr) = find_json_array_start(json, "\"scores\"")? else {
         return Ok(None);
     };
-    let rest = &json[start_arr..];
+    let rest = json
+        .get(start_arr..)
+        .ok_or("unterminated \"scores\" array in vocab json")?;
     let bytes = rest.as_bytes();
     let mut i = 0usize;
 
@@ -871,9 +910,7 @@ fn parse_vocab_scores_json(json: &str, cap_hint: usize) -> Result<Option<Vec<f32
         let num_str = rest
             .get(start..i)
             .ok_or("invalid float token in \"scores\" array")?;
-        let v: f32 = num_str
-            .parse()
-            .map_err(|_| "invalid number in \"scores\" array")?;
+        let v = parse_ascii_f32(num_str).ok_or("invalid number in \"scores\" array")?;
         scores.push(v);
 
         while i < bytes.len() && bytes[i].is_ascii_whitespace() {
@@ -894,6 +931,101 @@ fn parse_vocab_scores_json(json: &str, cap_hint: usize) -> Result<Option<Vec<f32
     Ok(Some(scores))
 }
 
+/// Compact zero-table ASCII decimal float parser for Unigram log-prob JSON numbers
+/// (avoids pulling `core::num::dec2flt` + ~12 KB `POWERS_OF_FIVE_128` tables into WASM).
+fn parse_ascii_f32(s: &str) -> Option<f32> {
+    let bytes = s.as_bytes();
+    let len = bytes.len();
+    if len == 0 {
+        return None;
+    }
+    let mut i = 0usize;
+    let neg = match bytes[0] {
+        b'-' => {
+            i += 1;
+            true
+        }
+        b'+' => {
+            i += 1;
+            false
+        }
+        _ => false,
+    };
+    let mut mantissa = 0u64;
+    let mut digits = 0usize;
+    let mut frac_digits = 0i32;
+    let mut seen_dot = false;
+    while i < len {
+        let b = bytes[i];
+        if b.is_ascii_digit() {
+            digits += 1;
+            if mantissa < (u64::MAX / 10) {
+                mantissa = mantissa * 10 + u64::from(b - b'0');
+                if seen_dot {
+                    frac_digits += 1;
+                }
+            } else if !seen_dot {
+                frac_digits -= 1;
+            }
+            i += 1;
+        } else if b == b'.' && !seen_dot {
+            seen_dot = true;
+            i += 1;
+        } else {
+            break;
+        }
+    }
+    if digits == 0 {
+        return None;
+    }
+    let mut exp10 = -frac_digits;
+    if i < len && matches!(bytes[i], b'e' | b'E') {
+        i += 1;
+        if i >= len {
+            return None;
+        }
+        let exp_neg = match bytes[i] {
+            b'-' => {
+                i += 1;
+                true
+            }
+            b'+' => {
+                i += 1;
+                false
+            }
+            _ => false,
+        };
+        let mut exp_val = 0i32;
+        let mut exp_digits = 0usize;
+        while i < len && bytes[i].is_ascii_digit() {
+            exp_digits += 1;
+            exp_val = exp_val
+                .saturating_mul(10)
+                .saturating_add(i32::from(bytes[i] - b'0'));
+            i += 1;
+        }
+        if exp_digits == 0 {
+            return None;
+        }
+        exp10 += if exp_neg { -exp_val } else { exp_val };
+    }
+    if i != len {
+        return None;
+    }
+    let mut val = mantissa as f64;
+    if exp10 > 0 {
+        for _ in 0..exp10.min(308) {
+            val *= 10.0;
+        }
+    } else if exp10 < 0 {
+        for _ in 0..(-exp10).min(325) {
+            val *= 0.1;
+        }
+    }
+    let out = if neg { -(val as f32) } else { val as f32 };
+    out.is_finite().then_some(out)
+}
+
 fn push_u8(out: &mut String, v: u8) {
     if v >= 10 {
         out.push((b'0' + (v / 10)) as char);
@@ -905,7 +1037,9 @@ fn push_u8(out: &mut String, v: u8) {
 fn parse_vocab_pieces_json(json: &str, cap_hint: usize) -> Result<Vec<String>, &'static str> {
     let start_arr =
         find_json_array_start(json, "\"pieces\"")?.ok_or("missing \"pieces\" key in vocab json")?;
-    let rest = &json[start_arr..];
+    let rest = json
+        .get(start_arr..)
+        .ok_or("unterminated \"pieces\" array in vocab json")?;
     let bytes = rest.as_bytes();
     let mut i = 0usize;
 

@@ -13,9 +13,10 @@ use tensa_zoo_rt::simd::{
     scale_slice_f32, silu_inplace, squared_relu_inplace,
 };
 use tensa_zoo_rt::vision::{
-    ResizeMode, bilinear_resize_2d_f32, concat_channels_f32, global_avg_pool_2d_f32,
-    max_pool_2d_f32, se_channel_scale_2d_f32, simcc_argmax_1d_f32,
+    concat_channels_f32, global_avg_pool_2d_f32, max_pool_2d_f32, se_channel_scale_2d_f32,
+    simcc_argmax_1d_f32,
 };
+use tensa_zoo_rt::vision_io::{RgbaNorm, rgba_to_chw_bilinear_norm};
 
 pub use crate::keypoints::{COCO_KEYPOINTS, COCO_SKELETON, NUM_KEYPOINTS};
 
@@ -27,11 +28,6 @@ const FLAG_POS_ENC: u16 = 1 << 0;
 pub const INPUT_WIDTH: usize = 192;
 /// Default RTMPose-t input height in pixels (`256`).
 pub const INPUT_HEIGHT: usize = 256;
-
-/// ImageNet RGB channel means matching MMPose `PoseDataPreprocessor(bgr_to_rgb=True)`.
-const IMAGENET_MEAN: [f32; 3] = [123.675, 116.28, 103.53];
-/// Inverse ImageNet RGB channel standard deviations (`1.0 / std`).
-const IMAGENET_INV_STD: [f32; 3] = [1.0 / 58.395, 1.0 / 57.12, 1.0 / 57.375];
 
 /// ScaleNorm epsilon squared (`(1e-5)^2 = 1e-10`) so `sqrt(mean_sq + eps_sq) == max(rms, 1e-5)`.
 const SCALE_NORM_EPS_SQ: f32 = 1e-10;
@@ -744,7 +740,7 @@ fn apply_scale_norm(data: &mut [f32], num_tokens: usize, dim: usize, g: f32) {
 }
 
 /// Converts an RGBA `[H, W, 4]` image into an ImageNet-normalized RGB `[3, dst_h, dst_w]` CHW
-/// tensor via `tensa_zoo_rt::vision::bilinear_resize_2d_f32` (`ResizeMode::PytorchHalfPixel`).
+/// tensor via single-pass fused [`rgba_to_chw_bilinear_norm`].
 fn preprocess_rgba_to_chw(
     rgba: &[u8],
     src_w: usize,
@@ -752,43 +748,18 @@ fn preprocess_rgba_to_chw(
     dst_w: usize,
     dst_h: usize,
 ) -> Vec<f32> {
-    let src_hw = src_w * src_h;
-    let dst_hw = dst_w * dst_h;
-
-    let mut rgb_chw = vec![0.0f32; 3 * src_hw];
-    for i in 0..src_hw {
-        let p = i * 4;
-        rgb_chw[i] = f32::from(rgba[p]);
-        rgb_chw[src_hw + i] = f32::from(rgba[p + 1]);
-        rgb_chw[2 * src_hw + i] = f32::from(rgba[p + 2]);
-    }
-
-    let mut resized = if src_w == dst_w && src_h == dst_h {
-        rgb_chw
-    } else {
-        let mut dst = vec![0.0f32; 3 * dst_hw];
-        bilinear_resize_2d_f32(
-            &rgb_chw,
-            3,
-            src_h,
-            src_w,
-            dst_h,
-            dst_w,
-            ResizeMode::PytorchHalfPixel,
-            &mut dst,
-        );
-        dst
-    };
-
-    for ch in 0..3 {
-        let mean = IMAGENET_MEAN[ch];
-        let inv_std = IMAGENET_INV_STD[ch];
-        let plane = &mut resized[ch * dst_hw..(ch + 1) * dst_hw];
-        for v in plane.iter_mut() {
-            *v = (*v - mean) * inv_std;
-        }
-    }
-    resized
+    let mut out = vec![0.0f32; 3 * dst_w * dst_h];
+    rgba_to_chw_bilinear_norm(
+        rgba,
+        src_w,
+        src_h,
+        dst_w,
+        dst_h,
+        &RgbaNorm::IMAGENET,
+        true,
+        &mut out,
+    );
+    out
 }
 
 fn read_matrix(

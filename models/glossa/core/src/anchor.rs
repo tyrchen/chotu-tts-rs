@@ -30,7 +30,7 @@ pub fn should_passthrough_clause(clause: &str, direction: Direction) -> bool {
     }
 
     // Bare URL, file path, or snake_case identifier without spaces -> keep verbatim.
-    let has_ws = trimmed.chars().any(char::is_whitespace);
+    let has_ws = trimmed.chars().any(is_ws);
     if !has_ws
         && (trimmed.contains("://")
             || trimmed.contains('/')
@@ -48,7 +48,7 @@ pub fn should_passthrough_clause(clause: &str, direction: Direction) -> bool {
             latin += 1;
         } else if is_cjk_ideograph(ch) {
             cjk += 1;
-        } else if ch.is_alphabetic() {
+        } else if is_non_ascii_letter(ch) {
             other_alpha += 1;
         }
     }
@@ -63,11 +63,34 @@ pub fn should_passthrough_clause(clause: &str, direction: Direction) -> bool {
     }
 }
 
-const fn is_cjk_ideograph(ch: char) -> bool {
+pub(crate) const fn is_ws(ch: char) -> bool {
+    ch.is_ascii_whitespace() || matches!(ch, '\u{00A0}' | '\u{3000}')
+}
+
+pub(crate) const fn is_cjk_ideograph(ch: char) -> bool {
     let cp = ch as u32;
     matches!(
         cp,
         0x3400..=0x4DBF | 0x4E00..=0x9FFF | 0xF900..=0xFAFF | 0x20000..=0x2A6DF
+    )
+}
+
+/// Zero-table script range check for non-ASCII, non-CJK letters (Latin Extended, Greek,
+/// Cyrillic, Hebrew, Arabic, Indic, Thai, Hiragana/Katakana, Hangul) so `wasm32` avoids
+/// pulling in `core::unicode::unicode_data::alphabetic` (~15 KB `.rodata`).
+pub(crate) const fn is_non_ascii_letter(ch: char) -> bool {
+    let cp = ch as u32;
+    matches!(
+        cp,
+        0x00C0..=0x024F
+            | 0x0370..=0x052F
+            | 0x0590..=0x06FF
+            | 0x0900..=0x0DFF
+            | 0x0E00..=0x0E7F
+            | 0x1100..=0x11FF
+            | 0x1E00..=0x1FFF
+            | 0x3040..=0x30FF
+            | 0xAC00..=0xD7AF
     )
 }
 
@@ -456,10 +479,12 @@ pub fn split_inline_urls(clause: &str) -> Vec<(&str, bool)> {
         {
             parts.push((before, false));
         }
-        let after_scheme = &rest[pos..];
+        let Some(after_scheme) = rest.get(pos..) else {
+            break;
+        };
         let mut url_len = after_scheme.len();
         for (idx, ch) in after_scheme.char_indices() {
-            if ch.is_whitespace() || matches!(ch, '"' | '\'' | '<' | '>' | ']' | '}') {
+            if is_ws(ch) || matches!(ch, '"' | '\'' | '<' | '>' | ']' | '}') {
                 url_len = idx;
                 break;
             }
@@ -512,7 +537,7 @@ pub fn split_clauses(text: &str, max_words_per_clause: usize) -> Vec<String> {
             ')' | ']' | '）' | '】' => paren_depth = paren_depth.saturating_sub(1),
             _ => {}
         }
-        if ch.is_whitespace() {
+        if is_ws(ch) {
             in_word = false;
         } else if !in_word {
             in_word = true;
@@ -520,7 +545,7 @@ pub fn split_clauses(text: &str, max_words_per_clause: usize) -> Vec<String> {
         }
 
         let followed_by_space_or_end = next_ch.is_none_or(|c| {
-            c.is_whitespace() || matches!(c, '"' | '\'' | ')' | ']' | '”' | '’' | '）' | '》')
+            is_ws(c) || matches!(c, '"' | '\'' | ')' | ']' | '”' | '’' | '）' | '》')
         });
 
         let hard_break = match ch {
@@ -538,10 +563,7 @@ pub fn split_clauses(text: &str, max_words_per_clause: usize) -> Vec<String> {
                 _ => false,
             };
 
-        if hard_break
-            || soft_break
-            || (paren_depth == 0 && word_count >= max_w && ch.is_whitespace())
-        {
+        if hard_break || soft_break || (paren_depth == 0 && word_count >= max_w && is_ws(ch)) {
             let trimmed = current.trim();
             if !trimmed.is_empty() {
                 clauses.push(String::from(trimmed));
@@ -563,15 +585,12 @@ pub fn split_clauses(text: &str, max_words_per_clause: usize) -> Vec<String> {
 /// single-letter initial (`U.S.`, `Dr.`, `Jan.`, `e.g.`, `i.e.`, `Fig.`, `No.`) that
 /// must not trigger a sentence split.
 fn ends_with_abbreviation(s: &str) -> bool {
-    const ABBREVS: [&str; 30] = [
-        "mr.", "mrs.", "ms.", "dr.", "prof.", "sr.", "jr.", "st.", "vs.", "etc.", "e.g.", "i.e.",
-        "inc.", "ltd.", "corp.", "co.", "no.", "fig.", "vol.", "jan.", "feb.", "mar.", "apr.",
-        "aug.", "sept.", "oct.", "nov.", "dec.", "u.s.", "u.k.",
-    ];
+    const ABBREVS: &str = " mr. mrs. ms. dr. prof. sr. jr. st. vs. etc. e.g. i.e. inc. ltd. \
+corp. co. no. fig. vol. jan. feb. mar. apr. aug. sept. oct. nov. dec. u.s. u.k. ";
 
     let trimmed = s.trim_end();
     let last_tok = trimmed
-        .rsplit(char::is_whitespace)
+        .rsplit(is_ws)
         .next()
         .unwrap_or("")
         .trim_start_matches(['"', '\'', '(', '[']);
@@ -588,8 +607,15 @@ fn ends_with_abbreviation(s: &str) -> bool {
     {
         return true;
     }
-    let low = last_tok.to_ascii_lowercase();
-    ABBREVS.iter().any(|&a| low == a)
+    let lb = last_tok.as_bytes();
+    if lb.len() > 8 {
+        return false;
+    }
+    let mut low = [0u8; 8];
+    for (dst, &b) in low.iter_mut().zip(lb.iter()) {
+        *dst = b.to_ascii_lowercase();
+    }
+    core::str::from_utf8(&low[..lb.len()]).is_ok_and(|w| in_wordlist(ABBREVS, w))
 }
 
 /// Builds a bounded (`<= max_window_tokens`) Pass-2 encoder token sequence with Lookback + Lookahead.
@@ -661,11 +687,11 @@ fn apply_channel_a(text: &str, slots: &mut SlotTable) -> String {
     while i < bytes.len() {
         // 1. Backtick inline code span: `...`
         if bytes[i] == b'`'
-            && let Some(rel_end) = text[i + 1..].find('`')
+            && let Some(rel_end) = text.get(i + 1..).and_then(|s| s.find('`'))
             && rel_end > 0
             && rel_end <= 96
+            && let Some(full) = text.get(i..i + 1 + rel_end + 1)
         {
-            let full = &text[i..i + 1 + rel_end + 1];
             let tag = slots.alloc(PlaceholderKind::Code, String::from(full));
             out.push_str(&tag);
             i += rel_end + 2;
@@ -673,7 +699,9 @@ fn apply_channel_a(text: &str, slots: &mut SlotTable) -> String {
         }
 
         // 2. HTTP(S) URL token
-        if (text[i..].starts_with("https://") || text[i..].starts_with("http://"))
+        if text
+            .get(i..)
+            .is_some_and(|s| s.starts_with("https://") || s.starts_with("http://"))
             && (i == 0 || bytes[i - 1].is_ascii_whitespace() || bytes[i - 1] == b'(')
         {
             let start = i;
@@ -686,9 +714,10 @@ fn apply_channel_a(text: &str, slots: &mut SlotTable) -> String {
             while i > start && matches!(bytes[i - 1], b'.' | b'!' | b'?' | b':') {
                 i -= 1;
             }
-            let raw = &text[start..i];
-            let tag = slots.alloc(PlaceholderKind::Url, String::from(raw));
-            out.push_str(&tag);
+            if let Some(raw) = text.get(start..i) {
+                let tag = slots.alloc(PlaceholderKind::Url, String::from(raw));
+                out.push_str(&tag);
+            }
             continue;
         }
 
@@ -708,16 +737,22 @@ fn apply_channel_a(text: &str, slots: &mut SlotTable) -> String {
             while i > start && matches!(bytes[i - 1], b'.' | b',' | b'-') {
                 i -= 1;
             }
-            let raw = &text[start..i];
-            if !raw.is_empty() {
+            if let Some(raw) = text.get(start..i)
+                && !raw.is_empty()
+            {
                 let tag = slots.alloc(PlaceholderKind::Num, String::from(raw));
                 out.push_str(&tag);
                 continue;
             }
         }
 
-        let ch_len = text[i..].chars().next().map_or(1, char::len_utf8);
-        out.push_str(&text[i..i + ch_len]);
+        let ch_len = text
+            .get(i..)
+            .and_then(|s| s.chars().next())
+            .map_or(1, char::len_utf8);
+        if let Some(ch_s) = text.get(i..i + ch_len) {
+            out.push_str(ch_s);
+        }
         i += ch_len;
     }
     out
@@ -742,10 +777,11 @@ fn apply_channel_b(
     while i < bytes.len() {
         // Keep Channel-A tags `<NUM_0>` intact as non-matchable separators.
         if bytes[i] == b'<'
-            && let Some(end) = text[i..].find('>')
+            && let Some(end) = text.get(i..).and_then(|s| s.find('>'))
             && end <= 10
+            && let Some(tag) = text.get(i..i + end + 1)
         {
-            parts.push((&text[i..i + end + 1], false));
+            parts.push((tag, false));
             i += end + 1;
             continue;
         }
@@ -759,12 +795,19 @@ fn apply_channel_b(
                 i -= 1;
             }
             let eligible = !is_identifier_glued(bytes, start, i);
-            parts.push((&text[start..i], eligible));
+            if let Some(w) = text.get(start..i) {
+                parts.push((w, eligible));
+            }
         } else {
             let start = i;
-            let ch_len = text[i..].chars().next().map_or(1, char::len_utf8);
+            let ch_len = text
+                .get(i..)
+                .and_then(|s| s.chars().next())
+                .map_or(1, char::len_utf8);
             i += ch_len;
-            parts.push((&text[start..i], false));
+            if let Some(seg) = text.get(start..i) {
+                parts.push((seg, false));
+            }
         }
     }
 
@@ -932,8 +975,10 @@ fn split_ascii_words(text: &str) -> Vec<&str> {
             while i > start && bytes[i - 1] == b'-' {
                 i -= 1;
             }
-            if !is_identifier_glued(bytes, start, i) {
-                words.push(&text[start..i]);
+            if !is_identifier_glued(bytes, start, i)
+                && let Some(w) = text.get(start..i)
+            {
+                words.push(w);
             }
         } else {
             i += 1;
@@ -1042,7 +1087,9 @@ fn detect_unseen_proper_nouns(
             while i < bytes.len() && bytes[i].is_ascii_alphanumeric() {
                 i += 1;
             }
-            let word = &document[start..i];
+            let Some(word) = document.get(start..i) else {
+                continue;
+            };
             let glued = is_identifier_glued(bytes, start, i);
             let is_mid_sentence = !at_sentence_start;
             at_sentence_start = false;
@@ -1111,13 +1158,16 @@ fn detect_unseen_proper_nouns(
             }
         } else {
             prev_camel_brand = None;
-            let ch = document[i..].chars().next().unwrap_or(' ');
+            let ch = document
+                .get(i..)
+                .and_then(|s| s.chars().next())
+                .unwrap_or(' ');
             match ch {
                 '"' => in_double_quotes = !in_double_quotes,
                 '“' => in_double_quotes = true,
                 '”' => in_double_quotes = false,
                 '.' | '!' | '?' | '\n' => at_sentence_start = true,
-                c if !c.is_whitespace() && !matches!(c, '\'' | '(' | '[') => {
+                c if !is_ws(c) && !matches!(c, '\'' | '(' | '[') => {
                     at_sentence_start = false;
                 }
                 _ => {}

@@ -45,6 +45,24 @@ export {
   type TiledRunOptions,
 } from "./tile-pool";
 export {
+  GPU_BUFFER_USAGE,
+  GPU_COPY_DST,
+  GPU_COPY_SRC,
+  GPU_MAP_READ,
+  GPU_STORAGE,
+  GPU_UNIFORM,
+  WebGpuRunner,
+  acquireWebGpuDevice,
+  alignGpuBufferSize,
+  type WebGpuAdapterOptions,
+  type WebGpuBufferLike,
+  type WebGpuBufferOptions,
+  type WebGpuCommandEncoderLike,
+  type WebGpuComputePassEncoderLike,
+  type WebGpuComputePipelineLike,
+  type WebGpuDeviceLike,
+} from "./webgpu-runner";
+export {
   ALL_WGSL_SHADERS,
   WGSL_BILINEAR_RESIZE,
   WGSL_CONCAT_CH,
@@ -67,8 +85,6 @@ export {
   type EsrgPrecision,
   type ParsedEsrgConvLayer,
   type ParsedEsrgWeights,
-  type WebGpuBufferLike,
-  type WebGpuDeviceLike,
 } from "./webgpu-realesrgan";
 export {
   ShardedWasmExecutor,

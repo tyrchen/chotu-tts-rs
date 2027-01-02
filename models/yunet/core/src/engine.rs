@@ -14,9 +14,8 @@ use tensa_zoo_rt::BinaryReader;
 use tensa_zoo_rt::conv::{Conv2dParams, conv2d_f32_fused};
 use tensa_zoo_rt::math::{exp_fast, sigmoid};
 use tensa_zoo_rt::simd::{EpilogueAct, add_slice_f32};
-use tensa_zoo_rt::vision::{
-    Box2d, ResizeMode, bilinear_resize_2d_f32, max_pool_2d_f32, nearest_resize_2d_f32, nms_boxes,
-};
+use tensa_zoo_rt::vision::{Box2d, max_pool_2d_f32, nearest_resize_2d_f32, nms_boxes};
+use tensa_zoo_rt::vision_io::{RgbaNorm, rgba_to_chw_bilinear_norm_strided};
 
 const MAGIC: &[u8; 4] = b"YNET";
 const FORMAT_VERSION: u16 = 1;
@@ -570,58 +569,31 @@ fn preprocess_rgba_to_bgr_padded(
     src_h: usize,
     max_side: usize,
 ) -> (Vec<f32>, usize, usize, f32, f32) {
-    let src_hw = src_w * src_h;
-    let mut bgr_src = vec![0.0f32; 3 * src_hw];
-    for i in 0..src_hw {
-        let p = i * 4;
-        bgr_src[i] = f32::from(rgba[p + 2]); // B
-        bgr_src[src_hw + i] = f32::from(rgba[p + 1]); // G
-        bgr_src[2 * src_hw + i] = f32::from(rgba[p]); // R
-    }
-
-    let (work, dst_w, dst_h, scale_x, scale_y) =
-        if max_side > 0 && (src_w > max_side || src_h > max_side) {
-            let scale = (max_side as f32) / (src_w.max(src_h) as f32);
-            let dw = ((src_w as f32 * scale).round() as usize).clamp(1, max_side);
-            let dh = ((src_h as f32 * scale).round() as usize).clamp(1, max_side);
-            let mut resized = vec![0.0f32; 3 * dw * dh];
-            bilinear_resize_2d_f32(
-                &bgr_src,
-                3,
-                src_h,
-                src_w,
-                dh,
-                dw,
-                ResizeMode::HalfPixel,
-                &mut resized,
-            );
-            (
-                resized,
-                dw,
-                dh,
-                dw as f32 / src_w as f32,
-                dh as f32 / src_h as f32,
-            )
-        } else {
-            (bgr_src, src_w, src_h, 1.0f32, 1.0f32)
-        };
+    let (dst_w, dst_h, scale_x, scale_y) = if max_side > 0 && (src_w > max_side || src_h > max_side)
+    {
+        let scale = (max_side as f32) / (src_w.max(src_h) as f32);
+        let dw = ((src_w as f32 * scale).round() as usize).clamp(1, max_side);
+        let dh = ((src_h as f32 * scale).round() as usize).clamp(1, max_side);
+        (dw, dh, dw as f32 / src_w as f32, dh as f32 / src_h as f32)
+    } else {
+        (src_w, src_h, 1.0f32, 1.0f32)
+    };
 
     let pad_w = dst_w.div_ceil(PAD_DIVISOR) * PAD_DIVISOR;
     let pad_h = dst_h.div_ceil(PAD_DIVISOR) * PAD_DIVISOR;
-    if pad_w == dst_w && pad_h == dst_h {
-        return (work, pad_h, pad_w, scale_x, scale_y);
-    }
-
-    let in_hw = dst_h * dst_w;
-    let out_hw = pad_h * pad_w;
-    let mut padded = vec![0.0f32; 3 * out_hw];
-    for c in 0..3 {
-        let s_ch = &work[c * in_hw..(c + 1) * in_hw];
-        let d_ch = &mut padded[c * out_hw..(c + 1) * out_hw];
-        for y in 0..dst_h {
-            d_ch[y * pad_w..y * pad_w + dst_w].copy_from_slice(&s_ch[y * dst_w..(y + 1) * dst_w]);
-        }
-    }
+    let mut padded = vec![0.0f32; 3 * pad_h * pad_w];
+    rgba_to_chw_bilinear_norm_strided(
+        rgba,
+        src_w,
+        src_h,
+        dst_w,
+        dst_h,
+        pad_w,
+        pad_h,
+        &RgbaNorm::BGR_255,
+        true,
+        &mut padded,
+    );
     (padded, pad_h, pad_w, scale_x, scale_y)
 }
 

@@ -249,6 +249,9 @@ impl fmt::Display for WeightsError {
 #[derive(Debug, Clone)]
 pub enum WeightMatrix {
     /// Lossless row-major `f32` matrix `[rows, cols]`.
+    /// On `wasm32`, FP32 `.glm` matrices are quantized into `I8` on load so WASM inference
+    /// executes exclusively through branchless INT8 SIMD128 kernels.
+    #[cfg(not(target_arch = "wasm32"))]
     F32 {
         /// Row-major `f32` elements (`len == rows * cols`).
         data: Vec<f32>,
@@ -272,6 +275,9 @@ pub enum WeightMatrix {
     /// Zero-shuffle split-half Q4_G64 matrix `[rows, cols]` (`cols % 64 == 0`).
     /// Stored on disk as 32 nibble bytes + 1 IEEE-754 `f16` scale per 64-element group
     /// (4.25 bits/param); scales are pre-expanded to `f32` once at load time for branchless SIMD.
+    /// On `wasm32`, GLM2 `Q4_G64` matrices are unpacked directly into `I8` during load so
+    /// 4-bit inference kernels are omitted from the WASM binary.
+    #[cfg(not(target_arch = "wasm32"))]
     Q4G64 {
         /// Packed split-half nibbles (`len == rows * (cols / 2)`).
         data: Vec<u8>,
@@ -286,6 +292,7 @@ pub enum WeightMatrix {
 
 impl WeightMatrix {
     /// Wraps an existing row-major `Vec<f32>` as a lossless `F32` matrix.
+    #[cfg(not(target_arch = "wasm32"))]
     #[must_use]
     pub const fn from_f32(data: Vec<f32>, rows: usize, cols: usize) -> Self {
         Self::F32 { data, rows, cols }
@@ -312,6 +319,7 @@ impl WeightMatrix {
 
     /// Quantizes a row-major `f32` matrix `[rows, cols]` into split-half `Q4G64`.
     /// Transparently falls back to `I8` when `cols == 0` or `cols % 64 != 0`.
+    #[cfg(not(target_arch = "wasm32"))]
     #[must_use]
     pub fn quantize_q4_g64_from_f32(data: &[f32], rows: usize, cols: usize) -> Self {
         if cols == 0 || !cols.is_multiple_of(Q4_GROUP_SIZE) {
@@ -337,7 +345,9 @@ impl WeightMatrix {
     #[must_use]
     pub const fn rows(&self) -> usize {
         match self {
-            Self::F32 { rows, .. } | Self::I8 { rows, .. } | Self::Q4G64 { rows, .. } => *rows,
+            Self::I8 { rows, .. } => *rows,
+            #[cfg(not(target_arch = "wasm32"))]
+            Self::F32 { rows, .. } | Self::Q4G64 { rows, .. } => *rows,
         }
     }
 
@@ -345,7 +355,9 @@ impl WeightMatrix {
     #[must_use]
     pub const fn cols(&self) -> usize {
         match self {
-            Self::F32 { cols, .. } | Self::I8 { cols, .. } | Self::Q4G64 { cols, .. } => *cols,
+            Self::I8 { cols, .. } => *cols,
+            #[cfg(not(target_arch = "wasm32"))]
+            Self::F32 { cols, .. } | Self::Q4G64 { cols, .. } => *cols,
         }
     }
 
@@ -358,23 +370,39 @@ impl WeightMatrix {
     /// Returns `true` if stored as compact Q4_G64.
     #[must_use]
     pub const fn is_q4(&self) -> bool {
-        matches!(self, Self::Q4G64 { .. })
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            matches!(self, Self::Q4G64 { .. })
+        }
+        #[cfg(target_arch = "wasm32")]
+        {
+            false
+        }
     }
 
     /// Returns `true` when multiplying this matrix expects pre-quantized INT8 activations (`I8` or `Q4G64`).
     #[must_use]
     pub const fn needs_i8_input(&self) -> bool {
-        matches!(self, Self::I8 { .. } | Self::Q4G64 { .. })
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            matches!(self, Self::I8 { .. } | Self::Q4G64 { .. })
+        }
+        #[cfg(target_arch = "wasm32")]
+        {
+            true
+        }
     }
 
     /// Heap bytes occupied by this matrix's storage buffers.
     #[must_use]
     pub fn memory_bytes(&self) -> usize {
         match self {
-            Self::F32 { data, .. } => data.len() * core::mem::size_of::<f32>(),
             Self::I8 { data, scales, .. } => {
                 data.len() * core::mem::size_of::<i8>() + scales.len() * core::mem::size_of::<f32>()
             }
+            #[cfg(not(target_arch = "wasm32"))]
+            Self::F32 { data, .. } => data.len() * core::mem::size_of::<f32>(),
+            #[cfg(not(target_arch = "wasm32"))]
             Self::Q4G64 { data, scales, .. } => {
                 data.len() + scales.len() * core::mem::size_of::<f32>()
             }
@@ -385,76 +413,34 @@ impl WeightMatrix {
     /// per-group LUT so compact 4-bit `.glm` downloads execute on the fastest `I8` SIMD kernels
     /// with zero nibble-unpack or per-group scale overhead during inference.
     pub fn unpack_q4_to_i8(&mut self) {
-        let Self::Q4G64 {
-            data,
-            scales,
-            rows,
-            cols,
-        } = self
-        else {
-            return;
-        };
-        let rows = *rows;
-        let cols = *cols;
-        let row_bytes = cols / 2;
-        let groups = cols / Q4_GROUP_SIZE;
-        let mut q_data = alloc::vec![0i8; rows * cols];
-        let mut row_scales = Vec::with_capacity(rows);
-
-        for r in 0..rows {
-            let s_row = &scales[r * groups..(r + 1) * groups];
-            let mut max_scale = 0.0f32;
-            for &s in s_row {
-                if s > max_scale {
-                    max_scale = s;
-                }
-            }
-            // Exact upper bound on `|w|` in this row: Q4 values lie in `[-8, +7] * scale`.
-            let row_max = max_scale * 8.0;
-            if row_max <= 1e-12 {
-                row_scales.push(1.0);
-                continue;
-            }
-            let row_scale = row_max / 127.0;
-            let inv_row_scale = 127.0 / row_max;
-            row_scales.push(row_scale);
-
-            let w_row = &data[r * row_bytes..(r + 1) * row_bytes];
-            let dst_row = &mut q_data[r * cols..(r + 1) * cols];
-            for g in 0..groups {
-                let ratio = s_row[g] * inv_row_scale;
-                let mut lut = [0i8; 16];
-                for (q, slot) in lut.iter_mut().enumerate() {
-                    let v = ((q as i8 - 8) as f32 * ratio)
-                        .round_ties_even()
-                        .clamp(-127.0, 127.0);
-                    *slot = v as i8;
-                }
-                let wb = &w_row[g * 32..(g + 1) * 32];
-                let base = g * 64;
-                for k in 0..16 {
-                    let b0 = wb[k];
-                    let b1 = wb[16 + k];
-                    dst_row[base + k] = lut[(b0 & 0x0F) as usize];
-                    dst_row[base + 16 + k] = lut[(b0 >> 4) as usize];
-                    dst_row[base + 32 + k] = lut[(b1 & 0x0F) as usize];
-                    dst_row[base + 48 + k] = lut[(b1 >> 4) as usize];
-                }
-            }
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            let Self::Q4G64 {
+                data,
+                scales,
+                rows,
+                cols,
+            } = self
+            else {
+                return;
+            };
+            let rows = *rows;
+            let cols = *cols;
+            let (q_data, row_scales) = unpack_q4_buffers_to_i8(data, scales, rows, cols);
+            *self = Self::I8 {
+                data: q_data,
+                scales: row_scales,
+                rows,
+                cols,
+            };
         }
-
-        *self = Self::I8 {
-            data: q_data,
-            scales: row_scales,
-            rows,
-            cols,
-        };
     }
 
     /// Produces a transposed matrix `[cols, rows]`, preserving quantization family where valid.
     #[must_use]
     pub fn transpose(&self) -> Self {
         match self {
+            #[cfg(not(target_arch = "wasm32"))]
             Self::F32 { data, rows, cols } => {
                 let mut out = alloc::vec![0.0f32; rows * cols];
                 for r in 0..*rows {
@@ -484,6 +470,7 @@ impl WeightMatrix {
                 }
                 Self::quantize_from_f32(&tmp, *cols, *rows)
             }
+            #[cfg(not(target_arch = "wasm32"))]
             Self::Q4G64 {
                 data,
                 scales,
@@ -509,6 +496,61 @@ impl WeightMatrix {
             }
         }
     }
+}
+
+fn unpack_q4_buffers_to_i8(
+    data: &[u8],
+    scales: &[f32],
+    rows: usize,
+    cols: usize,
+) -> (Vec<i8>, Vec<f32>) {
+    let row_bytes = cols / 2;
+    let groups = cols / Q4_GROUP_SIZE;
+    let mut q_data = alloc::vec![0i8; rows * cols];
+    let mut row_scales = Vec::with_capacity(rows);
+
+    for r in 0..rows {
+        let s_row = &scales[r * groups..(r + 1) * groups];
+        let mut max_scale = 0.0f32;
+        for &s in s_row {
+            if s > max_scale {
+                max_scale = s;
+            }
+        }
+        // Exact upper bound on `|w|` in this row: Q4 values lie in `[-8, +7] * scale`.
+        let row_max = max_scale * 8.0;
+        if row_max <= 1e-12 {
+            row_scales.push(1.0);
+            continue;
+        }
+        let row_scale = row_max / 127.0;
+        let inv_row_scale = 127.0 / row_max;
+        row_scales.push(row_scale);
+
+        let w_row = &data[r * row_bytes..(r + 1) * row_bytes];
+        let dst_row = &mut q_data[r * cols..(r + 1) * cols];
+        for g in 0..groups {
+            let ratio = s_row[g] * inv_row_scale;
+            let mut lut = [0i8; 16];
+            for (q, slot) in lut.iter_mut().enumerate() {
+                let v = ((q as i8 - 8) as f32 * ratio)
+                    .round_ties_even()
+                    .clamp(-127.0, 127.0);
+                *slot = v as i8;
+            }
+            let wb = &w_row[g * 32..(g + 1) * 32];
+            let base = g * 64;
+            for k in 0..16 {
+                let b0 = wb[k];
+                let b1 = wb[16 + k];
+                dst_row[base + k] = lut[(b0 & 0x0F) as usize];
+                dst_row[base + 16 + k] = lut[(b0 >> 4) as usize];
+                dst_row[base + 32 + k] = lut[(b1 & 0x0F) as usize];
+                dst_row[base + 48 + k] = lut[(b1 >> 4) as usize];
+            }
+        }
+    }
+    (q_data, row_scales)
 }
 
 /// Compact inference weights of one physical encoder Transformer layer.
@@ -626,6 +668,8 @@ pub struct PackedGlossaWeights {
 impl PackedGlossaWeights {
     /// Loads a `.glm` v1 or v2 binary buffer directly into compact `PackedGlossaWeights`.
     /// Keeps INT8 and Q4_G64 matrices resident without ever allocating a 4x FP32 mirror.
+    #[cold]
+    #[inline(never)]
     pub fn from_glm_bytes(bytes: &[u8]) -> Result<Self, WeightsError> {
         let (config, fmt, payload) = parse_glm_header(bytes)?;
         let d = config.d_model;
@@ -685,9 +729,8 @@ impl PackedGlossaWeights {
         };
 
         if matches!(fmt, GlmFormat::V2) && cur != payload.len() {
-            return Err(WeightsError::ShapeMismatch(alloc::format!(
-                "glm2 trailing payload bytes: read {cur}, len {}",
-                payload.len()
+            return Err(WeightsError::ShapeMismatch(String::from(
+                "glm2 trailing payload bytes",
             )));
         }
 
@@ -710,6 +753,7 @@ impl PackedGlossaWeights {
 
     /// Converts an in-memory FP32 `GlossaWeights` into `PackedGlossaWeights` with zero copies
     /// of the 2D `Vec<f32>` weight buffers.
+    #[cfg(not(target_arch = "wasm32"))]
     #[must_use]
     pub fn from_f32_weights(w: GlossaWeights) -> Self {
         let cfg = w.config;
@@ -877,6 +921,7 @@ impl PackedGlossaWeights {
 }
 
 /// Weights of one physical encoder Transformer layer.
+#[cfg(not(target_arch = "wasm32"))]
 #[derive(Debug, Clone)]
 pub struct EncoderLayerWeights {
     /// Pre-attention RMSNorm `[d]`.
@@ -896,6 +941,7 @@ pub struct EncoderLayerWeights {
 }
 
 /// Weights of one shallow Pointer-SSRU decoder layer.
+#[cfg(not(target_arch = "wasm32"))]
 #[derive(Debug, Clone)]
 pub struct DecoderLayerWeights {
     /// Pre-SSRU RMSNorm `[d]`.
@@ -927,6 +973,7 @@ pub struct DecoderLayerWeights {
 }
 
 /// Full in-memory `f32` model weights for `GlossaEngine`.
+#[cfg(not(target_arch = "wasm32"))]
 #[derive(Debug, Clone)]
 pub struct GlossaWeights {
     /// Architecture configuration.
@@ -955,6 +1002,7 @@ pub struct GlossaWeights {
     pub copy_gate_b: f32,
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 impl GlossaWeights {
     /// Creates deterministic pseudo-random weights for unit tests, benchmarks, and smoke checks.
     #[must_use]
@@ -1292,9 +1340,8 @@ impl GlossaWeights {
         };
 
         if matches!(fmt, GlmFormat::V2) && cur != payload.len() {
-            return Err(WeightsError::ShapeMismatch(alloc::format!(
-                "glm2 trailing payload bytes: read {cur}, len {}",
-                payload.len()
+            return Err(WeightsError::ShapeMismatch(String::from(
+                "glm2 trailing payload bytes",
             )));
         }
 
@@ -1426,6 +1473,7 @@ pub fn quantize_row_i8(row: &[f32]) -> (f32, Vec<i8>) {
 /// Quantizes one row (`row.len() % 64 == 0`) into zero-shuffle split-half Q4_G64 nibbles
 /// (`data_out` appended with `cols / 2` bytes) and `f16` group scales (`scales_out` appended
 /// with `cols / 64` `u16` values).
+#[cfg(not(target_arch = "wasm32"))]
 pub fn quantize_row_q4_g64_into(row: &[f32], data_out: &mut Vec<u8>, scales_out: &mut Vec<u16>) {
     let groups = row.len() / Q4_GROUP_SIZE;
     for g in 0..groups {
@@ -1466,12 +1514,14 @@ pub fn quantize_row_q4_g64_into(row: &[f32], data_out: &mut Vec<u8>, scales_out:
     }
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 fn write_vec_f32(out: &mut Vec<u8>, data: &[f32]) {
     for &v in data {
         out.extend_from_slice(&v.to_le_bytes());
     }
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 fn write_matrix(out: &mut Vec<u8>, data: &[f32], rows: usize, cols: usize, quant_i8: bool) {
     if !quant_i8 {
         write_vec_f32(out, data);
@@ -1487,6 +1537,7 @@ fn write_matrix(out: &mut Vec<u8>, data: &[f32], rows: usize, cols: usize, quant
     }
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 fn write_matrix_v2(out: &mut Vec<u8>, data: &[f32], rows: usize, cols: usize, want_q4: bool) {
     if want_q4 && cols > 0 && cols.is_multiple_of(Q4_GROUP_SIZE) {
         out.push(MAT_TAG_Q4_G64);
@@ -1543,8 +1594,8 @@ fn read_weight_matrix_q4(
     cols: usize,
 ) -> Result<WeightMatrix, WeightsError> {
     if cols == 0 || !cols.is_multiple_of(Q4_GROUP_SIZE) {
-        return Err(WeightsError::ShapeMismatch(alloc::format!(
-            "Q4_G64 requires cols % {Q4_GROUP_SIZE} == 0, got {cols}"
+        return Err(WeightsError::ShapeMismatch(String::from(
+            "Q4_G64 requires cols % 64 == 0",
         )));
     }
     let groups = cols / Q4_GROUP_SIZE;
@@ -1554,20 +1605,31 @@ fn read_weight_matrix_q4(
     let scales = rd
         .vec_f16_as_f32(num_scales)
         .map_err(|_| WeightsError::Truncated)?;
-    let data = rd
-        .take(data_bytes)
-        .map_err(|_| WeightsError::Truncated)?
-        .to_vec();
+    let raw_data = rd.take(data_bytes).map_err(|_| WeightsError::Truncated)?;
     *cur += rd.position();
 
-    Ok(WeightMatrix::Q4G64 {
-        data,
-        scales,
-        rows,
-        cols,
-    })
+    #[cfg(target_arch = "wasm32")]
+    {
+        let (q_data, row_scales) = unpack_q4_buffers_to_i8(raw_data, &scales, rows, cols);
+        Ok(WeightMatrix::I8 {
+            data: q_data,
+            scales: row_scales,
+            rows,
+            cols,
+        })
+    }
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        Ok(WeightMatrix::Q4G64 {
+            data: raw_data.to_vec(),
+            scales,
+            rows,
+            cols,
+        })
+    }
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 fn read_matrix_fmt(
     buf: &[u8],
     cur: &mut usize,
@@ -1616,7 +1678,14 @@ fn read_weight_matrix(
 ) -> Result<WeightMatrix, WeightsError> {
     if !quant_i8 {
         let data = read_vec_f32(buf, cur, rows * cols)?;
-        return Ok(WeightMatrix::F32 { data, rows, cols });
+        #[cfg(target_arch = "wasm32")]
+        {
+            return Ok(WeightMatrix::quantize_from_f32(&data, rows, cols));
+        }
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            return Ok(WeightMatrix::F32 { data, rows, cols });
+        }
     }
     let row_stride = 4 + cols;
     let total_bytes = rows
@@ -1648,6 +1717,7 @@ fn read_weight_matrix(
     })
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 fn read_matrix(
     buf: &[u8],
     cur: &mut usize,
@@ -1677,7 +1747,9 @@ fn read_u32(bytes: &[u8], off: usize) -> Result<u32, WeightsError> {
     Ok(u32::from_le_bytes([s[0], s[1], s[2], s[3]]))
 }
 
-/// Pure-Rust IEEE CRC32 using compile-time slicing-by-4 tables (4 KB ROM, ~8x faster than nibble).
+/// Pure-Rust IEEE CRC32: 1 KB single table on `wasm32` (keeps binary compact),
+/// 4 KB slicing-by-4 table on native.
+#[cfg(not(target_arch = "wasm32"))]
 const CRC32_TABLES: [[u32; 256]; 4] = {
     let mut t = [[0u32; 256]; 4];
     let mut i = 0usize;
@@ -1708,24 +1780,56 @@ const CRC32_TABLES: [[u32; 256]; 4] = {
     t
 };
 
+#[cfg(target_arch = "wasm32")]
+const CRC32_TABLE: [u32; 256] = {
+    let mut t = [0u32; 256];
+    let mut i = 0usize;
+    while i < 256 {
+        let mut c = i as u32;
+        let mut k = 0;
+        while k < 8 {
+            c = if (c & 1) != 0 {
+                0xedb8_8320 ^ (c >> 1)
+            } else {
+                c >> 1
+            };
+            k += 1;
+        }
+        t[i] = c;
+        i += 1;
+    }
+    t
+};
+
 fn crc32_ieee(data: &[u8]) -> u32 {
     let mut crc = 0xffff_ffffu32;
-    let (chunks, rem) = data.as_chunks::<4>();
-    for &c in chunks {
-        let w = u32::from_le_bytes(c) ^ crc;
-        crc = CRC32_TABLES[3][(w & 0xff) as usize]
-            ^ CRC32_TABLES[2][((w >> 8) & 0xff) as usize]
-            ^ CRC32_TABLES[1][((w >> 16) & 0xff) as usize]
-            ^ CRC32_TABLES[0][(w >> 24) as usize];
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        let (chunks, rem) = data.as_chunks::<4>();
+        for &c in chunks {
+            let w = u32::from_le_bytes(c) ^ crc;
+            crc = CRC32_TABLES[3][(w & 0xff) as usize]
+                ^ CRC32_TABLES[2][((w >> 8) & 0xff) as usize]
+                ^ CRC32_TABLES[1][((w >> 16) & 0xff) as usize]
+                ^ CRC32_TABLES[0][(w >> 24) as usize];
+        }
+        for &b in rem {
+            crc = (crc >> 8) ^ CRC32_TABLES[0][((crc ^ u32::from(b)) & 0xff) as usize];
+        }
     }
-    for &b in rem {
-        crc = (crc >> 8) ^ CRC32_TABLES[0][((crc ^ u32::from(b)) & 0xff) as usize];
+    #[cfg(target_arch = "wasm32")]
+    {
+        for &b in data {
+            crc = (crc >> 8) ^ CRC32_TABLE[((crc ^ u32::from(b)) & 0xff) as usize];
+        }
     }
     !crc
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 struct SplitMix64(u64);
 
+#[cfg(not(target_arch = "wasm32"))]
 impl SplitMix64 {
     fn next_u64(&mut self) -> u64 {
         self.0 = self.0.wrapping_add(0x9e37_79b9_7f4a_7c15);

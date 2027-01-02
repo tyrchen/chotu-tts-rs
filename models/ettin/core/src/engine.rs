@@ -7,11 +7,9 @@
 
 use tensa_zoo_rt::BinaryReader;
 use tensa_zoo_rt::attn::{MhaSdpaParams, RopeMode, rope_inplace_f32, sdpa_mha_windowed_f32};
-use tensa_zoo_rt::nn::{Q4Linear, prepare_q4_batch_activations_i8, push_json_escaped};
+use tensa_zoo_rt::nn::{QuantLinear, push_json_escaped};
 use tensa_zoo_rt::norm::layer_norm_inplace;
-use tensa_zoo_rt::quant::{
-    QuantizedActivationsI8, dequant_row_q8, linear_q8_per_channel_batch_with_scratch,
-};
+use tensa_zoo_rt::quant::QuantizedActivationsI8;
 use tensa_zoo_rt::simd::{
     add_slice_f32, dot_f32, geglu_f32, gelu_exact_inplace, l2_normalize_inplace, softmax_inplace,
 };
@@ -37,137 +35,30 @@ pub struct MaskPrediction {
     pub filled: String,
 }
 
-#[derive(Debug, Clone)]
-enum QuantMatrix {
-    Int8 {
-        rows: usize,
-        cols: usize,
-        scales: Vec<f32>,
-        data: Vec<i8>,
-    },
-    Q4(Q4Linear),
-}
-
-impl QuantMatrix {
-    fn from_reader(
-        r: &mut BinaryReader<'_>,
-        rows: usize,
-        cols: usize,
-    ) -> Result<Self, &'static str> {
-        let tag = r.u8()?;
-        match tag {
-            MATRIX_INT8 => {
-                let scales = r.vec_f16_as_f32(rows)?;
-                let len = rows
-                    .checked_mul(cols)
-                    .ok_or("etin: int8 matrix length overflow")?;
-                let raw = r.take(len)?;
-                let data: Vec<i8> = raw.iter().map(|&b| b as i8).collect();
-                Ok(Self::Int8 {
-                    rows,
-                    cols,
-                    scales,
-                    data,
-                })
-            }
-            MATRIX_Q4_GROUP64 => Ok(Self::Q4(Q4Linear::from_reader(
-                r,
-                rows,
-                cols,
-                Q4_GROUP_SIZE,
-                false,
-            )?)),
-            _ => Err("etin: unknown matrix quantization tag"),
-        }
-    }
-
-    #[inline]
-    const fn is_q4(&self) -> bool {
-        matches!(self, Self::Q4(_))
-    }
-
-    #[inline]
-    fn dequant_row_into(&self, row: usize, dst: &mut [f32]) {
-        match self {
-            Self::Int8 {
-                cols, scales, data, ..
-            } => {
-                dequant_row_q8(&data[row * *cols..(row + 1) * *cols], scales[row], dst);
-            }
-            Self::Q4(q4) => q4.dequant_row(row, dst),
-        }
-    }
-
-    #[inline]
-    fn linear_vec(&self, x: &[f32], bias: Option<&[f32]>, out: &mut [f32], scratch: &mut Vec<f32>) {
-        match self {
-            Self::Q4(q4) => q4.linear_vec(x, bias, out),
-            Self::Int8 {
-                rows,
-                cols,
-                scales,
-                data,
-            } => {
-                linear_q8_per_channel_batch_with_scratch(
-                    x, *cols, 1, *cols, data, scales, *rows, bias, out, false, scratch,
-                );
-            }
-        }
-    }
-
-    #[inline]
-    fn linear_batch(&self, x: &[f32], seq_len: usize, out: &mut [f32], scratch: &mut Vec<f32>) {
-        match self {
-            Self::Int8 {
-                rows,
-                cols,
-                scales,
-                data,
-            } => {
-                linear_q8_per_channel_batch_with_scratch(
-                    x, *cols, seq_len, *cols, data, scales, *rows, None, out, false, scratch,
-                );
-            }
-            Self::Q4(q4) => q4.linear_batch(x, seq_len, None, out, scratch),
-        }
-    }
-
-    #[inline]
-    fn linear_batch_prequant(
-        &self,
-        x: &[f32],
-        xq: &QuantizedActivationsI8,
-        seq_len: usize,
-        out: &mut [f32],
-        scratch: &mut Vec<f32>,
-    ) {
-        match self {
-            Self::Int8 {
-                rows,
-                cols,
-                scales,
-                data,
-            } => {
-                linear_q8_per_channel_batch_with_scratch(
-                    x, *cols, seq_len, *cols, data, scales, *rows, None, out, false, scratch,
-                );
-            }
-            Self::Q4(q4) => q4.linear_batch_prequant(x, xq, None, out, scratch),
-        }
+fn read_quant_matrix(
+    r: &mut BinaryReader<'_>,
+    rows: usize,
+    cols: usize,
+) -> Result<QuantLinear, &'static str> {
+    let tag = r.u8()?;
+    match tag {
+        MATRIX_INT8 => QuantLinear::from_reader_q8_f16(r, rows, cols),
+        MATRIX_Q4_GROUP64 => QuantLinear::from_reader_q4(r, rows, cols, Q4_GROUP_SIZE, false),
+        _ => Err("etin: unknown matrix quantization tag"),
     }
 }
 
 #[derive(Debug, Clone)]
 struct ModernBertLayer {
     attn_norm_w: Option<Vec<f32>>,
-    q_w: QuantMatrix,
-    k_w: QuantMatrix,
-    v_w: QuantMatrix,
-    o_w: QuantMatrix,
+    q_w: QuantLinear,
+    k_w: QuantLinear,
+    v_w: QuantLinear,
+    o_w: QuantLinear,
     mlp_norm_w: Vec<f32>,
-    mlp_gate_w: QuantMatrix,
-    mlp_up_w: QuantMatrix,
-    mlp_wo_w: QuantMatrix,
+    mlp_gate_w: QuantLinear,
+    mlp_up_w: QuantLinear,
+    mlp_wo_w: QuantLinear,
 }
 
 /// Pure-Rust `jhu-clsp/ettin-encoder-17m` (ModernBERT 7-layer bidirectional encoder) supporting
@@ -189,11 +80,11 @@ pub struct EttinEngine {
     local_rope_theta: f32,
     norm_eps: f32,
     tokenizer: ByteBpeTokenizer,
-    tok_embeddings: QuantMatrix,
+    tok_embeddings: QuantLinear,
     emb_norm_w: Vec<f32>,
     layers: Vec<ModernBertLayer>,
     final_norm_w: Vec<f32>,
-    head_dense_w: QuantMatrix,
+    head_dense_w: QuantLinear,
     head_norm_w: Vec<f32>,
     decoder_bias: Vec<f32>,
 }
@@ -236,7 +127,7 @@ impl EttinEngine {
         }
 
         let tokenizer = ByteBpeTokenizer::from_reader(&mut r)?;
-        let tok_embeddings = QuantMatrix::from_reader(&mut r, vocab_size, hidden_size)?;
+        let tok_embeddings = read_quant_matrix(&mut r, vocab_size, hidden_size)?;
         let emb_norm_w = r.vec_f32(hidden_size)?;
 
         let mut layers = Vec::with_capacity(num_layers);
@@ -247,14 +138,14 @@ impl EttinEngine {
             } else {
                 None
             };
-            let q_w = QuantMatrix::from_reader(&mut r, hidden_size, hidden_size)?;
-            let k_w = QuantMatrix::from_reader(&mut r, hidden_size, hidden_size)?;
-            let v_w = QuantMatrix::from_reader(&mut r, hidden_size, hidden_size)?;
-            let o_w = QuantMatrix::from_reader(&mut r, hidden_size, hidden_size)?;
+            let q_w = read_quant_matrix(&mut r, hidden_size, hidden_size)?;
+            let k_w = read_quant_matrix(&mut r, hidden_size, hidden_size)?;
+            let v_w = read_quant_matrix(&mut r, hidden_size, hidden_size)?;
+            let o_w = read_quant_matrix(&mut r, hidden_size, hidden_size)?;
             let mlp_norm_w = r.vec_f32(hidden_size)?;
-            let mlp_gate_w = QuantMatrix::from_reader(&mut r, intermediate_size, hidden_size)?;
-            let mlp_up_w = QuantMatrix::from_reader(&mut r, intermediate_size, hidden_size)?;
-            let mlp_wo_w = QuantMatrix::from_reader(&mut r, hidden_size, intermediate_size)?;
+            let mlp_gate_w = read_quant_matrix(&mut r, intermediate_size, hidden_size)?;
+            let mlp_up_w = read_quant_matrix(&mut r, intermediate_size, hidden_size)?;
+            let mlp_wo_w = read_quant_matrix(&mut r, hidden_size, intermediate_size)?;
             layers.push(ModernBertLayer {
                 attn_norm_w,
                 q_w,
@@ -269,7 +160,7 @@ impl EttinEngine {
         }
 
         let final_norm_w = r.vec_f32(hidden_size)?;
-        let head_dense_w = QuantMatrix::from_reader(&mut r, hidden_size, hidden_size)?;
+        let head_dense_w = read_quant_matrix(&mut r, hidden_size, hidden_size)?;
         let head_norm_w = r.vec_f32(hidden_size)?;
         let decoder_bias = r.vec_f16_as_f32(vocab_size)?;
 
@@ -382,7 +273,7 @@ impl EttinEngine {
         for (t, &raw_id) in token_ids[..seq_len].iter().enumerate() {
             let id = (raw_id as usize).min(self.vocab_size - 1);
             let dst = &mut h[t * d..(t + 1) * d];
-            self.tok_embeddings.dequant_row_into(id, dst);
+            self.tok_embeddings.dequant_row(id, dst);
             layer_norm_inplace(dst, Some(&self.emb_norm_w), None, self.norm_eps);
         }
 
@@ -426,28 +317,18 @@ impl EttinEngine {
                 &h
             };
 
-            if layer.q_w.is_q4() {
-                prepare_q4_batch_activations_i8(attn_in, d, seq_len, d, Q4_GROUP_SIZE, &mut xq_buf);
-                layer
-                    .q_w
-                    .linear_batch_prequant(attn_in, &xq_buf, seq_len, &mut q, &mut q_scratch);
-                layer
-                    .k_w
-                    .linear_batch_prequant(attn_in, &xq_buf, seq_len, &mut k, &mut q_scratch);
-                layer
-                    .v_w
-                    .linear_batch_prequant(attn_in, &xq_buf, seq_len, &mut v, &mut q_scratch);
-            } else {
-                layer
-                    .q_w
-                    .linear_batch(attn_in, seq_len, &mut q, &mut q_scratch);
-                layer
-                    .k_w
-                    .linear_batch(attn_in, seq_len, &mut k, &mut q_scratch);
-                layer
-                    .v_w
-                    .linear_batch(attn_in, seq_len, &mut v, &mut q_scratch);
-            }
+            layer
+                .q_w
+                .prepare_batch_activations_i8(attn_in, seq_len, &mut xq_buf);
+            layer
+                .q_w
+                .linear_batch_prequant(attn_in, &xq_buf, None, &mut q, &mut q_scratch);
+            layer
+                .k_w
+                .linear_batch_prequant(attn_in, &xq_buf, None, &mut k, &mut q_scratch);
+            layer
+                .v_w
+                .linear_batch_prequant(attn_in, &xq_buf, None, &mut v, &mut q_scratch);
 
             // Half-split RoPE per head
             for t in 0..seq_len {
@@ -479,9 +360,14 @@ impl EttinEngine {
                 &mut scores,
             );
 
-            layer
-                .o_w
-                .linear_batch(&ctx, seq_len, &mut proj, &mut q_scratch);
+            layer.o_w.linear_batch_with_xq(
+                &ctx,
+                seq_len,
+                None,
+                &mut proj,
+                &mut xq_buf,
+                &mut q_scratch,
+            );
             add_slice_f32(&mut h, &proj);
 
             // GeGLU FFN block: mlp_norm -> Wi -> geglu_f32(gate, up) -> Wo -> residual
@@ -495,35 +381,29 @@ impl EttinEngine {
                 );
             }
 
-            if layer.mlp_gate_w.is_q4() {
-                prepare_q4_batch_activations_i8(&x_norm, d, seq_len, d, Q4_GROUP_SIZE, &mut xq_buf);
-                layer.mlp_gate_w.linear_batch_prequant(
-                    &x_norm,
-                    &xq_buf,
-                    seq_len,
-                    &mut gate,
-                    &mut q_scratch,
-                );
-                layer.mlp_up_w.linear_batch_prequant(
-                    &x_norm,
-                    &xq_buf,
-                    seq_len,
-                    &mut up,
-                    &mut q_scratch,
-                );
-            } else {
-                layer
-                    .mlp_gate_w
-                    .linear_batch(&x_norm, seq_len, &mut gate, &mut q_scratch);
-                layer
-                    .mlp_up_w
-                    .linear_batch(&x_norm, seq_len, &mut up, &mut q_scratch);
-            }
+            layer
+                .mlp_gate_w
+                .prepare_batch_activations_i8(&x_norm, seq_len, &mut xq_buf);
+            layer.mlp_gate_w.linear_batch_prequant(
+                &x_norm,
+                &xq_buf,
+                None,
+                &mut gate,
+                &mut q_scratch,
+            );
+            layer
+                .mlp_up_w
+                .linear_batch_prequant(&x_norm, &xq_buf, None, &mut up, &mut q_scratch);
 
             geglu_f32(&gate, &up, &mut mid);
-            layer
-                .mlp_wo_w
-                .linear_batch(&mid, seq_len, &mut proj, &mut q_scratch);
+            layer.mlp_wo_w.linear_batch_with_xq(
+                &mid,
+                seq_len,
+                None,
+                &mut proj,
+                &mut xq_buf,
+                &mut q_scratch,
+            );
             add_slice_f32(&mut h, &proj);
         }
 
@@ -585,16 +465,14 @@ impl EttinEngine {
 
         // MLM prediction head: dense -> gelu -> bias-free LayerNorm
         let mut mlm_h = vec![0.0f32; d];
-        let mut scratch = Vec::new();
-        self.head_dense_w
-            .linear_vec(h_mask, None, &mut mlm_h, &mut scratch);
+        self.head_dense_w.linear_vec(h_mask, None, &mut mlm_h);
         gelu_exact_inplace(&mut mlm_h);
         layer_norm_inplace(&mut mlm_h, Some(&self.head_norm_w), None, self.norm_eps);
 
         // Tied 50368x256 Q4 decoder + bias (hits 4-row SDOT MatVec)
         let mut logits = vec![0.0f32; self.vocab_size];
         self.tok_embeddings
-            .linear_vec(&mlm_h, Some(&self.decoder_bias), &mut logits, &mut scratch);
+            .linear_vec(&mlm_h, Some(&self.decoder_bias), &mut logits);
         softmax_inplace(&mut logits);
 
         let k = top_k.min(self.vocab_size);

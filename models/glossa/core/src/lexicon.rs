@@ -258,19 +258,19 @@ impl GlossaLexicon {
             return Vec::new();
         }
         let mut included = alloc::vec![false; vocab_size];
-        let mut active = Vec::with_capacity(max_active.min(vocab_size));
+        let mut selected = 0usize;
 
         // Tier 1 (protected): injected glossary target tokens and core target vocabulary.
         for &id in gloss_target_ids.iter().chain(self.core_vocab.iter()) {
             let idx = usize::from(id);
             if idx < vocab_size && !included[idx] {
                 included[idx] = true;
-                active.push(id);
+                selected += 1;
             }
         }
 
         // Tier 2 (rank-interleaved): admit rank-0 candidates across all source tokens before rank-1, etc.
-        let cap = max_active.max(active.len()).min(vocab_size);
+        let cap = max_active.max(selected).min(vocab_size);
         let mut max_row_len = 0usize;
         for &src_id in src_ids {
             let row = self.shortlist_for(src_id);
@@ -278,27 +278,35 @@ impl GlossaLexicon {
                 max_row_len = row.len();
             }
         }
-        'rank: for rank in 0..max_row_len {
-            for &src_id in src_ids {
-                let row = self.shortlist_for(src_id);
-                if let Some(&tgt_id) = row.get(rank) {
-                    let idx = usize::from(tgt_id);
-                    if idx < vocab_size && !included[idx] {
-                        included[idx] = true;
-                        active.push(tgt_id);
-                        if active.len() >= cap {
-                            break 'rank;
+        if selected < cap {
+            'rank: for rank in 0..max_row_len {
+                for &src_id in src_ids {
+                    let row = self.shortlist_for(src_id);
+                    if let Some(&tgt_id) = row.get(rank) {
+                        let idx = usize::from(tgt_id);
+                        if idx < vocab_size && !included[idx] {
+                            included[idx] = true;
+                            selected += 1;
+                            if selected >= cap {
+                                break 'rank;
+                            }
                         }
                     }
                 }
             }
         }
 
-        active.sort_unstable();
+        let mut active = Vec::with_capacity(selected);
+        for (idx, &inc) in included.iter().enumerate() {
+            if inc {
+                active.push(idx as u16);
+            }
+        }
         active
     }
 
     /// Serializes this lexicon + shortlist pack into compact `.glx` v1 binary format.
+    #[cfg(not(target_arch = "wasm32"))]
     #[must_use]
     pub fn to_bytes(&self) -> Vec<u8> {
         let mut out = Vec::new();
@@ -444,15 +452,13 @@ pub fn normalize_key(input: &str) -> String {
     let mut out = String::with_capacity(input.len());
     let mut prev_space = true;
     for ch in input.chars() {
-        if ch.is_whitespace() {
+        if ch.is_ascii_whitespace() || matches!(ch, '\u{00A0}' | '\u{3000}') {
             if !prev_space {
                 out.push(' ');
                 prev_space = true;
             }
         } else {
-            for lc in ch.to_lowercase() {
-                out.push(lc);
-            }
+            out.push(ch.to_ascii_lowercase());
             prev_space = false;
         }
     }

@@ -3,7 +3,7 @@
 //! `tensa-cpu-kernels` (`rms_norm_inplace`, `rms_norm_into`, `rope_apply_cos_sin_half_split_f32`,
 //! `pack_q4_rhs_4row`, `linear_q4_packed_vec_prequant`, `linear_q4_group_batch_prequant`,
 //! `prepare_q4_activations_i8`, `dequant_row_q4_group`, `sdpa_mha_strided_f32`,
-//! `sdpa_mha_kv_cache_f32`, `swiglu_f32`, `add_slice_f32`, `sample_top_k_top_p`).
+//! `sdpa_mha_kv_cache_f32`, `swiglu_inplace_f32`, `add_slice_f32`, `sample_top_k_top_p`).
 
 use tensa_zoo_rt::BinaryReader;
 use tensa_zoo_rt::attn::{
@@ -15,7 +15,7 @@ use tensa_zoo_rt::nn::{
 };
 use tensa_zoo_rt::norm::{rms_norm_inplace, rms_norm_into};
 use tensa_zoo_rt::quant::{QuantizedActivationsI8, prepare_q4_activations_i8};
-use tensa_zoo_rt::simd::{add_slice_f32, sample_top_k_top_p, swiglu_f32};
+use tensa_zoo_rt::simd::{add_slice_f32, sample_top_k_top_p, swiglu_inplace_f32};
 use tensa_zoo_rt::tokenizer::ByteBpeTokenizer;
 
 const MAGIC: &[u8; 4] = b"SLLM";
@@ -51,7 +51,6 @@ struct DecodeScratch {
     proj: Vec<f32>,
     gate: Vec<f32>,
     up: Vec<f32>,
-    mid: Vec<f32>,
     logits: Vec<f32>,
     scores: Vec<f32>,
     xq: QuantizedActivationsI8,
@@ -70,7 +69,6 @@ impl DecodeScratch {
             proj: vec![0.0; hidden],
             gate: vec![0.0; intermediate],
             up: vec![0.0; intermediate],
-            mid: vec![0.0; intermediate],
             logits: vec![0.0; vocab_size],
             scores: Vec::with_capacity(256),
             xq: QuantizedActivationsI8::default(),
@@ -496,7 +494,6 @@ impl SmolLm2Engine {
         let mut proj = vec![0.0f32; seq_len * d];
         let mut gate = vec![0.0f32; seq_len * inter];
         let mut up = vec![0.0f32; seq_len * inter];
-        let mut mid = vec![0.0f32; seq_len * inter];
         let mut scores = Vec::with_capacity(total_kv);
         let mut q_scratch = Vec::new();
         let mut xq_buf = QuantizedActivationsI8::default();
@@ -590,9 +587,9 @@ impl SmolLm2Engine {
             layer
                 .up_w
                 .linear_batch_prequant(&x_norm, &xq_buf, None, &mut up, &mut q_scratch);
-            swiglu_f32(&gate, &up, &mut mid);
+            swiglu_inplace_f32(&mut gate, &up);
             layer.down_w.linear_batch_with_xq(
-                &mid,
+                &gate,
                 seq_len,
                 None,
                 &mut proj,
@@ -704,11 +701,11 @@ impl SmolLm2Engine {
             layer
                 .up_w
                 .linear_vec_prequant(&sc.x_norm, &sc.xq, None, &mut sc.up);
-            swiglu_f32(&sc.gate, &sc.up, &mut sc.mid);
-            prepare_q4_activations_i8(&sc.mid, inter, 1, inter, Q4_GROUP_SIZE, &mut sc.xq_mid);
+            swiglu_inplace_f32(&mut sc.gate, &sc.up);
+            prepare_q4_activations_i8(&sc.gate, inter, 1, inter, Q4_GROUP_SIZE, &mut sc.xq_mid);
             layer
                 .down_w
-                .linear_vec_prequant(&sc.mid, &sc.xq_mid, None, &mut sc.proj);
+                .linear_vec_prequant(&sc.gate, &sc.xq_mid, None, &mut sc.proj);
             add_slice_f32(&mut sc.h, &sc.proj);
         }
 

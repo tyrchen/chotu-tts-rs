@@ -9,6 +9,7 @@ use tensa_zoo_rt::simd::{EpilogueAct, add_slice_f32};
 use tensa_zoo_rt::vision::{
     Box2d, concat_channels_f32, focus_2x2_f32, max_pool_2d_f32, nearest_resize_2d_f32, nms_boxes,
 };
+use tensa_zoo_rt::vision_io::{RgbaNorm, rgba_to_chw_bilinear_norm_strided};
 
 const MAGIC: &[u8; 4] = b"YLOX";
 const FORMAT_VERSION: u16 = 1;
@@ -705,60 +706,24 @@ fn letterbox_rgba_to_bgr416(rgba: &[u8], src_w: usize, src_h: usize) -> (Vec<f32
     let scale = (INPUT_SIZE as f32 / src_w as f32).min(INPUT_SIZE as f32 / src_h as f32);
     let dst_w = ((src_w as f32 * scale) as usize).clamp(1, INPUT_SIZE);
     let dst_h = ((src_h as f32 * scale) as usize).clamp(1, INPUT_SIZE);
-
-    if src_w == INPUT_SIZE && src_h == INPUT_SIZE {
-        for i in 0..hw {
-            let p = i * 4;
-            out[i] = f32::from(rgba[p + 2]);
-            out[hw + i] = f32::from(rgba[p + 1]);
-            out[2 * hw + i] = f32::from(rgba[p]);
-        }
-        return (out, 1.0);
-    }
-
-    let max_x = (src_w - 1) as f32;
-    let max_y = (src_h - 1) as f32;
-    let sx_ratio = src_w as f32 / dst_w as f32;
-    let sy_ratio = src_h as f32 / dst_h as f32;
-
-    let mut x_coords = Vec::with_capacity(dst_w);
-    for ox in 0..dst_w {
-        let sx = ((ox as f32 + 0.5) * sx_ratio - 0.5).clamp(0.0, max_x);
-        let x0 = sx.floor() as usize;
-        let x1 = (x0 + 1).min(src_w - 1);
-        x_coords.push((x0, x1, sx - x0 as f32));
-    }
-
-    for oy in 0..dst_h {
-        let sy = ((oy as f32 + 0.5) * sy_ratio - 0.5).clamp(0.0, max_y);
-        let y0 = sy.floor() as usize;
-        let y1 = (y0 + 1).min(src_h - 1);
-        let wy = sy - y0 as f32;
-        let wy0 = 1.0 - wy;
-        let row0 = y0 * src_w;
-        let row1 = y1 * src_w;
-        let out_row = oy * INPUT_SIZE;
-
-        for (ox, &(x0, x1, wx)) in x_coords.iter().enumerate() {
-            let wx0 = 1.0 - wx;
-            let p00 = (row0 + x0) * 4;
-            let p01 = (row0 + x1) * 4;
-            let p10 = (row1 + x0) * 4;
-            let p11 = (row1 + x1) * 4;
-            let dst_idx = out_row + ox;
-
-            // Channel 0 = B (rgba + 2), Channel 1 = G (rgba + 1), Channel 2 = R (rgba + 0)
-            for (ch, rgb_off) in [(0usize, 2usize), (1, 1), (2, 0)] {
-                let top =
-                    f32::from(rgba[p00 + rgb_off]) * wx0 + f32::from(rgba[p01 + rgb_off]) * wx;
-                let bot =
-                    f32::from(rgba[p10 + rgb_off]) * wx0 + f32::from(rgba[p11 + rgb_off]) * wx;
-                out[ch * hw + dst_idx] = top * wy0 + bot * wy;
-            }
-        }
-    }
-
-    (out, scale)
+    rgba_to_chw_bilinear_norm_strided(
+        rgba,
+        src_w,
+        src_h,
+        dst_w,
+        dst_h,
+        INPUT_SIZE,
+        INPUT_SIZE,
+        &RgbaNorm::BGR_255,
+        true,
+        &mut out,
+    );
+    let out_scale = if src_w == INPUT_SIZE && src_h == INPUT_SIZE {
+        1.0
+    } else {
+        scale
+    };
+    (out, out_scale)
 }
 
 fn read_matrix(

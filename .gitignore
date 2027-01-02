@@ -8,6 +8,8 @@ models/*/web/dist/
 models/*/web/wasm/
 models/*/web/LICENSE
 models/*/web/NOTICE
+models/glossa/extension/dist/
+models/glossa/extension/node_modules/
 studio/node_modules/
 studio/dist/
 studio/public/vendor/*.wasm

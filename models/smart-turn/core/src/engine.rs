@@ -7,8 +7,8 @@ use tensa_zoo_rt::attn::{MhaSdpaParams, sdpa_mha_strided_f32};
 use tensa_zoo_rt::audio::{WHISPER_N_MELS, WhisperLogMel80};
 use tensa_zoo_rt::conv::{Conv1dParams, conv1d_f32_fused_with_scratch};
 use tensa_zoo_rt::math::sigmoid;
-use tensa_zoo_rt::nn::{Q4Linear, prepare_q4_batch_activations_i8};
-use tensa_zoo_rt::quant::{QuantizedActivationsI8, linear_q8_per_channel_batch_with_scratch};
+use tensa_zoo_rt::nn::QuantLinear;
+use tensa_zoo_rt::quant::QuantizedActivationsI8;
 use tensa_zoo_rt::simd::{
     EpilogueAct, add_slice_f32, axpy_f32, gelu_exact_inplace, layer_norm_inplace, linear_batch,
     linear_vec, softmax_inplace, tanh_inplace,
@@ -30,96 +30,19 @@ pub enum SmartTurnPrecision {
     Q4Group64 = 3,
 }
 
-#[derive(Debug, Clone)]
-enum QuantMatrix {
-    Int8 {
-        rows: usize,
-        cols: usize,
-        scales: Vec<f32>,
-        data: Vec<i8>,
-    },
-    Q4(Q4Linear),
-}
-
-impl QuantMatrix {
-    fn from_reader(
-        r: &mut BinaryReader<'_>,
-        precision: SmartTurnPrecision,
-        rows: usize,
-        cols: usize,
-    ) -> Result<Self, &'static str> {
-        match precision {
-            SmartTurnPrecision::Int8 => {
-                let scales = r.vec_f16_as_f32(rows)?;
-                let raw = r.take(rows.checked_mul(cols).ok_or("sturn: matrix overflow")?)?;
-                let data: Vec<i8> = raw.iter().map(|&b| b as i8).collect();
-                Ok(Self::Int8 {
-                    rows,
-                    cols,
-                    scales,
-                    data,
-                })
+fn read_quant_matrix(
+    r: &mut BinaryReader<'_>,
+    precision: SmartTurnPrecision,
+    rows: usize,
+    cols: usize,
+) -> Result<QuantLinear, &'static str> {
+    match precision {
+        SmartTurnPrecision::Int8 => QuantLinear::from_reader_q8_f16(r, rows, cols),
+        SmartTurnPrecision::Q4Group64 => {
+            if !cols.is_multiple_of(Q4_GROUP_SIZE) {
+                return Err("sturn: q4 cols not divisible by group size");
             }
-            SmartTurnPrecision::Q4Group64 => {
-                if !cols.is_multiple_of(Q4_GROUP_SIZE) {
-                    return Err("sturn: q4 cols not divisible by group size");
-                }
-                Ok(Self::Q4(Q4Linear::from_reader(
-                    r,
-                    rows,
-                    cols,
-                    Q4_GROUP_SIZE,
-                    false,
-                )?))
-            }
-        }
-    }
-
-    fn linear_batch(
-        &self,
-        x: &[f32],
-        seq_len: usize,
-        bias: Option<&[f32]>,
-        out: &mut [f32],
-        xq_scratch: &mut QuantizedActivationsI8,
-        scratch: &mut Vec<f32>,
-    ) {
-        match self {
-            Self::Int8 {
-                rows,
-                cols,
-                scales,
-                data,
-            } => {
-                linear_q8_per_channel_batch_with_scratch(
-                    x, *cols, seq_len, *cols, data, scales, *rows, bias, out, false, scratch,
-                );
-            }
-            Self::Q4(q4) => q4.linear_batch_with_xq(x, seq_len, bias, out, xq_scratch, scratch),
-        }
-    }
-
-    fn linear_batch_prequant(
-        &self,
-        x: &[f32],
-        xq: &QuantizedActivationsI8,
-        seq_len: usize,
-        bias: Option<&[f32]>,
-        out: &mut [f32],
-        scratch: &mut Vec<f32>,
-    ) {
-        match self {
-            Self::Int8 {
-                rows,
-                cols,
-                scales,
-                data,
-            } => {
-                linear_q8_per_channel_batch_with_scratch(
-                    x, *cols, seq_len, *cols, data, scales, *rows, bias, out, false, scratch,
-                );
-            }
-            Self::Q4(q4) => q4.linear_batch_prequant(x, xq, bias, out, scratch),
+            QuantLinear::from_reader_q4(r, rows, cols, Q4_GROUP_SIZE, false)
         }
     }
 }
@@ -128,18 +51,18 @@ impl QuantMatrix {
 struct WhisperLayer {
     self_attn_ln_w: Vec<f32>,
     self_attn_ln_b: Vec<f32>,
-    q_w: QuantMatrix,
+    q_w: QuantLinear,
     q_b: Vec<f32>,
-    k_w: QuantMatrix,
-    v_w: QuantMatrix,
+    k_w: QuantLinear,
+    v_w: QuantLinear,
     v_b: Vec<f32>,
-    o_w: QuantMatrix,
+    o_w: QuantLinear,
     o_b: Vec<f32>,
     final_ln_w: Vec<f32>,
     final_ln_b: Vec<f32>,
-    fc1_w: QuantMatrix,
+    fc1_w: QuantLinear,
     fc1_b: Vec<f32>,
-    fc2_w: QuantMatrix,
+    fc2_w: QuantLinear,
     fc2_b: Vec<f32>,
 }
 
@@ -224,18 +147,18 @@ impl SmartTurnEngine {
         for _ in 0..num_layers {
             let self_attn_ln_w = r.vec_f32(hidden)?;
             let self_attn_ln_b = r.vec_f32(hidden)?;
-            let q_w = QuantMatrix::from_reader(&mut r, precision, hidden, hidden)?;
+            let q_w = read_quant_matrix(&mut r, precision, hidden, hidden)?;
             let q_b = r.vec_f32(hidden)?;
-            let k_w = QuantMatrix::from_reader(&mut r, precision, hidden, hidden)?;
-            let v_w = QuantMatrix::from_reader(&mut r, precision, hidden, hidden)?;
+            let k_w = read_quant_matrix(&mut r, precision, hidden, hidden)?;
+            let v_w = read_quant_matrix(&mut r, precision, hidden, hidden)?;
             let v_b = r.vec_f32(hidden)?;
-            let o_w = QuantMatrix::from_reader(&mut r, precision, hidden, hidden)?;
+            let o_w = read_quant_matrix(&mut r, precision, hidden, hidden)?;
             let o_b = r.vec_f32(hidden)?;
             let final_ln_w = r.vec_f32(hidden)?;
             let final_ln_b = r.vec_f32(hidden)?;
-            let fc1_w = QuantMatrix::from_reader(&mut r, precision, intermediate, hidden)?;
+            let fc1_w = read_quant_matrix(&mut r, precision, intermediate, hidden)?;
             let fc1_b = r.vec_f32(intermediate)?;
-            let fc2_w = QuantMatrix::from_reader(&mut r, precision, hidden, intermediate)?;
+            let fc2_w = read_quant_matrix(&mut r, precision, hidden, intermediate)?;
             let fc2_b = r.vec_f32(hidden)?;
             layers.push(WhisperLayer {
                 self_attn_ln_w,
@@ -423,27 +346,22 @@ impl SmartTurnEngine {
                 );
             }
 
-            prepare_q4_batch_activations_i8(&norm_buf, d, t_len, d, Q4_GROUP_SIZE, &mut xq_buf);
+            layer
+                .q_w
+                .prepare_batch_activations_i8(&norm_buf, t_len, &mut xq_buf);
             layer.q_w.linear_batch_prequant(
                 &norm_buf,
                 &xq_buf,
-                t_len,
                 Some(&layer.q_b),
                 &mut q,
                 &mut q_scratch,
             );
-            layer.k_w.linear_batch_prequant(
-                &norm_buf,
-                &xq_buf,
-                t_len,
-                None,
-                &mut k,
-                &mut q_scratch,
-            );
+            layer
+                .k_w
+                .linear_batch_prequant(&norm_buf, &xq_buf, None, &mut k, &mut q_scratch);
             layer.v_w.linear_batch_prequant(
                 &norm_buf,
                 &xq_buf,
-                t_len,
                 Some(&layer.v_b),
                 &mut v,
                 &mut q_scratch,
@@ -468,7 +386,7 @@ impl SmartTurnEngine {
                 &mut scores,
             );
 
-            layer.o_w.linear_batch(
+            layer.o_w.linear_batch_with_xq(
                 &ctx,
                 t_len,
                 Some(&layer.o_b),
@@ -488,7 +406,7 @@ impl SmartTurnEngine {
                 );
             }
 
-            layer.fc1_w.linear_batch(
+            layer.fc1_w.linear_batch_with_xq(
                 &norm_buf,
                 t_len,
                 Some(&layer.fc1_b),
@@ -497,7 +415,7 @@ impl SmartTurnEngine {
                 &mut q_scratch,
             );
             gelu_exact_inplace(&mut mid);
-            layer.fc2_w.linear_batch(
+            layer.fc2_w.linear_batch_with_xq(
                 &mid,
                 t_len,
                 Some(&layer.fc2_b),

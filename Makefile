@@ -38,7 +38,7 @@ WASM_BUILD_SPECS := \
 	build-openwakeword-wasm:openwakeword:3:dual \
 	build-smollm2-wasm:smollm2:3:dual \
 	build-opus-mt-wasm:opus-mt:3:dual \
-	build-glossa-wasm:glossa:3:dual
+	build-glossa-wasm:glossa:p:dual
 
 ALL_WASM_TARGETS := $(foreach s,$(WASM_BUILD_SPECS),$(word 1,$(subst :, ,$(s))))
 
@@ -47,14 +47,18 @@ ALL_WASM_TARGETS := $(foreach s,$(WASM_BUILD_SPECS),$(word 1,$(subst :, ,$(s))))
 	$(ALL_WASM_TARGETS) build-rt-web build-all-web build-studio studio studio-dev demo demo-tinyasr \
 	pack-lexicon fetch-weights fetch-all-weights publish-crate pack-npm-dry-run
 
+RUST_OPT_FLAG = $(if $(filter p,$(1)),,-C opt-level=$(1))
+WASM_OPT_LEVEL = $(if $(filter p,$(1)),3,$(1))
+
 define build_wasm_single
-	RUSTFLAGS="-C target-feature=+simd128 -C panic=abort -C opt-level=$(4)" \
-		cargo build --release --target wasm32-unknown-unknown -p $(1) --features wasm
+	CARGO_PROFILE_RELEASE_LTO=fat \
+	RUSTFLAGS="-C target-feature=+simd128 -C panic=abort $(call RUST_OPT_FLAG,$(4))" \
+		cargo rustc --release --target wasm32-unknown-unknown -p $(1) --features wasm --lib --crate-type cdylib
 	mkdir -p models/$(2)/web/wasm $(STUDIO_VENDOR)
 	$(WASM_BINDGEN) $(TARGET_DIR)/wasm32-unknown-unknown/release/$(3).wasm \
 		--out-dir models/$(2)/web/wasm --target web --no-typescript
 	@if command -v wasm-opt >/dev/null 2>&1; then \
-		wasm-opt -O$(4) --enable-simd --enable-bulk-memory --enable-nontrapping-float-to-int --enable-sign-ext \
+		wasm-opt -O$(call WASM_OPT_LEVEL,$(4)) --enable-simd --enable-bulk-memory --enable-nontrapping-float-to-int --enable-sign-ext \
 			--strip-debug --strip-producers \
 			models/$(2)/web/wasm/$(3)_bg.wasm -o models/$(2)/web/wasm/$(3)_bg.opt.wasm && \
 		mv models/$(2)/web/wasm/$(3)_bg.opt.wasm models/$(2)/web/wasm/$(3)_bg.wasm; \
@@ -65,12 +69,13 @@ endef
 
 define build_wasm_dual
 	$(call build_wasm_single,$(1),$(2),$(3),$(4))
-	RUSTFLAGS="-C target-feature=+simd128,+relaxed-simd -C panic=abort -C opt-level=$(4)" \
-		cargo build --release --target wasm32-unknown-unknown -p $(1) --features wasm
+	CARGO_PROFILE_RELEASE_LTO=fat \
+	RUSTFLAGS="-C target-feature=+simd128,+relaxed-simd -C panic=abort $(call RUST_OPT_FLAG,$(4))" \
+		cargo rustc --release --target wasm32-unknown-unknown -p $(1) --features wasm --lib --crate-type cdylib
 	$(WASM_BINDGEN) $(TARGET_DIR)/wasm32-unknown-unknown/release/$(3).wasm \
 		--out-dir models/$(2)/web/wasm/relaxed --target web --no-typescript
 	@if command -v wasm-opt >/dev/null 2>&1; then \
-		wasm-opt -O$(4) --enable-simd --enable-relaxed-simd --enable-bulk-memory --enable-nontrapping-float-to-int --enable-sign-ext \
+		wasm-opt -O$(call WASM_OPT_LEVEL,$(4)) --enable-simd --enable-relaxed-simd --enable-bulk-memory --enable-nontrapping-float-to-int --enable-sign-ext \
 			--strip-debug --strip-producers \
 			models/$(2)/web/wasm/relaxed/$(3)_bg.wasm -o models/$(2)/web/wasm/$(3)_relaxed_bg.wasm; \
 	else \

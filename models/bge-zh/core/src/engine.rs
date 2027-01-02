@@ -1,14 +1,11 @@
 //! Pure-Rust `#![forbid(unsafe_code)]` 4-layer BERT embedding engine (`BAAI/bge-small-zh-v1.5`)
-//! built directly on `tensa-cpu-kernels` (`sdpa_mha_strided_f32`, `layer_norm_inplace`,
-//! `gelu_exact_inplace`, `l2_normalize_inplace`, `linear_q8_per_channel_batch_with_scratch`,
-//! `linear_q4_group_batch`).
+//! built directly on `tensa-zoo-rt` / `tensa-cpu-kernels` (`sdpa_mha_strided_f32`,
+//! `layer_norm_inplace`, `gelu_exact_inplace`, `l2_normalize_inplace`, `QuantLinear`).
 
 use tensa_zoo_rt::BinaryReader;
 use tensa_zoo_rt::attn::{MhaSdpaParams, sdpa_mha_strided_f32};
-use tensa_zoo_rt::nn::{Q4Linear, prepare_q4_batch_activations_i8};
-use tensa_zoo_rt::quant::{
-    QuantizedActivationsI8, dequant_row_q8, linear_q8_per_channel_batch_with_scratch,
-};
+use tensa_zoo_rt::nn::QuantLinear;
+use tensa_zoo_rt::quant::QuantizedActivationsI8;
 use tensa_zoo_rt::simd::{
     add_slice_f32, dot_f32, gelu_exact_inplace, l2_normalize_inplace, layer_norm_inplace,
 };
@@ -29,140 +26,33 @@ pub enum BgePrecision {
     Q4Group64 = 3,
 }
 
-#[derive(Debug, Clone)]
-enum QuantMatrix {
-    Int8 {
-        rows: usize,
-        cols: usize,
-        scales: Vec<f32>,
-        data: Vec<i8>,
-    },
-    Q4(Q4Linear),
-}
-
-impl QuantMatrix {
-    fn from_reader(
-        r: &mut BinaryReader<'_>,
-        precision: BgePrecision,
-        rows: usize,
-        cols: usize,
-    ) -> Result<Self, &'static str> {
-        match precision {
-            BgePrecision::Int8 => {
-                let scales = r.vec_f16_as_f32(rows)?;
-                let raw = r.take(rows.checked_mul(cols).ok_or("bge: matrix overflow")?)?;
-                let data: Vec<i8> = raw.iter().map(|&b| b as i8).collect();
-                Ok(Self::Int8 {
-                    rows,
-                    cols,
-                    scales,
-                    data,
-                })
-            }
-            BgePrecision::Q4Group64 => Ok(Self::Q4(Q4Linear::from_reader(
-                r,
-                rows,
-                cols,
-                Q4_GROUP_SIZE,
-                false,
-            )?)),
-        }
-    }
-
-    fn dequant_row_into(&self, row: usize, dst: &mut [f32]) {
-        match self {
-            Self::Int8 {
-                cols, scales, data, ..
-            } => {
-                dequant_row_q8(&data[row * *cols..(row + 1) * *cols], scales[row], dst);
-            }
-            Self::Q4(q4) => q4.dequant_row(row, dst),
-        }
-    }
-
-    fn linear_batch(
-        &self,
-        x: &[f32],
-        seq_len: usize,
-        bias: &[f32],
-        out: &mut [f32],
-        scratch: &mut Vec<f32>,
-    ) {
-        match self {
-            Self::Int8 {
-                rows,
-                cols,
-                scales,
-                data,
-            } => {
-                linear_q8_per_channel_batch_with_scratch(
-                    x,
-                    *cols,
-                    seq_len,
-                    *cols,
-                    data,
-                    scales,
-                    *rows,
-                    Some(bias),
-                    out,
-                    false,
-                    scratch,
-                );
-            }
-            Self::Q4(q4) => q4.linear_batch(x, seq_len, Some(bias), out, scratch),
-        }
-    }
-
-    fn linear_batch_prequant(
-        &self,
-        x: &[f32],
-        xq: &QuantizedActivationsI8,
-        seq_len: usize,
-        bias: &[f32],
-        out: &mut [f32],
-        scratch: &mut Vec<f32>,
-    ) {
-        match self {
-            Self::Int8 {
-                rows,
-                cols,
-                scales,
-                data,
-            } => {
-                linear_q8_per_channel_batch_with_scratch(
-                    x,
-                    *cols,
-                    seq_len,
-                    *cols,
-                    data,
-                    scales,
-                    *rows,
-                    Some(bias),
-                    out,
-                    false,
-                    scratch,
-                );
-            }
-            Self::Q4(q4) => q4.linear_batch_prequant(x, xq, Some(bias), out, scratch),
-        }
+fn read_quant_matrix(
+    r: &mut BinaryReader<'_>,
+    precision: BgePrecision,
+    rows: usize,
+    cols: usize,
+) -> Result<QuantLinear, &'static str> {
+    match precision {
+        BgePrecision::Int8 => QuantLinear::from_reader_q8_f16(r, rows, cols),
+        BgePrecision::Q4Group64 => QuantLinear::from_reader_q4(r, rows, cols, Q4_GROUP_SIZE, false),
     }
 }
 
 #[derive(Debug, Clone)]
 struct BertLayer {
-    q_w: QuantMatrix,
+    q_w: QuantLinear,
     q_b: Vec<f32>,
-    k_w: QuantMatrix,
+    k_w: QuantLinear,
     k_b: Vec<f32>,
-    v_w: QuantMatrix,
+    v_w: QuantLinear,
     v_b: Vec<f32>,
-    o_w: QuantMatrix,
+    o_w: QuantLinear,
     o_b: Vec<f32>,
     attn_ln_w: Vec<f32>,
     attn_ln_b: Vec<f32>,
-    ffn_up_w: QuantMatrix,
+    ffn_up_w: QuantLinear,
     ffn_up_b: Vec<f32>,
-    ffn_down_w: QuantMatrix,
+    ffn_down_w: QuantLinear,
     ffn_down_b: Vec<f32>,
     ffn_ln_w: Vec<f32>,
     ffn_ln_b: Vec<f32>,
@@ -178,7 +68,7 @@ pub struct BgeZhEngine {
     num_heads: usize,
     intermediate: usize,
     tokenizer: WordPieceTokenizer,
-    word_emb: QuantMatrix,
+    word_emb: QuantLinear,
     pos_emb: Vec<f32>,    // [max_pos, hidden]
     type_emb_0: Vec<f32>, // [hidden]
     emb_ln_w: Vec<f32>,
@@ -218,7 +108,7 @@ impl BgeZhEngine {
         let vocab_str = core::str::from_utf8(vocab_bytes).map_err(|_| "bge: invalid vocab utf8")?;
         let tokenizer = WordPieceTokenizer::from_vocab_str(vocab_str);
 
-        let word_emb = QuantMatrix::from_reader(&mut r, precision, vocab_size, hidden)?;
+        let word_emb = read_quant_matrix(&mut r, precision, vocab_size, hidden)?;
         let pos_emb = r.vec_f16_as_f32(max_pos * hidden)?;
         let type_emb_0 = r.vec_f32(hidden)?;
         let emb_ln_w = r.vec_f32(hidden)?;
@@ -226,19 +116,19 @@ impl BgeZhEngine {
 
         let mut layers = Vec::with_capacity(num_layers);
         for _ in 0..num_layers {
-            let q_w = QuantMatrix::from_reader(&mut r, precision, hidden, hidden)?;
+            let q_w = read_quant_matrix(&mut r, precision, hidden, hidden)?;
             let q_b = r.vec_f32(hidden)?;
-            let k_w = QuantMatrix::from_reader(&mut r, precision, hidden, hidden)?;
+            let k_w = read_quant_matrix(&mut r, precision, hidden, hidden)?;
             let k_b = r.vec_f32(hidden)?;
-            let v_w = QuantMatrix::from_reader(&mut r, precision, hidden, hidden)?;
+            let v_w = read_quant_matrix(&mut r, precision, hidden, hidden)?;
             let v_b = r.vec_f32(hidden)?;
-            let o_w = QuantMatrix::from_reader(&mut r, precision, hidden, hidden)?;
+            let o_w = read_quant_matrix(&mut r, precision, hidden, hidden)?;
             let o_b = r.vec_f32(hidden)?;
             let attn_ln_w = r.vec_f32(hidden)?;
             let attn_ln_b = r.vec_f32(hidden)?;
-            let ffn_up_w = QuantMatrix::from_reader(&mut r, precision, intermediate, hidden)?;
+            let ffn_up_w = read_quant_matrix(&mut r, precision, intermediate, hidden)?;
             let ffn_up_b = r.vec_f32(intermediate)?;
-            let ffn_down_w = QuantMatrix::from_reader(&mut r, precision, hidden, intermediate)?;
+            let ffn_down_w = read_quant_matrix(&mut r, precision, hidden, intermediate)?;
             let ffn_down_b = r.vec_f32(hidden)?;
             let ffn_ln_w = r.vec_f32(hidden)?;
             let ffn_ln_b = r.vec_f32(hidden)?;
@@ -321,7 +211,7 @@ impl BgeZhEngine {
         for (t, &raw_id) in token_ids[..seq_len].iter().enumerate() {
             let id = (raw_id as usize).min(self.vocab_size - 1);
             let dst = &mut h[t * d..(t + 1) * d];
-            self.word_emb.dequant_row_into(id, dst);
+            self.word_emb.dequant_row(id, dst);
             add_slice_f32(dst, &self.pos_emb[t * d..(t + 1) * d]);
             add_slice_f32(dst, &self.type_emb_0);
             layer_norm_inplace(dst, &self.emb_ln_w, &self.emb_ln_b, LN_EPS);
@@ -340,31 +230,18 @@ impl BgeZhEngine {
 
         // 2. Transformer encoder blocks
         for layer in &self.layers {
-            prepare_q4_batch_activations_i8(&h, d, seq_len, d, Q4_GROUP_SIZE, &mut xq_buf);
-            layer.q_w.linear_batch_prequant(
-                &h,
-                &xq_buf,
-                seq_len,
-                &layer.q_b,
-                &mut q,
-                &mut q_scratch,
-            );
-            layer.k_w.linear_batch_prequant(
-                &h,
-                &xq_buf,
-                seq_len,
-                &layer.k_b,
-                &mut k,
-                &mut q_scratch,
-            );
-            layer.v_w.linear_batch_prequant(
-                &h,
-                &xq_buf,
-                seq_len,
-                &layer.v_b,
-                &mut v,
-                &mut q_scratch,
-            );
+            layer
+                .q_w
+                .prepare_batch_activations_i8(&h, seq_len, &mut xq_buf);
+            layer
+                .q_w
+                .linear_batch_prequant(&h, &xq_buf, Some(&layer.q_b), &mut q, &mut q_scratch);
+            layer
+                .k_w
+                .linear_batch_prequant(&h, &xq_buf, Some(&layer.k_b), &mut k, &mut q_scratch);
+            layer
+                .v_w
+                .linear_batch_prequant(&h, &xq_buf, Some(&layer.v_b), &mut v, &mut q_scratch);
 
             sdpa_mha_strided_f32(
                 &q,
@@ -385,9 +262,14 @@ impl BgeZhEngine {
                 &mut scores,
             );
 
-            layer
-                .o_w
-                .linear_batch(&ctx, seq_len, &layer.o_b, &mut proj, &mut q_scratch);
+            layer.o_w.linear_batch_with_xq(
+                &ctx,
+                seq_len,
+                Some(&layer.o_b),
+                &mut proj,
+                &mut xq_buf,
+                &mut q_scratch,
+            );
             add_slice_f32(&mut h, &proj);
             for t in 0..seq_len {
                 layer_norm_inplace(
@@ -398,15 +280,21 @@ impl BgeZhEngine {
                 );
             }
 
-            layer
-                .ffn_up_w
-                .linear_batch(&h, seq_len, &layer.ffn_up_b, &mut mid, &mut q_scratch);
+            layer.ffn_up_w.linear_batch_with_xq(
+                &h,
+                seq_len,
+                Some(&layer.ffn_up_b),
+                &mut mid,
+                &mut xq_buf,
+                &mut q_scratch,
+            );
             gelu_exact_inplace(&mut mid);
-            layer.ffn_down_w.linear_batch(
+            layer.ffn_down_w.linear_batch_with_xq(
                 &mid,
                 seq_len,
-                &layer.ffn_down_b,
+                Some(&layer.ffn_down_b),
                 &mut proj,
+                &mut xq_buf,
                 &mut q_scratch,
             );
             add_slice_f32(&mut h, &proj);

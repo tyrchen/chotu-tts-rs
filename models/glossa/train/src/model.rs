@@ -1,7 +1,7 @@
 //! Batched differentiable `tensa 0.21+` GPU training graph for Glossa, strictly matching
 //! `glossa-core::engine` tensor-for-tensor:
 //! - Factorized Shared Vocab (`V x r -> d_model`) via GPU `index_select` + `linear`
-//! - `2x3` Looped Deep Encoder (fused `rms_norm`, half-split `rope_1d`, batched `masked_sdpa`,
+//! - `2x3` Looped Deep Encoder (fused `rms_norm`, half-split `rope_1d`, batched `fused_encoder_self_attn`,
 //!   fused `swiglu_mlp`, `enc_step_emb` & `enc_step_scale`)
 //! - 2-layer Pointer-SSRU Decoder (`O(log T)` fused affine recurrence scan, Cross-Attention with
 //!   padding mask, fused `swiglu_mlp`, explicit Pointer-Copy Gate over `<G>...</T>` gloss spans)
