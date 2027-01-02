@@ -2,7 +2,9 @@ import {
   Bot,
   Cpu,
   FileAudio,
+  Languages,
   Loader2,
+  Lock,
   Mic,
   MicOff,
   Radio,
@@ -26,8 +28,11 @@ import { useMicCapture } from "../../lib/useMicCapture";
 import type { PluginWorkspaceProps } from "../types";
 import {
   DEFAULT_WAKE_WORDS,
+  DEMO_AUDIO_PRESETS,
   GTCRN_HOP_SAMPLES,
   SAMPLE_RATE_16K,
+  STAGE_IDS,
+  TOTAL_STAGES,
   TTS_SAMPLE_RATE,
   VAD_CHUNK_SAMPLES,
   VOICE_OPTIONS,
@@ -37,22 +42,34 @@ import {
   createEmptyEngines,
   createInitialStages,
   disposeVoiceEngines,
+  formatAsrEngineLabel,
+  formatPrivacyTelemetryBadge,
+  formatTurnTelemetry,
   formatVadAndDenoiseMs,
+  inferLangFromVoice,
   isCorePipelineReady,
   loadCoreVoiceEngines,
+  loadOptionalMoonshine,
+  loadOptionalOpenMedPii,
   loadOptionalSmolLm2,
   loadOptionalTinyAsr,
   loadOptionalTinyStories,
+  redactWithOpenMedPii,
+  resolveAsrEngine,
   runStage4Turn,
   selectVoiceForLang,
   streamSmolLm2Reply,
   streamTinyStoriesReply,
   synthesizeChotuReply,
+  transcribeWithMoonshine,
   transcribeWithTinyAsr,
   type AcousticStats,
+  type AsrEngineMode,
   type ChatMessage,
   type DownloadProgress,
   type LlmMode,
+  type PrivacyRedactionReport,
+  type ResolvedAsrEngine,
   type StageTelemetry,
   type VoiceAgentEngines,
 } from "./pipeline";
@@ -67,8 +84,12 @@ export function VoiceAgentWorkspace(_props: PluginWorkspaceProps) {
   const [wakeWordNames, setWakeWordNames] = useState<string[]>([...DEFAULT_WAKE_WORDS]);
   const [injectNoise, setInjectNoise] = useState(true);
   const [denoiseEnabled, setDenoiseEnabled] = useState(true);
+  const [asrMode, setAsrMode] = useState<AsrEngineMode>("auto");
+  const [activeAsrEngine, setActiveAsrEngine] = useState<ResolvedAsrEngine>("none");
+  const [asrSpeedLabel, setAsrSpeedLabel] = useState<string | null>(null);
+  const [privacyGuardEnabled, setPrivacyGuardEnabled] = useState(false);
+  const [lastPrivacyReport, setLastPrivacyReport] = useState<PrivacyRedactionReport | null>(null);
   const [llmMode, setLlmMode] = useState<LlmMode>("lite");
-  const [useTinyAsr, setUseTinyAsr] = useState(false);
   const [voiceId, setVoiceId] = useState("af_heart");
 
   // Stage telemetry & live signals
@@ -114,10 +135,17 @@ export function VoiceAgentWorkspace(_props: PluginWorkspaceProps) {
   const abortLlmRef = useRef(false);
   const msgIdRef = useRef(0);
 
+  // Fresh refs to avoid stale closures in streaming mic callbacks
   const denoiseEnabledRef = useRef(denoiseEnabled);
   denoiseEnabledRef.current = denoiseEnabled;
   const selectedWakeIdxRef = useRef(selectedWakeIdx);
   selectedWakeIdxRef.current = selectedWakeIdx;
+  const asrModeRef = useRef(asrMode);
+  asrModeRef.current = asrMode;
+  const privacyGuardEnabledRef = useRef(privacyGuardEnabled);
+  privacyGuardEnabledRef.current = privacyGuardEnabled;
+  const voiceIdRef = useRef(voiceId);
+  voiceIdRef.current = voiceId;
 
   const setStage = useCallback((id: number, patch: Partial<StageTelemetry>) => {
     setStages((prev) => ({
@@ -154,6 +182,16 @@ export function VoiceAgentWorkspace(_props: PluginWorkspaceProps) {
     [loaderCallbacks],
   );
 
+  const ensureMoonshine = useCallback(
+    () => loadOptionalMoonshine(enginesRef.current, loaderCallbacks(() => !mountedRef.current)),
+    [loaderCallbacks],
+  );
+
+  const ensureOpenMedPii = useCallback(
+    () => loadOptionalOpenMedPii(enginesRef.current, loaderCallbacks(() => !mountedRef.current)),
+    [loaderCallbacks],
+  );
+
   const ensureTinyStories = useCallback(
     () => loadOptionalTinyStories(enginesRef.current, loaderCallbacks(() => !mountedRef.current)),
     [loaderCallbacks],
@@ -181,49 +219,255 @@ export function VoiceAgentWorkspace(_props: PluginWorkspaceProps) {
     };
   }, [loadVoiceEmbedding, loaderCallbacks, playback.stop]);
 
-  const handleToggleAsr = useCallback(async () => {
-    const next = !useTinyAsr;
-    setUseTinyAsr(next);
-    if (next && !enginesRef.current.asr) {
-      await ensureTinyAsr();
-    } else if (!next && !enginesRef.current.asr) {
-      setStage(5, { state: "standby", detail: "Prompt / Demo Ready" });
-    }
-  }, [ensureTinyAsr, setStage, useTinyAsr]);
+  const handleSelectAsrMode = useCallback(
+    async (next: AsrEngineMode) => {
+      setAsrMode(next);
+      asrModeRef.current = next;
+      if (next === "moonshine") {
+        setActiveAsrEngine("moonshine");
+        if (!enginesRef.current.moonshine) {
+          await ensureMoonshine();
+        } else {
+          setStage(STAGE_IDS.ASR, {
+            state: "ready",
+            detail: "Ready · Moonshine 27M (17.2 MiB Q4)",
+          });
+        }
+      } else if (next === "tinyasr") {
+        setActiveAsrEngine("tinyasr");
+        if (!enginesRef.current.asr) {
+          await ensureTinyAsr();
+        } else {
+          setStage(STAGE_IDS.ASR, {
+            state: "ready",
+            detail: "Ready · TinyASR-ZH 18.5 MB",
+          });
+        }
+      } else if (next === "auto") {
+        const inferred = resolveAsrEngine("auto", inferLangFromVoice(voiceIdRef.current));
+        setActiveAsrEngine(inferred);
+        setStage(STAGE_IDS.ASR, {
+          state: "standby",
+          detail: "Auto (Lazy EN Moonshine / ZH TinyASR)",
+        });
+      } else {
+        setActiveAsrEngine("none");
+        setStage(STAGE_IDS.ASR, { state: "standby", detail: "Off · Demo Transcript (0 MB)" });
+      }
+    },
+    [ensureMoonshine, ensureTinyAsr, setStage],
+  );
+
+  const handleTogglePrivacyGuard = useCallback(
+    async (explicit?: boolean) => {
+      const next = explicit ?? !privacyGuardEnabledRef.current;
+      setPrivacyGuardEnabled(next);
+      privacyGuardEnabledRef.current = next;
+      if (next) {
+        if (!enginesRef.current.pii) {
+          await ensureOpenMedPii();
+        } else {
+          setStage(STAGE_IDS.PRIVACY_GUARD, {
+            state: "ready",
+            detail: "Ready · OpenMed-PII 33M (54 cls)",
+          });
+        }
+      } else {
+        setLastPrivacyReport(null);
+        setStage(STAGE_IDS.PRIVACY_GUARD, {
+          state: "standby",
+          latencyMs: null,
+          detail: "OpenMed-PII 33M (Off)",
+        });
+      }
+    },
+    [ensureOpenMedPii, setStage],
+  );
 
   const handleSelectLlmMode = useCallback(
     async (next: LlmMode) => {
       setLlmMode(next);
       if (next === "tinystories") {
         if (!enginesRef.current.llm) await ensureTinyStories();
-        else setStage(6, { state: "ready", detail: "Ready · TinyStories 38 MB" });
+        else setStage(STAGE_IDS.LLM, { state: "ready", detail: "Ready · TinyStories 38 MB Q4" });
       } else if (next === "smollm2") {
         if (!enginesRef.current.smollm2) await ensureSmolLm2();
-        else setStage(6, { state: "ready", detail: "Ready · SmolLM2 69 MB Q4" });
+        else setStage(STAGE_IDS.LLM, { state: "ready", detail: "Ready · SmolLM2 69 MB Q4" });
       } else {
-        setStage(6, { state: "standby", detail: "Lite Mode (<10 MB)" });
+        setStage(STAGE_IDS.LLM, { state: "standby", detail: "Lite Mode (<10 MB)" });
       }
     },
     [ensureSmolLm2, ensureTinyStories, setStage],
   );
 
   // -------------------------------------------------------------------------
-  // Stage 6 (LLM) + Stage 7 (Chotu-TTS)
+  // Stage 5 (Bilingual ASR) & Stage 6 (Privacy Guard: OpenMed-PII 33M)
   // -------------------------------------------------------------------------
 
-  const runLlmAndTts = useCallback(
+  const runBilingualAsr = useCallback(
     async (
-      userText: string,
+      pcm16k: Float32Array,
+      turnLang: "en" | "zh",
+      fallbackTranscript: string,
+      padMs: number,
+    ): Promise<{
+      text: string;
+      resolvedEngine: ResolvedAsrEngine;
+      latencyMs: number;
+      speedLabel: string | null;
+      sourceSuffix: string;
+    }> => {
+      const target = resolveAsrEngine(asrModeRef.current, turnLang);
+      setActiveAsrEngine(target);
+
+      if (target === "moonshine") {
+        const moonshine = await ensureMoonshine();
+        if (moonshine) {
+          setStage(STAGE_IDS.ASR, { state: "running", detail: "Moonshine-Tiny 27M..." });
+          const res = transcribeWithMoonshine(moonshine, pcm16k, fallbackTranscript, padMs);
+          const speedLabel = `${res.xrt.toFixed(1)}× RT`;
+          setAsrSpeedLabel(speedLabel);
+          setStage(STAGE_IDS.ASR, {
+            state: "done",
+            latencyMs: res.latencyMs,
+            detail: `Moonshine · ${speedLabel} · ${res.latencyMs.toFixed(0)} ms`,
+          });
+          return {
+            text: res.text,
+            resolvedEngine: "moonshine",
+            latencyMs: res.latencyMs,
+            speedLabel,
+            sourceSuffix: "Moonshine 27M",
+          };
+        }
+      } else if (target === "tinyasr") {
+        const asr = await ensureTinyAsr();
+        if (asr) {
+          setStage(STAGE_IDS.ASR, { state: "running", detail: "TinyASR-ZH transcribing..." });
+          const res = transcribeWithTinyAsr(asr, pcm16k, fallbackTranscript, padMs);
+          setAsrSpeedLabel(null);
+          setStage(STAGE_IDS.ASR, {
+            state: "done",
+            latencyMs: res.latencyMs,
+            detail: `TinyASR-ZH · ${res.latencyMs.toFixed(0)} ms`,
+          });
+          return {
+            text: res.text,
+            resolvedEngine: "tinyasr",
+            latencyMs: res.latencyMs,
+            speedLabel: null,
+            sourceSuffix: "TinyASR-ZH",
+          };
+        }
+      }
+
+      setAsrSpeedLabel(null);
+      setStage(STAGE_IDS.ASR, { state: "done", latencyMs: 0, detail: "Demo Transcript (0 MB)" });
+      return {
+        text: fallbackTranscript,
+        resolvedEngine: "none",
+        latencyMs: 0,
+        speedLabel: null,
+        sourceSuffix: "Demo Transcript",
+      };
+    },
+    [ensureMoonshine, ensureTinyAsr, setStage],
+  );
+
+  const runPrivacyGuardStage = useCallback(
+    async (
+      rawUtterance: string,
+      guardEnabled: boolean,
+    ): Promise<{
+      safePrompt: string;
+      report: PrivacyRedactionReport | null;
+      blocked: boolean;
+    }> => {
+      if (!guardEnabled) {
+        setLastPrivacyReport(null);
+        setStage(STAGE_IDS.PRIVACY_GUARD, {
+          state: "standby",
+          latencyMs: 0,
+          detail: "Bypassed (Off)",
+        });
+        return { safePrompt: rawUtterance, report: null, blocked: false };
+      }
+
+      setStage(STAGE_IDS.PRIVACY_GUARD, {
+        state: "running",
+        detail: "Scanning 54 PII classes...",
+      });
+      await new Promise<void>((r) => setTimeout(r, 0));
+
+      const pii = await ensureOpenMedPii();
+      if (!pii) {
+        setStage(STAGE_IDS.PRIVACY_GUARD, {
+          state: "error",
+          detail: "Blocked · OpenMed-PII failed to load",
+        });
+        return { safePrompt: "", report: null, blocked: true };
+      }
+
+      const report = redactWithOpenMedPii(pii, rawUtterance, 0.5);
+      setLastPrivacyReport(report);
+      setStage(STAGE_IDS.PRIVACY_GUARD, {
+        state: "done",
+        latencyMs: report.latencyMs,
+        detail: formatPrivacyTelemetryBadge(report),
+      });
+      return { safePrompt: report.redactedPrompt, report, blocked: false };
+    },
+    [ensureOpenMedPii, setStage],
+  );
+
+  // -------------------------------------------------------------------------
+  // Stage 6 (Privacy Guard) + Stage 7 (LLM) + Stage 8 (Chotu-TTS)
+  // -------------------------------------------------------------------------
+
+  const runGuardedLlmAndTts = useCallback(
+    async (
+      rawUserText: string,
       turnLang: "en" | "zh",
       sourceBadge: string,
       acousticStats: AcousticStats,
       pipelineStartMs: number,
+      guardEnabledOverride?: boolean,
     ) => {
+      const guardEnabled = guardEnabledOverride ?? privacyGuardEnabledRef.current;
+      const { safePrompt, report, blocked } = await runPrivacyGuardStage(rawUserText, guardEnabled);
+      if (blocked) {
+        const assistantMsgId = ++msgIdRef.current;
+        setMessages((prev) => [
+          ...prev,
+          {
+            id: assistantMsgId,
+            role: "assistant",
+            text:
+              turnLang === "zh"
+                ? "隐私守卫已拦截本次发送：OpenMed-PII 33M 模型尚未加载成功，已阻止未脱敏文本进入大模型与对话记录。"
+                : "Privacy Guard blocked this turn: OpenMed-PII 33M could not be loaded, so unredacted text was kept out of the LLM and chat history.",
+            sourceBadge: "Privacy Guard",
+            lang: turnLang,
+          },
+        ]);
+        return;
+      }
+
+      // Update Stage 5 transcript preview with the privacy-safe text so raw PII never lingers in UI
+      setAsrTranscript(safePrompt);
+
       const userMsgId = ++msgIdRef.current;
       const assistantMsgId = ++msgIdRef.current;
       setMessages((prev) => [
         ...prev,
-        { id: userMsgId, role: "user", text: userText, sourceBadge, lang: turnLang },
+        {
+          id: userMsgId,
+          role: "user",
+          text: safePrompt,
+          sourceBadge,
+          lang: turnLang,
+          privacyReport: report ?? undefined,
+        },
         {
           id: assistantMsgId,
           role: "assistant",
@@ -238,7 +482,7 @@ export function VoiceAgentWorkspace(_props: PluginWorkspaceProps) {
         },
       ]);
 
-      setStage(6, { state: "running", detail: "Generating reply..." });
+      setStage(STAGE_IDS.LLM, { state: "running", detail: "Generating reply..." });
       const tLlm0 = performance.now();
       let replyText = "";
 
@@ -252,12 +496,17 @@ export function VoiceAgentWorkspace(_props: PluginWorkspaceProps) {
         const smol = await ensureSmolLm2();
         if (smol) {
           abortLlmRef.current = false;
-          const res = await streamSmolLm2Reply(smol, userText, () => abortLlmRef.current, updateReply);
+          const res = await streamSmolLm2Reply(
+            smol,
+            safePrompt,
+            () => abortLlmRef.current,
+            updateReply,
+          );
           replyText = res.replyText;
           const finalTps =
             res.generatedTokens > 0 ? (res.generatedTokens * 1000) / Math.max(1, res.elapsedMs) : 0;
           setLlmTps(`${finalTps.toFixed(1)} tok/s`);
-          setStage(6, {
+          setStage(STAGE_IDS.LLM, {
             state: "done",
             latencyMs: res.elapsedMs,
             detail: `SmolLM2 · ${res.generatedTokens} tok · ${finalTps.toFixed(1)} tok/s`,
@@ -269,7 +518,7 @@ export function VoiceAgentWorkspace(_props: PluginWorkspaceProps) {
           abortLlmRef.current = false;
           const res = await streamTinyStoriesReply(
             llm,
-            userText,
+            safePrompt,
             () => abortLlmRef.current,
             updateReply,
           );
@@ -277,7 +526,7 @@ export function VoiceAgentWorkspace(_props: PluginWorkspaceProps) {
           const finalTps =
             res.generatedTokens > 0 ? (res.generatedTokens * 1000) / Math.max(1, res.elapsedMs) : 0;
           setLlmTps(`${finalTps.toFixed(0)} tok/s`);
-          setStage(6, {
+          setStage(STAGE_IDS.LLM, {
             state: "done",
             latencyMs: res.elapsedMs,
             detail: `${res.generatedTokens} tok · ${finalTps.toFixed(0)} tok/s`,
@@ -286,7 +535,10 @@ export function VoiceAgentWorkspace(_props: PluginWorkspaceProps) {
       }
 
       if (!replyText) {
-        replyText = buildDeterministicReply(userText, turnLang, acousticStats);
+        replyText = buildDeterministicReply(safePrompt, turnLang, {
+          ...acousticStats,
+          redactedCount: report?.redactedCount ?? 0,
+        });
         const pieces = turnLang === "zh" ? Array.from(replyText) : replyText.split(" ");
         const stepSize = turnLang === "zh" ? 4 : 2;
         let acc = "";
@@ -302,21 +554,25 @@ export function VoiceAgentWorkspace(_props: PluginWorkspaceProps) {
         const pseudoTps = (pieces.length * 1000) / Math.max(1, llmMs);
         setLlmTokenCount(pieces.length);
         setLlmTps(`${pseudoTps.toFixed(0)} tok/s (Lite)`);
-        setStage(6, { state: "done", latencyMs: llmMs, detail: `Lite · ${llmMs.toFixed(0)} ms` });
+        setStage(STAGE_IDS.LLM, {
+          state: "done",
+          latencyMs: llmMs,
+          detail: `Lite · ${llmMs.toFixed(0)} ms`,
+        });
       }
 
-      // Stage 7: Chotu-TTS 909 KB Voice Reply
+      // Stage 8: Chotu-TTS 909 KB Voice Reply
       const { chotu, g2p } = enginesRef.current;
       if (chotu && g2p && replyText.trim()) {
-        setStage(7, { state: "running", detail: "Synthesizing 24 kHz voice..." });
+        setStage(STAGE_IDS.TTS, { state: "running", detail: "Synthesizing 24 kHz voice..." });
         await new Promise<void>((r) => setTimeout(r, 0));
         try {
-          const voiceVec = await loadVoiceEmbedding(selectVoiceForLang(voiceId, turnLang));
+          const voiceVec = await loadVoiceEmbedding(selectVoiceForLang(voiceIdRef.current, turnLang));
           const synth = synthesizeChotuReply(chotu, g2p, replyText, voiceVec);
           if (synth) {
             setReplyPcm(synth.pcm24k);
             setTtsSpeed(`${synth.xrt.toFixed(1)}× RT · ${synth.audioSec.toFixed(1)}s`);
-            setStage(7, {
+            setStage(STAGE_IDS.TTS, {
               state: "done",
               latencyMs: synth.ttsMs,
               detail: `${synth.xrt.toFixed(1)}× RT · ${synth.ttsMs.toFixed(0)} ms`,
@@ -337,10 +593,10 @@ export function VoiceAgentWorkspace(_props: PluginWorkspaceProps) {
             );
             playTrack(synth.pcm24k, TTS_SAMPLE_RATE, "reply");
           } else {
-            setStage(7, { state: "ready", detail: "Empty phoneme sequence" });
+            setStage(STAGE_IDS.TTS, { state: "ready", detail: "Empty phoneme sequence" });
           }
         } catch (err) {
-          setStage(7, {
+          setStage(STAGE_IDS.TTS, {
             state: "error",
             detail: err instanceof Error ? err.message : "TTS failed",
           });
@@ -349,11 +605,19 @@ export function VoiceAgentWorkspace(_props: PluginWorkspaceProps) {
         setE2eMs(performance.now() - pipelineStartMs);
       }
     },
-    [ensureSmolLm2, ensureTinyStories, llmMode, loadVoiceEmbedding, playTrack, setStage, voiceId],
+    [
+      ensureSmolLm2,
+      ensureTinyStories,
+      llmMode,
+      loadVoiceEmbedding,
+      playTrack,
+      runPrivacyGuardStage,
+      setStage,
+    ],
   );
 
   // -------------------------------------------------------------------------
-  // Full 7-Stage Audio Pipeline Runner (Demo Turn)
+  // Full 8-Stage Audio Pipeline Runner (Demo Turn)
   // -------------------------------------------------------------------------
 
   const runFullAudioPipeline = useCallback(
@@ -379,7 +643,7 @@ export function VoiceAgentWorkspace(_props: PluginWorkspaceProps) {
 
       try {
         // Stage 1: OpenWakeWord
-        setStage(1, { state: "running", detail: "Scanning wake word..." });
+        setStage(STAGE_IDS.WAKE_WORD, { state: "running", detail: "Scanning wake word..." });
         const t1 = performance.now();
         if (oww) {
           oww.reset();
@@ -389,7 +653,7 @@ export function VoiceAgentWorkspace(_props: PluginWorkspaceProps) {
           const ms1 = performance.now() - t1;
           setWakeProb(Math.max(scores[idx] ?? 0, maxScore, 0.92));
           setWakeTriggered(true);
-          setStage(1, {
+          setStage(STAGE_IDS.WAKE_WORD, {
             state: "done",
             latencyMs: ms1,
             detail: `${wakeWordNames[selectedWakeIdx] ?? "Wake"} · ${ms1.toFixed(1)} ms`,
@@ -397,7 +661,7 @@ export function VoiceAgentWorkspace(_props: PluginWorkspaceProps) {
         } else {
           setWakeProb(1.0);
           setWakeTriggered(true);
-          setStage(1, {
+          setStage(STAGE_IDS.WAKE_WORD, {
             state: "done",
             latencyMs: performance.now() - t1,
             detail: `Armed (${wakeWordNames[selectedWakeIdx] ?? "Hey Jarvis"})`,
@@ -407,7 +671,7 @@ export function VoiceAgentWorkspace(_props: PluginWorkspaceProps) {
 
         // Stage 2: Silero VAD v5
         let activeFrames = 0;
-        setStage(2, { state: "running", detail: "Running 32 ms VAD..." });
+        setStage(STAGE_IDS.VAD, { state: "running", detail: "Running 32 ms VAD..." });
         if (vad) {
           const t2 = performance.now();
           vad.reset();
@@ -421,13 +685,13 @@ export function VoiceAgentWorkspace(_props: PluginWorkspaceProps) {
           }
           setVadProb(peakProb);
           setVadFrames({ active: activeFrames, total: probs.length });
-          setStage(2, {
+          setStage(STAGE_IDS.VAD, {
             state: "done",
             latencyMs: ms2,
             detail: `${activeFrames}/${probs.length} frames · ${ms2.toFixed(1)} ms`,
           });
         } else {
-          setStage(2, { state: "standby", detail: "VAD not ready" });
+          setStage(STAGE_IDS.VAD, { state: "standby", detail: "VAD not ready" });
         }
         await new Promise<void>((r) => setTimeout(r, 0));
 
@@ -435,7 +699,7 @@ export function VoiceAgentWorkspace(_props: PluginWorkspaceProps) {
         let workingPcm = rawPcm16k;
         let snrGainLabel = "Bypassed";
         if (denoiseEnabled && gtcrn) {
-          setStage(3, { state: "running", detail: "Suppressing noise..." });
+          setStage(STAGE_IDS.DENOISE, { state: "running", detail: "Suppressing noise..." });
           const t3 = performance.now();
           gtcrn.reset();
           const cleanOut = gtcrn.denoise_pcm(rawPcm16k);
@@ -452,7 +716,7 @@ export function VoiceAgentWorkspace(_props: PluginWorkspaceProps) {
             snrGainLabel = `${deltaDb.toFixed(1)} dB RMS`;
           }
           setDenoiseMetric(snrGainLabel);
-          setStage(3, {
+          setStage(STAGE_IDS.DENOISE, {
             state: "done",
             latencyMs: ms3,
             detail: `${snrGainLabel} · ${ms3.toFixed(1)} ms`,
@@ -460,37 +724,34 @@ export function VoiceAgentWorkspace(_props: PluginWorkspaceProps) {
         } else {
           setDenoisedPcm(rawPcm16k);
           setDenoiseMetric("Bypassed");
-          setStage(3, { state: "standby", latencyMs: 0, detail: "Bypassed" });
+          setStage(STAGE_IDS.DENOISE, { state: "standby", latencyMs: 0, detail: "Bypassed" });
         }
         await new Promise<void>((r) => setTimeout(r, 0));
 
         // Stage 4: Smart Turn v3
-        if (turn) setStage(4, { state: "running", detail: "Scoring turn end..." });
+        if (turn) setStage(STAGE_IDS.SMART_TURN, { state: "running", detail: "Scoring turn end..." });
         const s4 = runStage4Turn(turn, workingPcm, 0.88);
         setTurnProb(turn ? s4.prob : null);
-        setStage(4, { state: s4.state, latencyMs: s4.latencyMs, detail: s4.detail });
+        setStage(STAGE_IDS.SMART_TURN, {
+          state: s4.state,
+          latencyMs: s4.latencyMs,
+          detail: s4.detail,
+        });
         await new Promise<void>((r) => setTimeout(r, 0));
 
-        // Stage 5: TinyASR (optional)
-        let recognized = options.fallbackTranscript;
-        if (useTinyAsr || enginesRef.current.asr) {
-          const asr = await ensureTinyAsr();
-          if (asr) {
-            setStage(5, { state: "running", detail: "Transcribing speech..." });
-            const { text, latencyMs } = transcribeWithTinyAsr(asr, workingPcm, recognized, 160);
-            recognized = text;
-            setAsrTranscript(recognized);
-            setStage(5, { state: "done", latencyMs, detail: `TinyASR · ${latencyMs.toFixed(0)} ms` });
-          }
-        } else {
-          setAsrTranscript(recognized);
-          setStage(5, { state: "done", latencyMs: 0, detail: "Demo Transcript (0 MB)" });
-        }
-
-        await runLlmAndTts(
-          recognized,
+        // Stage 5: Bilingual ASR (Moonshine-Tiny 27M EN / TinyASR ZH / Auto)
+        const asrRes = await runBilingualAsr(
+          workingPcm,
           options.turnLang,
-          options.sourceBadge,
+          options.fallbackTranscript,
+          160,
+        );
+
+        const detectedLang: "en" | "zh" = containsCjk(asrRes.text) ? "zh" : options.turnLang;
+        await runGuardedLlmAndTts(
+          asrRes.text,
+          detectedLang,
+          `${options.sourceBadge} · ${asrRes.sourceSuffix}`,
           { speechFrames: activeFrames, snrGain: snrGainLabel, turnProb: s4.prob },
           tPipeline0,
         );
@@ -501,12 +762,11 @@ export function VoiceAgentWorkspace(_props: PluginWorkspaceProps) {
     },
     [
       denoiseEnabled,
-      ensureTinyAsr,
       playback.stop,
-      runLlmAndTts,
+      runBilingualAsr,
+      runGuardedLlmAndTts,
       selectedWakeIdx,
       setStage,
-      useTinyAsr,
       wakeWordNames,
     ],
   );
@@ -514,12 +774,13 @@ export function VoiceAgentWorkspace(_props: PluginWorkspaceProps) {
   const runDemoTurn = useCallback(
     async (demoLang: "en" | "zh") => {
       if (busyRef.current) return;
-      const sampleUrl = demoLang === "en" ? "./samples/en_demo.wav" : "./samples/zh_demo.wav";
-      const res = await fetch(sampleUrl);
+      const preset = DEMO_AUDIO_PRESETS[demoLang];
+      const res = await fetch(preset.url);
       if (!res.ok) return;
       const { pcm16k } = await decodeAudioBlobTo16k(await res.arrayBuffer());
       const input = injectNoise ? mixWhiteNoise(pcm16k, 5, 0x51a7beef) : pcm16k;
-      setVoiceId(demoLang === "zh" ? "zf_wenjing" : "af_heart");
+      setVoiceId(preset.defaultVoice);
+      voiceIdRef.current = preset.defaultVoice;
 
       await runFullAudioPipeline(input, {
         cleanRef: injectNoise ? pcm16k : null,
@@ -532,43 +793,48 @@ export function VoiceAgentWorkspace(_props: PluginWorkspaceProps) {
             : injectNoise
               ? "Demo ZH (+5 dB Noise)"
               : "Demo ZH",
-        fallbackTranscript:
-          demoLang === "en"
-            ? "Hey Jarvis, how fast is this local voice pipeline?"
-            : "你好，请介绍一下浏览器里这套七级纯离线语音智能体。",
+        fallbackTranscript: preset.fallbackTranscript,
       });
     },
     [injectNoise, runFullAudioPipeline],
   );
 
   const runTextTurn = useCallback(
-    async (customText?: string) => {
+    async (customText?: string, forceEnablePrivacy?: boolean) => {
       const prompt = (customText ?? textInput).trim();
       if (!prompt || busyRef.current) return;
       busyRef.current = true;
       setIsPipelineBusy(true);
       setTextInput("");
+
+      let guardEnabled = privacyGuardEnabledRef.current;
+      if (forceEnablePrivacy && !guardEnabled) {
+        setPrivacyGuardEnabled(true);
+        privacyGuardEnabledRef.current = true;
+        guardEnabled = true;
+      }
+
       const turnLang: "en" | "zh" = containsCjk(prompt) ? "zh" : "en";
-      setAsrTranscript(prompt);
-      setStage(5, { state: "done", latencyMs: 0, detail: "Text Input" });
+      setStage(STAGE_IDS.ASR, { state: "done", latencyMs: 0, detail: "Text Input" });
       try {
-        await runLlmAndTts(
+        await runGuardedLlmAndTts(
           prompt,
           turnLang,
-          "Text Prompt",
+          forceEnablePrivacy ? "PII Quick Test" : "Text Prompt",
           {
             speechFrames: vadFrames.active || 24,
             snrGain: denoiseMetric,
             turnProb: turnProb ?? 0.96,
           },
           performance.now(),
+          guardEnabled,
         );
       } finally {
         busyRef.current = false;
         setIsPipelineBusy(false);
       }
     },
-    [denoiseMetric, runLlmAndTts, setStage, textInput, turnProb, vadFrames.active],
+    [denoiseMetric, runGuardedLlmAndTts, setStage, textInput, turnProb, vadFrames.active],
   );
 
   // -------------------------------------------------------------------------
@@ -607,7 +873,11 @@ export function VoiceAgentWorkspace(_props: PluginWorkspaceProps) {
             micArmedRef.current = true;
             setWakeTriggered(true);
             setMicStateLabel("Wake Detected · Listening...");
-            setStage(1, { state: "done", latencyMs: 1.2, detail: `Wake ${(p * 100).toFixed(0)}%` });
+            setStage(STAGE_IDS.WAKE_WORD, {
+              state: "done",
+              latencyMs: 1.2,
+              detail: `Wake ${(p * 100).toFixed(0)}%`,
+            });
           }
         }
       }
@@ -619,7 +889,9 @@ export function VoiceAgentWorkspace(_props: PluginWorkspaceProps) {
         for (let i = 0; i < r16.length; i++) gbuf.push(r16[i] ?? 0);
         const denoisedPieces: Float32Array[] = [];
         while (gbuf.length >= GTCRN_HOP_SAMPLES) {
-          denoisedPieces.push(gtcrn.process_frame(new Float32Array(gbuf.splice(0, GTCRN_HOP_SAMPLES))));
+          denoisedPieces.push(
+            gtcrn.process_frame(new Float32Array(gbuf.splice(0, GTCRN_HOP_SAMPLES))),
+          );
         }
         if (denoisedPieces.length > 0) processedChunk = concatFloat32(denoisedPieces);
       }
@@ -673,41 +945,30 @@ export function VoiceAgentWorkspace(_props: PluginWorkspaceProps) {
               setInputPcm(rawUtterance.length > 0 ? rawUtterance : utterance);
               setDenoisedPcm(utterance);
               try {
-                if (turn) setStage(4, { state: "running", detail: "Smart Turn..." });
+                if (turn) setStage(STAGE_IDS.SMART_TURN, { state: "running", detail: "Smart Turn..." });
                 const s4 = runStage4Turn(turn, utterance, 0.85);
                 if (turn) {
                   setTurnProb(s4.prob);
-                  setStage(4, { state: s4.state, latencyMs: s4.latencyMs, detail: s4.detail });
+                  setStage(STAGE_IDS.SMART_TURN, {
+                    state: s4.state,
+                    latencyMs: s4.latencyMs,
+                    detail: s4.detail,
+                  });
                 }
 
-                let transcript = "Live voice utterance captured on-device.";
-                if (useTinyAsr || enginesRef.current.asr) {
-                  const asr = await ensureTinyAsr();
-                  if (asr) {
-                    setStage(5, { state: "running", detail: "Transcribing..." });
-                    const { text, latencyMs } = transcribeWithTinyAsr(asr, utterance, transcript, 150);
-                    transcript = text;
-                    setAsrTranscript(transcript);
-                    setStage(5, {
-                      state: "done",
-                      latencyMs,
-                      detail: `TinyASR · ${latencyMs.toFixed(0)} ms`,
-                    });
-                  }
-                } else {
-                  setAsrTranscript(transcript);
-                  setStage(5, { state: "done", latencyMs: 0, detail: "Mic Utterance" });
-                }
+                const micLangHint = inferLangFromVoice(voiceIdRef.current);
+                const asrRes = await runBilingualAsr(
+                  utterance,
+                  micLangHint,
+                  "Live voice utterance captured on-device.",
+                  150,
+                );
 
-                const turnLang: "en" | "zh" = containsCjk(transcript)
-                  ? "zh"
-                  : voiceId.startsWith("z")
-                    ? "zh"
-                    : "en";
-                await runLlmAndTts(
-                  transcript,
+                const turnLang: "en" | "zh" = containsCjk(asrRes.text) ? "zh" : micLangHint;
+                await runGuardedLlmAndTts(
+                  asrRes.text,
                   turnLang,
-                  "Live Microphone",
+                  `Live Mic · ${asrRes.sourceSuffix}`,
                   {
                     speechFrames: capturedFrames,
                     snrGain: denoiseEnabledRef.current ? "GTCRN Active" : "Bypassed",
@@ -740,7 +1001,7 @@ export function VoiceAgentWorkspace(_props: PluginWorkspaceProps) {
     setWakeTriggered(true);
     setWakeProb(0.99);
     micArmedRef.current = true;
-    setStage(1, {
+    setStage(STAGE_IDS.WAKE_WORD, {
       state: "done",
       latencyMs: 0,
       detail: `Triggered (${wakeWordNames[selectedWakeIdx] ?? "Hey Jarvis"})`,
@@ -786,6 +1047,8 @@ export function VoiceAgentWorkspace(_props: PluginWorkspaceProps) {
     setDenoiseMetric("—");
     setTurnProb(null);
     setAsrTranscript("");
+    setAsrSpeedLabel(null);
+    setLastPrivacyReport(null);
     setLlmTps("—");
     setLlmTokenCount(0);
     setTtsSpeed("—");
@@ -805,6 +1068,18 @@ export function VoiceAgentWorkspace(_props: PluginWorkspaceProps) {
   const coreReady = useMemo(() => isCorePipelineReady(stages), [stages]);
   const vadAndDenoiseMs = useMemo(() => formatVadAndDenoiseMs(stages), [stages]);
 
+  const turnTelemetry = useMemo(
+    () =>
+      formatTurnTelemetry({
+        asrEngine: activeAsrEngine,
+        asrLatencyMs: stages[STAGE_IDS.ASR]?.latencyMs ?? null,
+        asrSpeedLabel,
+        privacy: lastPrivacyReport,
+        e2eMs,
+      }),
+    [activeAsrEngine, asrSpeedLabel, e2eMs, lastPrivacyReport, stages],
+  );
+
   return (
     <div className="space-y-5">
       {/* Top Control & Mode Card */}
@@ -815,16 +1090,21 @@ export function VoiceAgentWorkspace(_props: PluginWorkspaceProps) {
               <Bot className="h-5 w-5" />
             </div>
             <div>
-              <h2 className="text-base font-semibold text-ink">
+              <div className="flex flex-wrap items-center gap-2">
+                <h2 className="text-base font-semibold text-ink">
+                  {t({
+                    en: "On-Device Voice Agent 2.0 · Bilingual ASR + Privacy Guard",
+                    zh: "端侧全离线语音智能体 2.0 · 双语识别 + 隐私脱敏守卫",
+                  })}
+                </h2>
+                <span className="rounded-full border border-accent/40 bg-accent/10 px-2 py-0.5 font-mono text-[10px] font-semibold text-accent">
+                  v2.0 · 8 WASM Stages
+                </span>
+              </div>
+              <p className="mt-0.5 text-xs text-ink-muted">
                 {t({
-                  en: "On-Device Voice Agent · 7-Stage Pure-Rust WASM Pipeline",
-                  zh: "端侧全离线语音智能体 · 7 级纯 Rust WASM 流水线",
-                })}
-              </h2>
-              <p className="text-xs text-ink-muted">
-                {t({
-                  en: "Wake Word → Silero VAD → GTCRN Denoise → Smart Turn → TinyASR → Local LLM (Lite / TinyStories / SmolLM2) → Chotu-TTS",
-                  zh: "唤醒词 → Silero VAD → GTCRN 降噪 → Smart Turn 话轮 → TinyASR 识别 → 本地大模型（Lite / TinyStories / SmolLM2）→ Chotu-TTS 语音合成",
+                  en: "Wake Word → Silero VAD → GTCRN → Smart Turn → TinyASR / Moonshine-Tiny 27M → OpenMed-PII 33M → SmolLM2 / Lite → Chotu-TTS",
+                  zh: "唤醒词 → Silero VAD → GTCRN 降噪 → Smart Turn → TinyASR / Moonshine-Tiny 27M → OpenMed-PII 33M 脱敏 → SmolLM2 / Lite → Chotu-TTS",
                 })}
               </p>
             </div>
@@ -832,14 +1112,80 @@ export function VoiceAgentWorkspace(_props: PluginWorkspaceProps) {
 
           <div className="flex flex-wrap items-center gap-2">
             <span className="inline-flex items-center gap-1.5 rounded-lg border border-emerald-brand/30 bg-emerald-brand/10 px-2.5 py-1 font-mono text-xs text-emerald-brand">
-              <ShieldCheck className="h-3.5 w-3.5" />
-              {t({ en: "100% Local · 0 Cloud Calls", zh: "100% 本地 · 零云端" })}
+              <Lock className="h-3.5 w-3.5" />
+              {privacyGuardEnabled
+                ? t({ en: "Zero PII Leaves Browser", zh: "零 PII 离开浏览器" })
+                : t({ en: "100% Local · 0 Cloud Calls", zh: "100% 本地 · 零云端" })}
             </span>
             <span className="inline-flex items-center gap-1.5 rounded-lg border border-hairline bg-surface-soft px-2.5 py-1 font-mono text-xs text-ink-muted">
               <Cpu className="h-3.5 w-3.5 text-accent" />
-              {readyCount}/7 {t({ en: "Active", zh: "引擎就绪" })}
+              {readyCount}/{TOTAL_STAGES} {t({ en: "Active", zh: "引擎就绪" })}
             </span>
           </div>
+        </div>
+
+        {/* Voice Agent 2.0 Header Controls: Bilingual ASR Selector + Privacy Guard Toggle */}
+        <div className="mt-4 flex flex-wrap items-center justify-between gap-3 rounded-xl border border-hairline bg-surface-soft/60 p-3">
+          {/* Bilingual ASR Engine Selector */}
+          <div className="flex flex-wrap items-center gap-2">
+            <span className="inline-flex items-center gap-1.5 text-xs font-semibold text-ink">
+              <Languages className="h-3.5 w-3.5 text-metal-brand" />
+              {t({ en: "ASR Engine:", zh: "语音识别引擎：" })}
+            </span>
+            <div className="inline-flex flex-wrap items-center gap-1 rounded-lg border border-hairline bg-surface p-0.5">
+              {(
+                [
+                  { id: "auto", label: { en: "Auto (EN/ZH)", zh: "自动（中英）" } },
+                  { id: "moonshine", label: { en: "English (Moonshine 27M)", zh: "英文 (Moonshine 27M)" } },
+                  { id: "tinyasr", label: { en: "Chinese (TinyASR)", zh: "中文 (TinyASR)" } },
+                  { id: "off", label: { en: "Off (0 MB)", zh: "关闭（0 MB）" } },
+                ] as const
+              ).map((opt) => (
+                <button
+                  key={opt.id}
+                  type="button"
+                  disabled={isPipelineBusy}
+                  onClick={() => void handleSelectAsrMode(opt.id)}
+                  className={`rounded-md px-2.5 py-1 text-[11px] font-medium transition disabled:opacity-50 ${
+                    asrMode === opt.id
+                      ? "bg-accent text-white shadow-xs"
+                      : "text-ink-muted hover:text-ink"
+                  }`}
+                >
+                  {t(opt.label)}
+                </button>
+              ))}
+            </div>
+          </div>
+
+          {/* Prominent Toggleable Privacy Guard (OpenMed-PII 33M) */}
+          <button
+            type="button"
+            disabled={isPipelineBusy}
+            onClick={() => void handleTogglePrivacyGuard()}
+            className={`inline-flex items-center gap-2 rounded-xl border px-3.5 py-1.5 text-xs font-semibold transition disabled:opacity-50 ${
+              privacyGuardEnabled
+                ? "border-emerald-brand bg-emerald-brand/15 text-emerald-brand shadow-xs"
+                : "border-hairline bg-surface text-ink-muted hover:border-emerald-brand/50 hover:text-ink"
+            }`}
+          >
+            <ShieldCheck className="h-4 w-4" />
+            <span>
+              {t({
+                en: "Privacy Guard (OpenMed-PII 33M)",
+                zh: "隐私守卫（OpenMed-PII 33M）",
+              })}
+            </span>
+            <span
+              className={`rounded-full px-2 py-0.5 font-mono text-[10px] ${
+                privacyGuardEnabled
+                  ? "bg-emerald-brand text-white"
+                  : "bg-surface-soft text-ink-faint"
+              }`}
+            >
+              {privacyGuardEnabled ? "ON" : "OFF"}
+            </span>
+          </button>
         </div>
 
         {/* Download Progress Banner */}
@@ -884,7 +1230,7 @@ export function VoiceAgentWorkspace(_props: PluginWorkspaceProps) {
             ) : (
               <Sparkles className="h-4 w-4" />
             )}
-            {t({ en: "One-Click Demo Turn (EN)", zh: "一键全链路演示（英文）" })}
+            {t({ en: "One-Click Demo (EN · Moonshine)", zh: "一键英文演示（Moonshine）" })}
           </button>
 
           <button
@@ -894,7 +1240,7 @@ export function VoiceAgentWorkspace(_props: PluginWorkspaceProps) {
             className="inline-flex items-center gap-2 rounded-xl border border-accent/40 bg-accent/10 px-3.5 py-2 text-sm font-medium text-accent transition hover:bg-accent/20 disabled:opacity-50"
           >
             <FileAudio className="h-4 w-4" />
-            {t({ en: "One-Click Demo (ZH)", zh: "一键全链路演示（中文）" })}
+            {t({ en: "One-Click Demo (ZH · TinyASR)", zh: "一键中文演示（TinyASR）" })}
           </button>
 
           <button
@@ -936,7 +1282,7 @@ export function VoiceAgentWorkspace(_props: PluginWorkspaceProps) {
           </button>
         </div>
 
-        {/* Pipeline Feature Switches */}
+        {/* Secondary Feature Switches: Noise, GTCRN, LLM, Voice */}
         <div className="mt-4 flex flex-wrap items-center gap-2 border-t border-hairline pt-3.5 text-xs">
           <button
             type="button"
@@ -960,18 +1306,6 @@ export function VoiceAgentWorkspace(_props: PluginWorkspaceProps) {
             }`}
           >
             GTCRN (104 KB): {denoiseEnabled ? "ON" : "OFF"}
-          </button>
-
-          <button
-            type="button"
-            onClick={() => void handleToggleAsr()}
-            className={`rounded-lg border px-2.5 py-1 font-medium transition ${
-              useTinyAsr
-                ? "border-metal-brand/40 bg-metal-brand/10 text-metal-brand"
-                : "border-hairline bg-surface-soft text-ink-muted hover:text-ink"
-            }`}
-          >
-            TinyASR (18.5 MB): {useTinyAsr ? "ON" : "OFF"}
           </button>
 
           <div className="inline-flex items-center gap-1 rounded-lg border border-hairline bg-surface-soft p-0.5">
@@ -1000,7 +1334,10 @@ export function VoiceAgentWorkspace(_props: PluginWorkspaceProps) {
             <span className="text-ink-faint">{t({ en: "Voice:", zh: "音色：" })}</span>
             <select
               value={voiceId}
-              onChange={(e) => setVoiceId(e.target.value)}
+              onChange={(e) => {
+                setVoiceId(e.target.value);
+                voiceIdRef.current = e.target.value;
+              }}
               className="rounded-lg border border-hairline bg-surface-soft px-2 py-1 text-xs text-ink outline-none focus:border-accent"
             >
               {VOICE_OPTIONS.map((v) => (
@@ -1025,7 +1362,7 @@ export function VoiceAgentWorkspace(_props: PluginWorkspaceProps) {
         )}
       </div>
 
-      {/* 7-Stage Interactive Pipeline Visualizer */}
+      {/* 8-Stage Interactive Pipeline Visualizer */}
       <StagePipelineCard
         stages={stages}
         e2eMs={e2eMs}
@@ -1039,14 +1376,18 @@ export function VoiceAgentWorkspace(_props: PluginWorkspaceProps) {
         denoiseEnabled={denoiseEnabled}
         denoiseMetric={denoiseMetric}
         turnProb={turnProb}
+        asrMode={asrMode}
+        activeAsrEngine={activeAsrEngine}
         asrTranscript={asrTranscript}
+        privacyGuardEnabled={privacyGuardEnabled}
+        privacyReport={lastPrivacyReport}
         llmMode={llmMode}
         llmTps={llmTps}
         llmTokenCount={llmTokenCount}
         ttsSpeed={ttsSpeed}
       />
 
-      {/* Main Split: Audio Inspection + Live Conversation */}
+      {/* Main Split: Audio Inspection + Live Conversation & Privacy Card */}
       <VoiceConsolePanel
         inputPcm={inputPcm}
         denoisedPcm={denoisedPcm}
@@ -1060,36 +1401,64 @@ export function VoiceAgentWorkspace(_props: PluginWorkspaceProps) {
         textInput={textInput}
         onTextInputChange={setTextInput}
         isPipelineBusy={isPipelineBusy}
-        onRunTextTurn={(customText) => void runTextTurn(customText)}
+        privacyGuardEnabled={privacyGuardEnabled}
+        lastPrivacyReport={lastPrivacyReport}
+        onRunTextTurn={(customText, forcePrivacy) => void runTextTurn(customText, forcePrivacy)}
       />
 
-      {/* End-to-End Telemetry Row */}
-      <div className="grid grid-cols-2 gap-3 sm:grid-cols-5">
-        <TelemetryChip
-          label={t({ en: "Total E2E Latency", zh: "全链路耗时" })}
-          value={e2eMs !== null ? `${e2eMs.toFixed(0)} ms` : "—"}
-          accent="accent"
-        />
-        <TelemetryChip
-          label={t({ en: "VAD + GTCRN", zh: "前端检测+降噪" })}
-          value={vadAndDenoiseMs}
-          accent="emerald"
-        />
-        <TelemetryChip
-          label={t({ en: "Smart Turn", zh: "话轮完成率" })}
-          value={turnProb !== null ? `${(turnProb * 100).toFixed(1)}%` : "—"}
-          accent="metal"
-        />
-        <TelemetryChip
-          label={t({ en: "LLM Speed", zh: "大模型速率" })}
-          value={llmTps}
-          accent="emerald"
-        />
-        <TelemetryChip
-          label={t({ en: "Chotu-TTS", zh: "语音合成" })}
-          value={ttsSpeed}
-          accent="accent"
-        />
+      {/* End-to-End Turn Telemetry Strip */}
+      <div className="space-y-2.5">
+        <div className="grid grid-cols-2 gap-3 sm:grid-cols-3 lg:grid-cols-6">
+          <TelemetryChip
+            label={t({ en: "Total E2E Latency", zh: "全链路耗时" })}
+            value={e2eMs !== null ? `${e2eMs.toFixed(0)} ms` : "—"}
+            accent="accent"
+          />
+          <TelemetryChip
+            label={t({ en: "VAD + GTCRN", zh: "前端检测+降噪" })}
+            value={vadAndDenoiseMs}
+            accent="emerald"
+          />
+          <TelemetryChip
+            label={t({ en: "Bilingual ASR", zh: "双语语音识别" })}
+            value={
+              activeAsrEngine !== "none"
+                ? asrSpeedLabel
+                  ? `${formatAsrEngineLabel(activeAsrEngine).split(" ")[0]} · ${asrSpeedLabel}`
+                  : formatAsrEngineLabel(activeAsrEngine)
+                : asrMode === "auto"
+                  ? "Auto (EN/ZH)"
+                  : "Off"
+            }
+            accent="metal"
+          />
+          <TelemetryChip
+            label={t({ en: "Privacy Guard", zh: "隐私脱敏" })}
+            value={
+              privacyGuardEnabled
+                ? formatPrivacyTelemetryBadge(lastPrivacyReport)
+                : t({ en: "Off", zh: "关闭" })
+            }
+            accent="emerald"
+          />
+          <TelemetryChip
+            label={t({ en: "LLM Speed", zh: "大模型速率" })}
+            value={llmTps}
+            accent="emerald"
+          />
+          <TelemetryChip
+            label={t({ en: "Chotu-TTS", zh: "语音合成" })}
+            value={ttsSpeed}
+            accent="accent"
+          />
+        </div>
+        <div className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-hairline bg-surface px-3.5 py-2 font-mono text-[11px] text-ink-faint">
+          <span>{turnTelemetry.summaryLine}</span>
+          <span>
+            {turnProb !== null ? `Smart Turn ${(turnProb * 100).toFixed(1)}% · ` : ""}
+            {t({ en: "100% WebAssembly · Zero Cloud", zh: "100% WebAssembly · 零云端" })}
+          </span>
+        </div>
       </div>
     </div>
   );
