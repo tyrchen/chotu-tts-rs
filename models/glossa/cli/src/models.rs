@@ -204,11 +204,11 @@ fn resolve_one(
     Err(format!(
         "could not locate {label} ('{expected}').\n\
 Searched directories:\n{}\n\n\
-To download model weights into `studio/public/models/`, run:\n\
-  make fetch-all-weights\n\
+To install `glossa` and populate `~/.cache/tensa-zoo/models/`, run:\n\
+  make install-glossa\n\
 Or fetch directly into `~/.cache/tensa-zoo/models/`:\n\
-  mkdir -p ~/.cache/tensa-zoo/models && curl -fL \\\n\
-    https://huggingface.co/tyrchen/tensa-zoo/resolve/main/{expected} \\\n\
+  mkdir -p ~/.cache/tensa-zoo/models && curl -fsSL \\\n\
+    https://huggingface.co/mlpupil/tensa-zoo-models/resolve/main/{expected} \\\n\
     -o ~/.cache/tensa-zoo/models/{expected}\n\
 Or set `GLOSSA_MODEL_DIR=/path/to/models` or pass `--model` / `--lexicon` / `--vocab`.",
         searched.join("\n")
