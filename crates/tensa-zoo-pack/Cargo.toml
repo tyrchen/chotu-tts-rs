@@ -13,7 +13,7 @@ keywords = ["tensa", "safetensors", "quantization", "edge-ai", "wasm"]
 categories = ["command-line-utilities", "science"]
 
 [dependencies]
-tensa-zoo-rt = { version = "0.4.0", path = "../tensa-zoo-rt" }
+tensa-zoo-rt = { version = "0.5.0", path = "../tensa-zoo-rt" }
 
 [dev-dependencies]
 bge-zh-core = { path = "../../models/bge-zh/core" }

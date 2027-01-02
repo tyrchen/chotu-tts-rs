@@ -1,6 +1,6 @@
 {
   "name": "moonshine-tiny-web",
-  "version": "0.4.0",
+  "version": "0.5.0",
   "description": "Zero-backend offline English speech recognition (UsefulSensors/moonshine-tiny, 27.1M Conv1d + 6+6 partial-RoPE encoder-decoder + Q4 SDOT) powered by a pure-Rust wasm32+simd128 engine built on tensa-cpu-kernels",
   "type": "module",
   "license": "SEE LICENSE IN LICENSE",

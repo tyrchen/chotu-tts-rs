@@ -6,9 +6,9 @@
 
 ---
 
-## Models in the Zoo (27 Cross-Modality Edge Models)
+## Models in the Zoo (28 Cross-Modality Edge Models)
 
-All 27 models run 100% locally in pure Rust + WebAssembly (`+simd128` & `+relaxed-simd` dual-binary auto-selection) on top of [`tensa-cpu-kernels`](https://github.com/tyrchen/tensa) with `#![forbid(unsafe_code)]`, zero runtime crates, and zero Python.
+All 28 models run 100% locally in pure Rust + WebAssembly (`+simd128` & `+relaxed-simd` dual-binary auto-selection) on top of [`tensa-cpu-kernels`](https://github.com/tyrchen/tensa) with `#![forbid(unsafe_code)]`, zero runtime crates, and zero Python.
 
 | Model | Domain / Task | Compact Weights | WASM Engine (raw / gz) | Browser Speed (V8 `relaxed-simd`) | Directory |
 | :--- | :--- | :---: | :---: | :---: | :--- |

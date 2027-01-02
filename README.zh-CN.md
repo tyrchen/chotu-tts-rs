@@ -6,9 +6,9 @@
 
 ---
 
-## 已收录端侧模型（27 个全模态小模型）
+## 已收录端侧模型（28 个全模态小模型）
 
-全部 27 个模型均基于 [`tensa-cpu-kernels`](https://github.com/tyrchen/tensa) 以纯 Rust + WebAssembly（自动选择 `+simd128` / `+relaxed-simd` 双引擎）在浏览器端 100% 本地运行，`#![forbid(unsafe_code)]`、零运行时依赖、零 Python。
+全部 28 个模型均基于 [`tensa-cpu-kernels`](https://github.com/tyrchen/tensa) 以纯 Rust + WebAssembly（自动选择 `+simd128` / `+relaxed-simd` 双引擎）在浏览器端 100% 本地运行，`#![forbid(unsafe_code)]`、零运行时依赖、零 Python。
 
 | 模型 | 领域 / 任务 | 压缩权重体积 | WASM 引擎（原始 / gz） | 浏览器速度（V8 `relaxed-simd`） | 目录 |
 | :--- | :--- | :---: | :---: | :---: | :--- |

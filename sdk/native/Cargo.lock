@@ -4,70 +4,70 @@ version = 4
 
 [[package]]
 name = "bge-zh-core"
-version = "0.4.0"
+version = "0.5.0"
 dependencies = [
  "tensa-zoo-rt",
 ]
 
 [[package]]
 name = "chotu-tts-core"
-version = "0.4.0"
+version = "0.5.0"
 dependencies = [
  "tensa-zoo-rt",
 ]
 
 [[package]]
 name = "glossa-core"
-version = "0.4.0"
+version = "0.5.0"
 dependencies = [
  "tensa-zoo-rt",
 ]
 
 [[package]]
 name = "gtcrn-core"
-version = "0.4.0"
+version = "0.5.0"
 dependencies = [
  "tensa-zoo-rt",
 ]
 
 [[package]]
 name = "minilm-reranker-core"
-version = "0.4.0"
+version = "0.5.0"
 dependencies = [
  "tensa-zoo-rt",
 ]
 
 [[package]]
 name = "openwakeword-core"
-version = "0.4.0"
+version = "0.5.0"
 dependencies = [
  "tensa-zoo-rt",
 ]
 
 [[package]]
 name = "pp-ocrv5-core"
-version = "0.4.0"
+version = "0.5.0"
 dependencies = [
  "tensa-zoo-rt",
 ]
 
 [[package]]
 name = "realesrgan-core"
-version = "0.4.0"
+version = "0.5.0"
 dependencies = [
  "tensa-zoo-rt",
 ]
 
 [[package]]
 name = "silero-vad-core"
-version = "0.4.0"
+version = "0.5.0"
 dependencies = [
  "tensa-zoo-rt",
 ]
 
 [[package]]
 name = "smollm2-core"
-version = "0.4.0"
+version = "0.5.0"
 dependencies = [
  "tensa-zoo-rt",
 ]
@@ -80,7 +80,7 @@ checksum = "5f67b7bc9a9c0bfa661576a22bc2f93575db6accb473acd064f3279c7d93332a"
 
 [[package]]
 name = "tensa-zoo-ffi"
-version = "0.4.0"
+version = "0.5.0"
 dependencies = [
  "bge-zh-core",
  "chotu-tts-core",
@@ -99,28 +99,28 @@ dependencies = [
 
 [[package]]
 name = "tensa-zoo-rt"
-version = "0.4.0"
+version = "0.5.0"
 dependencies = [
  "tensa-cpu-kernels",
 ]
 
 [[package]]
 name = "tinyasr-core"
-version = "0.4.0"
+version = "0.5.0"
 dependencies = [
  "tensa-zoo-rt",
 ]
 
 [[package]]
 name = "tinystories-core"
-version = "0.4.0"
+version = "0.5.0"
 dependencies = [
  "tensa-zoo-rt",
 ]
 
 [[package]]
 name = "yunet-core"
-version = "0.4.0"
+version = "0.5.0"
 dependencies = [
  "tensa-zoo-rt",
 ]
