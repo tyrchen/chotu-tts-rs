@@ -17,7 +17,7 @@ default = []
 wasm = ["dep:wasm-bindgen"]
 
 [dependencies]
-tensa-cpu-kernels = { git = "https://github.com/tyrchen/tensa", branch = "feat/cpu-kernels-v2", default-features = false }
+tensa-cpu-kernels = { version = "0.20", default-features = false }
 wasm-bindgen = { version = "0.2.130", optional = true }
 
 [lints]

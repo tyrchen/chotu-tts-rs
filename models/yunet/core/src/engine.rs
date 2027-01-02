@@ -868,10 +868,11 @@ mod tests {
         let dets = engine.detect_rgba(&rgba_zero, 320, 320, 0.6, 0.3)?;
         assert!(dets.is_empty());
 
-        // If the ORT parity scratchpad fixture exists, verify bit-accurate parity on all 12 outputs
-        let parity_dir = PathBuf::from(
-            "/Users/tchen/.gemini/antigravity-cli/brain/b2e27e3c-5a02-4483-b954-f4060349da96/scratch/yunet",
-        );
+        // If an optional ORT parity fixture directory is configured, verify parity on all 12 outputs
+        let Ok(parity_dir_str) = std::env::var("YUNET_PARITY_DIR") else {
+            return Ok(());
+        };
+        let parity_dir = PathBuf::from(parity_dir_str);
         let rgba_path = parity_dir.join("test_320_rgba.bin");
         if !rgba_path.exists() {
             return Ok(());
