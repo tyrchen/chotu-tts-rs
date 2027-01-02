@@ -2,7 +2,7 @@ export const HF_MODELS_BASE =
   "https://huggingface.co/mlpupil/tensa-zoo-models/resolve/main";
 
 export const MODEL_FILES = {
-  glm: "glossa_en2zh_v5_q4_mixed.glm",
+  glm: "glossa_en2zh_v6_q4_mixed.glm",
   glx: "glossa_en2zh_v5_6.glx",
   vocab: "glossa_vocab_32k.json",
 } as const;

@@ -251,8 +251,8 @@ export function GlossaWorkspace(_props: PluginWorkspaceProps) {
         setStatusMsg("Compiling Glossa WASM engine & loading 32.6 MiB Q4_Mixed weights...");
         const [wasmResp, glmRes, glxRes, vocabRes] = await Promise.all([
           fetch(wasmUrl),
-          loadStudioModelBytes("./models/glossa_en2zh_v5_q4_mixed.glm", {
-            label: "Glossa V5 Q4_Mixed (.glm)",
+          loadStudioModelBytes("./models/glossa_en2zh_v6_q4_mixed.glm", {
+            label: "Glossa V6 Q4_Mixed (.glm)",
             onStatus: (msg) => {
               if (!cancelled) setStatusMsg(msg);
             },

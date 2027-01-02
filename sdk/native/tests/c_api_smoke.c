@@ -491,7 +491,7 @@ static int test_glossa(const char *dir) {
     char glm_path[1024];
     char vocab_path[1024];
     char glx_path[1024];
-    if (!build_path(glm_path, sizeof(glm_path), dir, "glossa_en2zh_v5_q4_mixed.glm") ||
+    if (!build_path(glm_path, sizeof(glm_path), dir, "glossa_en2zh_v6_q4_mixed.glm") ||
         !build_path(vocab_path, sizeof(vocab_path), dir, "glossa_vocab_32k.json") ||
         !build_path(glx_path, sizeof(glx_path), dir, "glossa_en2zh_v5_6.glx")) {
         return 1;

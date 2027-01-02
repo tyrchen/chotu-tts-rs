@@ -56,7 +56,7 @@ describe("Glossa chunker & streaming assembly", () => {
 
 describe("Glossa EN->ZH WASM Translator (6L+4L Pointer-SSRU Q4_Mixed)", () => {
   it("translates English prose, shields inline code, and enforces counterfactual overrides", async () => {
-    const glmPath = findModelAsset("glossa_en2zh_v5_q4_mixed.glm");
+    const glmPath = findModelAsset("glossa_en2zh_v6_q4_mixed.glm");
     const glxPath = findModelAsset("glossa_en2zh_v5_6.glx");
     const vocabPath = findModelAsset("glossa_vocab_32k.json");
     if (!existsSync(SIMD_WASM) || !glmPath || !glxPath || !vocabPath) {

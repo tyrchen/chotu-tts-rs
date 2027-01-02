@@ -127,7 +127,7 @@ export class Glossa {
         modelBytes: options.glmBytes,
         modelUrl: options.glmUrl,
         assetBaseUrl: options.assetBaseUrl,
-        defaultModelFile: "glossa_en2zh_v5_q4_mixed.glm",
+        defaultModelFile: "glossa_en2zh_v6_q4_mixed.glm",
       }),
       resolveModelBytes({
         modelBytes: options.glxBytes,
