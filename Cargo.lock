@@ -247,6 +247,22 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "5f67b7bc9a9c0bfa661576a22bc2f93575db6accb473acd064f3279c7d93332a"
 
 [[package]]
+name = "tensa-zoo-cli"
+version = "0.5.0"
+dependencies = [
+ "bge-zh-core",
+ "glossa-core",
+ "moonshine-tiny-core",
+ "openmed-pii-core",
+ "opus-mt-core",
+ "pp-ocrv5-core",
+ "smollm2-core",
+ "tensa-zoo-pack",
+ "tensa-zoo-rt",
+ "tinyasr-core",
+]
+
+[[package]]
 name = "tensa-zoo-pack"
 version = "0.5.0"
 dependencies = [
