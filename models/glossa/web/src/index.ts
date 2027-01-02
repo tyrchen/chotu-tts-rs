@@ -144,7 +144,7 @@ export class Glossa {
           ),
       options.glxBytes
         ? Promise.resolve(toU8(options.glxBytes))
-        : fetch(options.glxUrl ?? `${base}/models/glossa_en2zh_v5_5.glx`).then(
+        : fetch(options.glxUrl ?? `${base}/models/glossa_en2zh_v5_6.glx`).then(
             async (res) => {
               if (!res.ok) throw new Error(`Failed to fetch Glossa .glx (${res.status})`);
               return new Uint8Array(await res.arrayBuffer());
