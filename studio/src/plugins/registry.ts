@@ -5,6 +5,7 @@ import { cedTinyPlugin } from "./ced-tiny";
 import { chotuTtsPlugin } from "./chotu-tts";
 import { chronosBoltPlugin } from "./chronos-bolt";
 import { depthAnythingPlugin } from "./depth-anything";
+import { docRagPlugin } from "./doc-rag";
 import { ettinPlugin } from "./ettin";
 import { glossaPlugin } from "./glossa";
 import { gtcrnPlugin } from "./gtcrn";
@@ -35,6 +36,7 @@ import { yunetPlugin } from "./yunet";
 export const ZOO_PLUGINS: readonly ZooModelPlugin[] = [
   benchmarkPlugin,
   voiceAgentPlugin,
+  docRagPlugin,
   chotuTtsPlugin,
   tinyAsrPlugin,
   openWakeWordPlugin,
