@@ -1,0 +1,24 @@
+{
+  "name": "tensa-zoo-rt-web",
+  "version": "0.1.2",
+  "private": true,
+  "description": "Zero-dependency browser accelerator runtime (SIMD128 / Relaxed-SIMD / WASM Worker Pool / lean WGSL WebGPU Compute) for tensa-zoo",
+  "type": "module",
+  "exports": {
+    ".": {
+      "types": "./dist/index.d.ts",
+      "import": "./dist/index.js"
+    }
+  },
+  "main": "./dist/index.js",
+  "types": "./dist/index.d.ts",
+  "scripts": {
+    "build": "bun build index.ts --outdir dist --target browser --format esm && tsc --emitDeclarationOnly",
+    "typecheck": "tsc --noEmit",
+    "test": "bun test"
+  },
+  "devDependencies": {
+    "@types/bun": "^1.2.0",
+    "typescript": "^5.8.0"
+  }
+}

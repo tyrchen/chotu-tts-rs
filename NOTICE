@@ -20,3 +20,123 @@ Third-Party & Upstream Acknowledgments:
 2. pinyin-pro (vendored in studio/public/vendor/pinyin-pro.mjs)
    - Project: zh-lx/pinyin-pro (https://github.com/zh-lx/pinyin-pro)
    - License: MIT License
+
+3. Silero VAD v5 Pretrained Weights
+   - Project: snakers4/silero-vad (https://github.com/snakers4/silero-vad) / onnx-community/silero-vad
+   - License: MIT License
+   - models/silero-vad provides a clean-room pure-Rust/WASM SIMD128 inference engine and
+     compact `.svad` (FP16 / INT8) weight converter compatible with upstream v5 weights.
+
+4. BGE-small-zh-v1.5 Pretrained Weights
+   - Project: BAAI/bge-small-zh-v1.5 (https://huggingface.co/BAAI/bge-small-zh-v1.5)
+   - License: MIT License
+   - models/bge-zh provides a clean-room pure-Rust WordPiece tokenizer, 4-layer BERT engine,
+     and compact `.bge` (Q4 / INT8) weight converter.
+
+5. MODNet Pretrained Weights
+   - Project: ZHKKKe/MODNet (https://github.com/ZHKKKe/MODNet) / Xenova/modnet
+   - License: Apache License 2.0 (http://www.apache.org/licenses/LICENSE-2.0)
+   - models/modnet provides a clean-room pure-Rust MobileNetV2 + LR/HR/Fusion matting engine
+     and compact `.mnet` (INT8 / FP16) weight converter.
+
+6. GTCRN Speech Enhancement Pretrained Weights
+   - Project: Xiaobin-Rong/gtcrn (https://github.com/Xiaobin-Rong/gtcrn)
+   - License: MIT License
+   - models/gtcrn provides a clean-room pure-Rust streaming STFT/ISTFT + ERB + DPGRNN
+     speech denoising engine and compact `.gtcrn` (FP16) weight converter.
+
+7. Smart Turn v3 Pretrained Weights
+   - Project: pipecat-ai/smart-turn-v3 (https://huggingface.co/pipecat-ai/smart-turn-v3)
+   - License: BSD 2-Clause License
+   - models/smart-turn provides a clean-room pure-Rust Whisper Log-Mel frontend + 4-layer
+     encoder + attention pooling endpointing engine and compact `.sturn` (Q4) weight converter.
+
+8. YOLOX-Nano Pretrained Weights
+   - Project: Megvii-BaseDetection/YOLOX (https://github.com/Megvii-BaseDetection/YOLOX)
+   - License: Apache License 2.0 (http://www.apache.org/licenses/LICENSE-2.0)
+   - models/yolox-nano provides a clean-room pure-Rust CSPDarknet + SPP + PAFPN 80-class
+     COCO detector and compact `.yolox` (INT8) weight converter.
+
+9. Depth Anything V2 Small Pretrained Weights
+   - Project: depth-anything/Depth-Anything-V2-Small-hf (https://huggingface.co/depth-anything/Depth-Anything-V2-Small-hf)
+   - License: Apache License 2.0 (http://www.apache.org/licenses/LICENSE-2.0)
+   - models/depth-anything provides a clean-room pure-Rust DINOv2 ViT-Small + DPT depth
+     estimation engine and compact `.dpt` (Q4 + INT8) weight converter.
+
+10. TinyCLIP Pretrained Weights
+    - Project: wkcn/TinyCLIP-ViT-8M-16-Text-3M-YFCC15M (https://huggingface.co/wkcn/TinyCLIP-ViT-8M-16-Text-3M-YFCC15M)
+    - License: MIT License
+    - models/tinyclip provides a clean-room pure-Rust vision-language dual-encoder engine
+      with embedded CLIP BPE tokenizer and compact `.tclip` (Q4 + INT8) weight converter.
+
+11. Chronos-Bolt-Tiny Pretrained Weights
+    - Project: amazon/chronos-bolt-tiny (https://huggingface.co/amazon/chronos-bolt-tiny)
+    - License: Apache License 2.0 (http://www.apache.org/licenses/LICENSE-2.0)
+    - models/chronos-bolt provides a clean-room pure-Rust T5 encoder-decoder zero-shot
+      probabilistic time-series forecasting engine and compact `.cbolt` (Q4) weight converter.
+
+12. MobileSAM Pretrained Weights
+    - Project: ChaoningZhang/MobileSAM (https://github.com/ChaoningZhang/MobileSAM) / nielsr/mobilesam
+    - License: Apache License 2.0 (http://www.apache.org/licenses/LICENSE-2.0)
+    - models/mobilesam provides a clean-room pure-Rust TinyViT-5M + Two-Way SAM mask decoder
+      engine and compact `.msam` (Q4 + INT8) weight converter.
+
+13. PP-OCRv5 Mobile Pretrained Weights
+    - Project: PaddlePaddle/PP-OCRv5_mobile_det & PP-OCRv5_mobile_rec (https://huggingface.co/PaddlePaddle)
+    - License: Apache License 2.0 (http://www.apache.org/licenses/LICENSE-2.0)
+    - models/pp-ocrv5 provides a clean-room pure-Rust PP-LCNetV3 + DBNet + SVTR + CTC
+      bilingual OCR engine and compact `.pocr` (INT8) weight converter.
+
+14. TinyStories-33M Pretrained Weights
+    - Project: roneneldan/TinyStories-33M (https://huggingface.co/roneneldan/TinyStories-33M)
+    - License: MIT License
+    - models/tinystories provides a clean-room pure-Rust GPT-Neo KV-cache autoregressive LM
+      engine with embedded GPT-2 BPE tokenizer and compact `.tllm` (Q4) weight converter.
+
+15. Real-ESRGAN General x4v3 Pretrained Weights
+    - Project: xinntao/Real-ESRGAN / mlx-community/Real-ESRGAN-general-x4v3
+    - License: BSD 3-Clause License
+    - models/realesrgan provides a clean-room pure-Rust SRVGGNetCompact Winograd 4x image
+      super-resolution engine and compact `.esr` (INT8) weight converter.
+
+16. CAM++ Speaker Embedding Pretrained Weights
+    - Project: Wespeaker/wespeaker-voxceleb-campplus (https://huggingface.co/Wespeaker/wespeaker-voxceleb-campplus)
+    - License: Apache License 2.0 (http://www.apache.org/licenses/LICENSE-2.0)
+    - models/campplus provides a clean-room pure-Rust Kaldi Fbank + FCM + D-TDNN + CAM
+      voiceprint embedding engine and compact `.camp` (INT8 + FP16) weight converter.
+
+17. OpenCV YuNet Face Detection Pretrained Weights
+    - Project: opencv/face_detection_yunet (https://huggingface.co/opencv/face_detection_yunet)
+    - License: MIT License
+    - models/yunet provides a clean-room pure-Rust ultra-tiny face + 5-landmark detector
+      and compact `.ynet` (FP16) weight converter.
+
+18. RTMPose-t COCO Human Pose Estimation Pretrained Weights
+    - Project: open-mmlab/mmpose / CondadosAI/rtmpose_t_coco
+    - License: Apache License 2.0 (http://www.apache.org/licenses/LICENSE-2.0)
+    - models/rtmpose provides a clean-room pure-Rust CSPNeXt + GAU + SimCC 17-keypoint
+      pose estimator and compact `.rpose` (Hybrid INT8/FP16) weight converter.
+
+19. CED-Tiny AudioSet 527-Class Tagging Pretrained Weights
+    - Project: mispeech/ced-tiny (https://huggingface.co/mispeech/ced-tiny)
+    - License: Apache License 2.0 (http://www.apache.org/licenses/LICENSE-2.0)
+    - models/ced-tiny provides a clean-room pure-Rust 64-mel + 12-layer Audio ViT event
+      tagger and compact `.ced` (Q4) weight converter.
+
+20. SNAC 24kHz Multi-Scale Neural Audio Codec Pretrained Weights
+    - Project: hubertsiuzdak/snac_24khz (https://huggingface.co/hubertsiuzdak/snac_24khz)
+    - License: MIT License
+    - models/snac provides a clean-room pure-Rust Snake1d + multi-scale RVQ + GEMM
+      ConvTranspose1d 0.98 kbps neural audio codec and compact `.snac` (INT8/FP16) converter.
+
+21. MiniLM-L-6-v2 Cross-Encoder Reranker Pretrained Weights
+    - Project: cross-encoder/ms-marco-MiniLM-L-6-v2 (https://huggingface.co/cross-encoder/ms-marco-MiniLM-L-6-v2)
+    - License: Apache License 2.0 (http://www.apache.org/licenses/LICENSE-2.0)
+    - models/minilm-reranker provides a clean-room pure-Rust 6-layer BERT cross-encoder
+      reranker and compact `.rerank` (Q4) weight converter.
+
+22. Ettin-Encoder-17M ModernBERT Pretrained Weights
+    - Project: jhu-clsp/ettin-encoder-17m (https://huggingface.co/jhu-clsp/ettin-encoder-17m)
+    - License: Apache License 2.0 (http://www.apache.org/licenses/LICENSE-2.0)
+    - models/ettin provides a clean-room pure-Rust ModernBERT (dual-theta RoPE + GeGLU +
+      alternating local/global attention) fill-mask & embedding engine and `.ettin` converter.

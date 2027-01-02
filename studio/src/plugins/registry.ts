@@ -1,12 +1,55 @@
+import { bgeZhPlugin } from "./bge-zh";
+import { campplusPlugin } from "./campplus";
+import { cedTinyPlugin } from "./ced-tiny";
 import { chotuTtsPlugin } from "./chotu-tts";
+import { chronosBoltPlugin } from "./chronos-bolt";
+import { depthAnythingPlugin } from "./depth-anything";
+import { ettinPlugin } from "./ettin";
+import { gtcrnPlugin } from "./gtcrn";
+import { minilmRerankerPlugin } from "./minilm-reranker";
+import { mobilesamPlugin } from "./mobilesam";
+import { modnetPlugin } from "./modnet";
+import { ppOcrv5Plugin } from "./pp-ocrv5";
+import { realesrganPlugin } from "./realesrgan";
+import { rtmposePlugin } from "./rtmpose";
+import { sileroVadPlugin } from "./silero-vad";
+import { smartTurnPlugin } from "./smart-turn";
+import { snacPlugin } from "./snac";
 import { tinyAsrPlugin } from "./tinyasr";
+import { tinyclipPlugin } from "./tinyclip";
+import { tinystoriesPlugin } from "./tinystories";
 import type { ZooModelPlugin } from "./types";
+import { yoloxNanoPlugin } from "./yolox-nano";
+import { yunetPlugin } from "./yunet";
 
 /**
  * Single source of truth for every model plugin in Tensa-Zoo Studio.
  * Adding a new edge model is a one-line import + append here.
  */
-export const ZOO_PLUGINS: readonly ZooModelPlugin[] = [chotuTtsPlugin, tinyAsrPlugin];
+export const ZOO_PLUGINS: readonly ZooModelPlugin[] = [
+  chotuTtsPlugin,
+  tinyAsrPlugin,
+  sileroVadPlugin,
+  gtcrnPlugin,
+  smartTurnPlugin,
+  campplusPlugin,
+  cedTinyPlugin,
+  snacPlugin,
+  bgeZhPlugin,
+  minilmRerankerPlugin,
+  ettinPlugin,
+  tinystoriesPlugin,
+  chronosBoltPlugin,
+  modnetPlugin,
+  yoloxNanoPlugin,
+  yunetPlugin,
+  rtmposePlugin,
+  depthAnythingPlugin,
+  tinyclipPlugin,
+  mobilesamPlugin,
+  realesrganPlugin,
+  ppOcrv5Plugin,
+];
 
 export function findPlugin(id: string): ZooModelPlugin | undefined {
   return ZOO_PLUGINS.find((p) => p.id === id);

@@ -1,18 +1,12 @@
 //! Shared zero-dependency, zero-`libm`, `#![forbid(unsafe_code)]` Rust & WebAssembly SIMD128
-//! runtime foundation for all `tensa-zoo` edge models.
-//!
-//! Every model crate under `models/<name>/core` builds on this crate for:
-//! - [`math`]: Compact zero-`libm` `f32`/`f64` transcendentals, neural activations, and IEEE-754 FP16 codecs.
-//! - [`simd`]: `wasm32::simd128` / `relaxed-simd` capability probes and vector / 4×4 GEMM microkernels.
-//! - [`binary`]: Bounds-checked zero-copy binary weight readers.
-//! - [`audio`]: 512-point radix-2 RFFT/IRFFT, speech RMS auto-gain, and energy-based silence trimming.
-//! - [`wasm`] (feature `wasm`): Common browser runtime capability JSON and `JsValue` helpers.
+//! runtime foundation for all `tensa-zoo` edge models, backed by [`tensa_cpu_kernels`]
+//! (`clade:DES-605`).
 #![forbid(unsafe_code)]
 
-pub mod audio;
-pub mod binary;
-pub mod math;
+pub use tensa_cpu_kernels::{attn, audio, binary, conv, math, norm, quant, rnn, vision};
+
 pub mod simd;
+pub mod tokenizer;
 #[cfg(feature = "wasm")]
 pub mod wasm;
 

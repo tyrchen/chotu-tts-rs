@@ -1,13 +1,62 @@
-.PHONY: check check-chotu check-tinyasr check-train test clippy fmt build-wasm build-asr-wasm build-all-wasm build-web build-asr-web build-studio studio studio-dev demo demo-tinyasr pack-lexicon fetch-weights publish-crate
+.PHONY: check check-chotu check-tinyasr check-vad check-train test clippy fmt \
+	build-wasm build-asr-wasm build-vad-wasm build-bge-wasm build-modnet-wasm \
+	build-gtcrn-wasm build-smart-turn-wasm build-yolox-wasm build-depth-wasm \
+	build-tinyclip-wasm build-chronos-wasm build-mobilesam-wasm build-ppocr-wasm \
+	build-tinystories-wasm build-realesrgan-wasm build-campplus-wasm build-yunet-wasm \
+	build-rtmpose-wasm build-ced-wasm build-snac-wasm build-minilm-wasm build-ettin-wasm \
+	build-all-wasm build-rt-web build-all-web build-studio studio studio-dev demo demo-tinyasr \
+	pack-lexicon fetch-weights publish-crate
 
 WASM_BINDGEN ?= wasm-bindgen
-WASM_OUT_DIR := models/chotu-tts/web/wasm
-ASR_WASM_OUT_DIR := models/tinyasr/web/wasm
 STUDIO_VENDOR := studio/public/vendor
 STUDIO_MODELS := studio/public/models
 TARGET_DIR := $(shell cargo metadata --format-version 1 --no-deps | bun -e 'const m = JSON.parse(await Bun.stdin.text()); console.log(m.target_directory);')
-WASM_TARGET := $(TARGET_DIR)/wasm32-unknown-unknown/release/chotu_tts_core.wasm
-ASR_WASM_TARGET := $(TARGET_DIR)/wasm32-unknown-unknown/release/tinyasr_core.wasm
+
+ALL_MODEL_DIRS := \
+	chotu-tts tinyasr silero-vad bge-zh modnet gtcrn smart-turn yolox-nano depth-anything \
+	tinyclip chronos-bolt mobilesam pp-ocrv5 tinystories realesrgan campplus yunet \
+	rtmpose ced-tiny snac minilm-reranker ettin
+
+ALL_WASM_CRATES := \
+	tensa-zoo-rt chotu-tts-core tinyasr-core silero-vad-core bge-zh-core modnet-core \
+	gtcrn-core smart-turn-core yolox-nano-core depth-anything-core \
+	tinyclip-core chronos-bolt-core mobilesam-core pp-ocrv5-core \
+	tinystories-core realesrgan-core campplus-core yunet-core \
+	rtmpose-core ced-tiny-core snac-core minilm-reranker-core ettin-core
+
+define build_wasm_single
+	RUSTFLAGS="-C target-feature=+simd128 -C panic=abort -C opt-level=$(4)" \
+		cargo build --release --target wasm32-unknown-unknown -p $(1) --features wasm
+	mkdir -p models/$(2)/web/wasm $(STUDIO_VENDOR)
+	$(WASM_BINDGEN) $(TARGET_DIR)/wasm32-unknown-unknown/release/$(3).wasm \
+		--out-dir models/$(2)/web/wasm --target web --no-typescript
+	@if command -v wasm-opt >/dev/null 2>&1; then \
+		wasm-opt -O$(4) --enable-simd --enable-bulk-memory --enable-nontrapping-float-to-int --enable-sign-ext \
+			--strip-debug --strip-producers \
+			models/$(2)/web/wasm/$(3)_bg.wasm -o models/$(2)/web/wasm/$(3)_bg.opt.wasm && \
+		mv models/$(2)/web/wasm/$(3)_bg.opt.wasm models/$(2)/web/wasm/$(3)_bg.wasm; \
+	fi
+	cp models/$(2)/web/wasm/$(3).js models/$(2)/web/wasm/$(3)_bg.wasm $(STUDIO_VENDOR)/
+	ls -lh models/$(2)/web/wasm/$(3)_bg.wasm models/$(2)/web/wasm/$(3).js
+endef
+
+define build_wasm_dual
+	$(call build_wasm_single,$(1),$(2),$(3),3)
+	RUSTFLAGS="-C target-feature=+simd128,+relaxed-simd -C panic=abort -C opt-level=3" \
+		cargo build --release --target wasm32-unknown-unknown -p $(1) --features wasm
+	$(WASM_BINDGEN) $(TARGET_DIR)/wasm32-unknown-unknown/release/$(3).wasm \
+		--out-dir models/$(2)/web/wasm/relaxed --target web --no-typescript
+	@if command -v wasm-opt >/dev/null 2>&1; then \
+		wasm-opt -O3 --enable-simd --enable-relaxed-simd --enable-bulk-memory --enable-nontrapping-float-to-int --enable-sign-ext \
+			--strip-debug --strip-producers \
+			models/$(2)/web/wasm/relaxed/$(3)_bg.wasm -o models/$(2)/web/wasm/$(3)_relaxed_bg.wasm; \
+	else \
+		cp models/$(2)/web/wasm/relaxed/$(3)_bg.wasm models/$(2)/web/wasm/$(3)_relaxed_bg.wasm; \
+	fi
+	rm -rf models/$(2)/web/wasm/relaxed
+	cp models/$(2)/web/wasm/$(3)_relaxed_bg.wasm $(STUDIO_VENDOR)/
+	ls -lh models/$(2)/web/wasm/$(3)_relaxed_bg.wasm
+endef
 
 fmt:
 	cargo fmt --all -- --check
@@ -16,64 +65,101 @@ fmt:
 
 clippy:
 	cargo clippy --workspace --all-targets -- -D warnings
-	cargo clippy --target wasm32-unknown-unknown -p tensa-zoo-rt --features wasm -- -D warnings
-	cargo clippy --target wasm32-unknown-unknown -p chotu-tts-core --features wasm -- -D warnings
-	cargo clippy --target wasm32-unknown-unknown -p tinyasr-core --features wasm -- -D warnings
+	@set -e; for crate in $(ALL_WASM_CRATES); do \
+		echo "clippy wasm32: $$crate"; \
+		cargo clippy --target wasm32-unknown-unknown -p $$crate --features wasm -- -D warnings; \
+	done
 
 test:
-	cargo test --workspace
-	cd models/chotu-tts/web && bun test
-	cd models/tinyasr/web && bun test
+	cargo test --workspace --release
+	cd crates/tensa-zoo-rt/web && bun test
+	@set -e; for m in $(ALL_MODEL_DIRS); do \
+		echo "bun test: models/$$m/web"; \
+		(cd models/$$m/web && bun test); \
+	done
 
 build-wasm:
-	RUSTFLAGS="-C target-feature=+simd128 -C panic=abort -C opt-level=s" \
-		cargo build --release --target wasm32-unknown-unknown -p chotu-tts-core --features wasm
-	mkdir -p $(WASM_OUT_DIR) $(STUDIO_VENDOR)
-	$(WASM_BINDGEN) $(WASM_TARGET) --out-dir $(WASM_OUT_DIR) --target web --no-typescript
-	@if command -v wasm-opt >/dev/null 2>&1; then \
-		wasm-opt -O3 --enable-simd --enable-bulk-memory --enable-nontrapping-float-to-int --enable-sign-ext \
-			--strip-debug --strip-producers \
-			$(WASM_OUT_DIR)/chotu_tts_core_bg.wasm -o $(WASM_OUT_DIR)/chotu_tts_core_bg.opt.wasm && \
-		mv $(WASM_OUT_DIR)/chotu_tts_core_bg.opt.wasm $(WASM_OUT_DIR)/chotu_tts_core_bg.wasm; \
-	fi
-	cp $(WASM_OUT_DIR)/chotu_tts_core.js $(WASM_OUT_DIR)/chotu_tts_core_bg.wasm $(STUDIO_VENDOR)/
-	ls -lh $(WASM_OUT_DIR)/chotu_tts_core_bg.wasm $(WASM_OUT_DIR)/chotu_tts_core.js
+	$(call build_wasm_single,chotu-tts-core,chotu-tts,chotu_tts_core,s)
 
 build-asr-wasm:
-	RUSTFLAGS="-C target-feature=+simd128 -C panic=abort -C opt-level=3" \
-		cargo build --release --target wasm32-unknown-unknown -p tinyasr-core --features wasm
-	mkdir -p $(ASR_WASM_OUT_DIR) $(STUDIO_VENDOR)
-	$(WASM_BINDGEN) $(ASR_WASM_TARGET) --out-dir $(ASR_WASM_OUT_DIR) --target web --no-typescript
-	@if command -v wasm-opt >/dev/null 2>&1; then \
-		wasm-opt -O3 --enable-simd --enable-bulk-memory --enable-nontrapping-float-to-int --enable-sign-ext \
-			--strip-debug --strip-producers \
-			$(ASR_WASM_OUT_DIR)/tinyasr_core_bg.wasm -o $(ASR_WASM_OUT_DIR)/tinyasr_core_bg.opt.wasm && \
-		mv $(ASR_WASM_OUT_DIR)/tinyasr_core_bg.opt.wasm $(ASR_WASM_OUT_DIR)/tinyasr_core_bg.wasm; \
-	fi
-	cp $(ASR_WASM_OUT_DIR)/tinyasr_core.js $(ASR_WASM_OUT_DIR)/tinyasr_core_bg.wasm $(STUDIO_VENDOR)/
-	RUSTFLAGS="-C target-feature=+simd128,+relaxed-simd -C panic=abort -C opt-level=3" \
-		cargo build --release --target wasm32-unknown-unknown -p tinyasr-core --features wasm
-	$(WASM_BINDGEN) $(ASR_WASM_TARGET) --out-dir $(ASR_WASM_OUT_DIR)/relaxed --target web --no-typescript
-	@if command -v wasm-opt >/dev/null 2>&1; then \
-		wasm-opt -O3 --enable-simd --enable-relaxed-simd --enable-bulk-memory --enable-nontrapping-float-to-int --enable-sign-ext \
-			--strip-debug --strip-producers \
-			$(ASR_WASM_OUT_DIR)/relaxed/tinyasr_core_bg.wasm -o $(ASR_WASM_OUT_DIR)/tinyasr_core_relaxed_bg.wasm; \
-	else \
-		cp $(ASR_WASM_OUT_DIR)/relaxed/tinyasr_core_bg.wasm $(ASR_WASM_OUT_DIR)/tinyasr_core_relaxed_bg.wasm; \
-	fi
-	rm -rf $(ASR_WASM_OUT_DIR)/relaxed
-	cp $(ASR_WASM_OUT_DIR)/tinyasr_core_relaxed_bg.wasm $(STUDIO_VENDOR)/
-	ls -lh $(ASR_WASM_OUT_DIR)/tinyasr_core_bg.wasm $(ASR_WASM_OUT_DIR)/tinyasr_core_relaxed_bg.wasm $(ASR_WASM_OUT_DIR)/tinyasr_core.js
+	$(call build_wasm_dual,tinyasr-core,tinyasr,tinyasr_core)
 
-build-all-wasm: build-wasm build-asr-wasm
+build-vad-wasm:
+	$(call build_wasm_single,silero-vad-core,silero-vad,silero_vad_core,s)
 
-build-web:
-	cd models/chotu-tts/web && bun install --frozen-lockfile || bun install
-	cd models/chotu-tts/web && bun run typecheck && bun run build
+build-bge-wasm:
+	$(call build_wasm_dual,bge-zh-core,bge-zh,bge_zh_core)
 
-build-asr-web:
-	cd models/tinyasr/web && bun install --frozen-lockfile || bun install
-	cd models/tinyasr/web && bun run typecheck && bun run build
+build-modnet-wasm:
+	$(call build_wasm_dual,modnet-core,modnet,modnet_core)
+
+build-gtcrn-wasm:
+	$(call build_wasm_single,gtcrn-core,gtcrn,gtcrn_core,s)
+
+build-smart-turn-wasm:
+	$(call build_wasm_dual,smart-turn-core,smart-turn,smart_turn_core)
+
+build-yolox-wasm:
+	$(call build_wasm_dual,yolox-nano-core,yolox-nano,yolox_nano_core)
+
+build-depth-wasm:
+	$(call build_wasm_dual,depth-anything-core,depth-anything,depth_anything_core)
+
+build-tinyclip-wasm:
+	$(call build_wasm_dual,tinyclip-core,tinyclip,tinyclip_core)
+
+build-chronos-wasm:
+	$(call build_wasm_dual,chronos-bolt-core,chronos-bolt,chronos_bolt_core)
+
+build-mobilesam-wasm:
+	$(call build_wasm_dual,mobilesam-core,mobilesam,mobilesam_core)
+
+build-ppocr-wasm:
+	$(call build_wasm_dual,pp-ocrv5-core,pp-ocrv5,pp_ocrv5_core)
+
+build-tinystories-wasm:
+	$(call build_wasm_dual,tinystories-core,tinystories,tinystories_core)
+
+build-realesrgan-wasm:
+	$(call build_wasm_dual,realesrgan-core,realesrgan,realesrgan_core)
+
+build-campplus-wasm:
+	$(call build_wasm_dual,campplus-core,campplus,campplus_core)
+
+build-yunet-wasm:
+	$(call build_wasm_single,yunet-core,yunet,yunet_core,s)
+
+build-rtmpose-wasm:
+	$(call build_wasm_dual,rtmpose-core,rtmpose,rtmpose_core)
+
+build-ced-wasm:
+	$(call build_wasm_dual,ced-tiny-core,ced-tiny,ced_tiny_core)
+
+build-snac-wasm:
+	$(call build_wasm_dual,snac-core,snac,snac_core)
+
+build-minilm-wasm:
+	$(call build_wasm_dual,minilm-reranker-core,minilm-reranker,minilm_reranker_core)
+
+build-ettin-wasm:
+	$(call build_wasm_dual,ettin-core,ettin,ettin_core)
+
+build-all-wasm: \
+	build-wasm build-asr-wasm build-vad-wasm build-bge-wasm build-modnet-wasm \
+	build-gtcrn-wasm build-smart-turn-wasm build-yolox-wasm build-depth-wasm \
+	build-tinyclip-wasm build-chronos-wasm build-mobilesam-wasm build-ppocr-wasm \
+	build-tinystories-wasm build-realesrgan-wasm build-campplus-wasm build-yunet-wasm \
+	build-rtmpose-wasm build-ced-wasm build-snac-wasm build-minilm-wasm build-ettin-wasm
+
+build-rt-web:
+	cd crates/tensa-zoo-rt/web && bun install
+	cd crates/tensa-zoo-rt/web && bun run typecheck && bun run build
+
+build-all-web: build-rt-web
+	@set -e; for m in $(ALL_MODEL_DIRS); do \
+		echo "web build: models/$$m/web"; \
+		(cd models/$$m/web && (bun install --frozen-lockfile || bun install) && bun run typecheck && bun run build); \
+	done
 
 build-studio:
 	cd studio && bun install --frozen-lockfile || bun install
@@ -90,6 +176,12 @@ check-tinyasr:
 	cargo clippy --target wasm32-unknown-unknown -p tinyasr-core --features wasm -- -D warnings
 	cargo test -p tinyasr-core
 	cd models/tinyasr/web && bun run typecheck && bun test && bun run build
+
+check-vad:
+	cargo clippy -p silero-vad-core --all-targets -- -D warnings
+	cargo clippy --target wasm32-unknown-unknown -p silero-vad-core --features wasm -- -D warnings
+	cargo test -p silero-vad-core
+	cd models/silero-vad/web && bun run typecheck && bun test && bun run build
 
 check-train:
 	cargo clippy --manifest-path models/chotu-tts/train/Cargo.toml --all-targets -- -D warnings
@@ -117,7 +209,7 @@ demo: studio
 
 demo-tinyasr: studio
 
-check: fmt clippy build-web build-asr-web build-studio test
+check: fmt clippy build-all-web build-studio test
 
 publish-crate:
 	cargo publish -p tensa-zoo-rt

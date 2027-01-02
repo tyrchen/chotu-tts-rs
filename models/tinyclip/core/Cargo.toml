@@ -1,0 +1,27 @@
+[package]
+name = "tinyclip-core"
+description = "Zero-bloat, zero-libm pure-Rust wasm32+simd128 TinyCLIP (ViT-8M-16-Text-3M-YFCC15M) vision-language zero-shot classification and retrieval engine built on tensa-cpu-kernels"
+version.workspace = true
+authors.workspace = true
+edition.workspace = true
+license-file.workspace = true
+readme = "../../../README.md"
+repository.workspace = true
+homepage.workspace = true
+rust-version.workspace = true
+keywords = ["clip", "tinyclip", "vision-language", "wasm", "simd"]
+categories.workspace = true
+
+[lib]
+crate-type = ["cdylib", "rlib"]
+
+[features]
+default = []
+wasm = ["dep:wasm-bindgen", "tensa-zoo-rt/wasm"]
+
+[dependencies]
+tensa-zoo-rt = { path = "../../../crates/tensa-zoo-rt" }
+wasm-bindgen = { version = "0.2.130", optional = true }
+
+[lints]
+workspace = true

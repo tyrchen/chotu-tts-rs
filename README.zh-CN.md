@@ -6,12 +6,34 @@
 
 ---
 
-## 已收录端侧模型
+## 已收录端侧模型（22 个全模态小模型）
 
-| 模型 | 任务 | 压缩权重体积 | 纯 Rust WASM 引擎 | 浏览器速度 | 目录 |
+全部 22 个模型均基于 [`tensa-cpu-kernels`](https://github.com/tyrchen/tensa) 以纯 Rust + WebAssembly（自动选择 `+simd128` / `+relaxed-simd` 双引擎）在浏览器端 100% 本地运行，`#![forbid(unsafe_code)]`、零运行时依赖、零 Python。
+
+| 模型 | 领域 / 任务 | 压缩权重体积 | WASM 引擎（原始 / gz） | 浏览器速度（V8 `relaxed-simd`） | 目录 |
 | :--- | :--- | :---: | :---: | :---: | :--- |
-| **`chotu-tts`** | 中英双语流式语音合成（TTS） | **`909 KB`**（`.ctts` INT8） | **`63.6 KB`**（gzip `~27 KB`） | **`40–45× RT`**（`<10 ms` 首包） | [`models/chotu-tts/`](./models/chotu-tts/) |
-| **`tinyasr`** | 中英双语流式语音识别（ASR） | **`25.0 MiB`**（RVQ 3-bit `.tzf.gz`） / **`18.5 MiB`**（Mixed 2/3-bit） | **`167–340 KB`**（`simd128` + `relaxed-simd`） | **`3.3–5.0× RT`**（实时麦克风） | [`models/tinyasr/`](./models/tinyasr/) |
+| **`chotu-tts`** | 中英双语流式语音合成（TTS） | **`909 KB`**（`.ctts` INT8） | `65 KB` / `~27 KB` | **`40–45× RT`**（`<10 ms` 首包） | [`models/chotu-tts/`](./models/chotu-tts/) |
+| **`tinyasr`** | 中英双语流式语音识别（ASR） | **`18.5–25.0 MiB`**（`.tzf.gz`） | `323 KB` / `~128 KB` | **`3.3–5.0× RT`**（实时麦克风） | [`models/tinyasr/`](./models/tinyasr/) |
+| **`silero-vad`** | 实时语音活动检测（16 kHz） | **`541 KB`**（`.svad` INT8） | `54 KB` / `~23 KB` | **`< 0.3 ms / 32 ms`** 帧 | [`models/silero-vad/`](./models/silero-vad/) |
+| **`gtcrn`** | 实时语音降噪增强（16 kHz） | **`98 KB`**（`.gtcrn` FP16） | `61 KB` / `~26 KB` | **`> 30× RT`** 流式处理 | [`models/gtcrn/`](./models/gtcrn/) |
+| **`smart-turn`** | 对话轮次结束检测（Whisper） | **`4.84 MiB`**（`.sturn` Q4） | `124 KB` / `~49 KB` | **`~45 ms`** / 句 | [`models/smart-turn/`](./models/smart-turn/) |
+| **`campplus`** | 声纹识别 / 说话人嵌入（192 维） | **`7.20 MiB`**（`.camp` INT8） | `115 KB` / `~44 KB` | **`~8.4× RT`**（3s 音频） | [`models/campplus/`](./models/campplus/) |
+| **`ced-tiny`** | 527 类环境音与音频事件分类 | **`3.13 MiB`**（`.ced` Q4） | `128 KB` / `~53 KB` | **`~22 ms`** / 2s 音频 | [`models/ced-tiny/`](./models/ced-tiny/) |
+| **`snac`** | 0.98 kbps 多尺度神经音频编解码器 | **`18.84 MiB`**（`.snac` INT8） | `62 KB` / `~27 KB` | 编码 **`3.7× RT`** / 解码 **`2.0× RT`** | [`models/snac/`](./models/snac/) |
+| **`bge-zh`** | 中文语义向量嵌入（512 维） | **`12.8 MiB`**（`.bge` Q4） | `84 KB` / `~35 KB` | **`37 ms`** / 句（JSC `34 ms`） | [`models/bge-zh/`](./models/bge-zh/) |
+| **`minilm-reranker`** | 交叉编码器检索重排（MiniLM-L6） | **`12.32 MiB`**（`.rerank` Q4） | `85 KB` / `~35 KB` | **`39 ms`** / 对（JSC `38 ms`） | [`models/minilm-reranker/`](./models/minilm-reranker/) |
+| **`ettin`** | ModernBERT 17M 掩码预测与向量 | **`11.46 MiB`**（`.ettin` Q4） | `119 KB` / `~49 KB` | **`5.1 ms`** / 句 | [`models/ettin/`](./models/ettin/) |
+| **`tinystories`** | 自回归语言模型（GPT-Neo 33M） | **`38.03 MiB`**（`.tllm` Q4） | `105 KB` / `~45 KB` | **`130–139 tok/s`**（KV-Cache） | [`models/tinystories/`](./models/tinystories/) |
+| **`tinyclip`** | 图文跨模态零样本检索（ViT-8M） | **`16.20 MiB`**（`.tclip` Q4） | `131 KB` / `~56 KB` | 图像 **`81 ms`** / 文本 **`1.8 ms`** | [`models/tinyclip/`](./models/tinyclip/) |
+| **`chronos-bolt`** | 零样本概率时间序列预测 | **`5.88 MiB`**（`.cbolt` Q4） | `81 KB` / `~32 KB` | **`~2.2 ms`** / 次预测 | [`models/chronos-bolt/`](./models/chronos-bolt/) |
+| **`yolox-nano`** | 实时 80 类目标检测（416×416） | **`1.05 MiB`**（`.yolox` INT8） | `95 KB` / `~40 KB` | **`63 ms`**（**`15.8 FPS`**） | [`models/yolox-nano/`](./models/yolox-nano/) |
+| **`yunet`** | 实时人脸检测 + 5 关键点（320） | **`107 KB`**（`.ynet` FP16） | `92 KB` / `~40 KB` | **`~24 ms`**（**`42 FPS`**） | [`models/yunet/`](./models/yunet/) |
+| **`rtmpose`** | 17 关键点人体姿态估计（SimCC） | **`3.33 MiB`**（`.rpose` INT8） | `127 KB` / `~49 KB` | **`45 ms`**（**`22.4 FPS`**） | [`models/rtmpose/`](./models/rtmpose/) |
+| **`modnet`** | 人像发丝级抠图（MobileNetV2） | **`6.20 MiB`**（`.mnet` INT8） | `98 KB` / `~41 KB` | **`~360 ms`**（256）/ `1.46 s`（512） | [`models/modnet/`](./models/modnet/) |
+| **`depth-anything`** | 单目相对深度估计（V2 Small） | **`14.2 MiB`**（`.dpt` Q4） | `145 KB` / `~59 KB` | **`~0.6–1.1 s`**（DINOv2 ViT-S） | [`models/depth-anything/`](./models/depth-anything/) |
+| **`mobilesam`** | 交互式点击万物分割（1024） | **`5.91 MiB`**（`.msam` Q4） | `161 KB` / `~63 KB` | 编码 **`753 ms`** / 点击 **`37 ms`** | [`models/mobilesam/`](./models/mobilesam/) |
+| **`pp-ocrv5`** | 中英文场景文字识别（检测 + 识别） | **`5.70 MiB`**（`.pocr` INT8） | `166 KB` / `~65 KB` | 检测 **`~47 ms`** / 单行 **`~190 ms`** | [`models/pp-ocrv5/`](./models/pp-ocrv5/) |
+| **`realesrgan`** | 4× 图像超分辨率（SRVGGNetCompact） | **`1.23 MiB`**（`.esr` INT8） | `70 KB` / `~29 KB` | **`349 ms`**（`64→256`，预打包 Winograd） | [`models/realesrgan/`](./models/realesrgan/) |
 
 ---
 

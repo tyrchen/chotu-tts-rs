@@ -1,0 +1,53 @@
+{
+  "name": "bge-zh-web",
+  "version": "0.1.2",
+  "description": "Zero-backend Chinese-English semantic embeddings (BAAI/bge-small-zh-v1.5) powered by a 51 KB pure-Rust wasm32+simd128 engine built on tensa-cpu-kernels",
+  "type": "module",
+  "license": "SEE LICENSE IN LICENSE",
+  "author": "Tyr Chen <tyr.chen@gmail.com>",
+  "homepage": "https://tyrchen.github.io/tensa-zoo/",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/tyrchen/tensa-zoo.git",
+    "directory": "models/bge-zh/web"
+  },
+  "keywords": [
+    "bge",
+    "embedding",
+    "semantic-search",
+    "nlp",
+    "chinese",
+    "wasm",
+    "simd",
+    "rust",
+    "tensa"
+  ],
+  "publishConfig": {
+    "access": "public"
+  },
+  "exports": {
+    ".": {
+      "types": "./dist/index.d.ts",
+      "import": "./dist/index.js"
+    },
+    "./wasm": "./wasm/bge_zh_core.js",
+    "./wasm/bge_zh_core_bg.wasm": "./wasm/bge_zh_core_bg.wasm",
+    "./wasm/bge_zh_core_relaxed_bg.wasm": "./wasm/bge_zh_core_relaxed_bg.wasm"
+  },
+  "main": "./dist/index.js",
+  "types": "./dist/index.d.ts",
+  "files": [
+    "dist",
+    "wasm"
+  ],
+  "scripts": {
+    "build": "bun build src/index.ts --outdir dist --target browser --format esm --external ../wasm/bge_zh_core.js && tsc --emitDeclarationOnly",
+    "typecheck": "tsc --noEmit",
+    "test": "bun test"
+  },
+  "devDependencies": {
+    "@types/bun": "^1.2.0",
+    "tensa-zoo-rt-web": "file:../../../crates/tensa-zoo-rt/web",
+    "typescript": "^5.8.0"
+  }
+}

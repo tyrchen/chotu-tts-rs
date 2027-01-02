@@ -1,6 +1,6 @@
 [package]
 name = "tensa-zoo-rt"
-description = "Shared zero-dependency, zero-libm pure-Rust wasm32+simd128 runtime foundation for Tensa-Zoo edge models"
+description = "Shared zero-dependency, zero-libm pure-Rust wasm32+simd128 runtime facade built on tensa-cpu-kernels for Tensa-Zoo edge models"
 version.workspace = true
 authors.workspace = true
 edition.workspace = true
@@ -17,6 +17,7 @@ default = []
 wasm = ["dep:wasm-bindgen"]
 
 [dependencies]
+tensa-cpu-kernels = { git = "https://github.com/tyrchen/tensa", branch = "feat/cpu-kernels-v2", default-features = false }
 wasm-bindgen = { version = "0.2.130", optional = true }
 
 [lints]

@@ -6,12 +6,34 @@
 
 ---
 
-## Models in the Zoo
+## Models in the Zoo (22 Cross-Modality Edge Models)
 
-| Model | Task | Compact Weights | WASM Engine (`simd128`) | Browser Speed | Core / Trainer / SDK |
+All 22 models run 100% locally in pure Rust + WebAssembly (`+simd128` & `+relaxed-simd` dual-binary auto-selection) on top of [`tensa-cpu-kernels`](https://github.com/tyrchen/tensa) with `#![forbid(unsafe_code)]`, zero runtime crates, and zero Python.
+
+| Model | Domain / Task | Compact Weights | WASM Engine (raw / gz) | Browser Speed (V8 `relaxed-simd`) | Directory |
 | :--- | :--- | :---: | :---: | :---: | :--- |
-| **`chotu-tts`** | Bilingual (`zh-Hans + en`) streaming TTS | **`909 KB`** (`.ctts` INT8) | **`63.6 KB`** (`~27 KB` gz) | **`40–45× RT`** (`<10 ms` TTFA) | [`models/chotu-tts/`](./models/chotu-tts/) |
-| **`tinyasr`** | Bilingual (`zh-Hans + en`) streaming ASR | **`25.0 MiB`** (RVQ 3-bit `.tzf.gz`) / **`18.5 MiB`** (Mixed 2/3-bit) | **`167–340 KB`** (`simd128` + `relaxed-simd`) | **`3.3–5.0× RT`** (Live Mic) | [`models/tinyasr/`](./models/tinyasr/) |
+| **`chotu-tts`** | Bilingual (`zh + en`) streaming TTS | **`909 KB`** (`.ctts` INT8) | `65 KB` / `~27 KB` | **`40–45× RT`** (`<10 ms` TTFA) | [`models/chotu-tts/`](./models/chotu-tts/) |
+| **`tinyasr`** | Bilingual (`zh + en`) streaming ASR | **`18.5–25.0 MiB`** (`.tzf.gz`) | `323 KB` / `~128 KB` | **`3.3–5.0× RT`** (Live Mic) | [`models/tinyasr/`](./models/tinyasr/) |
+| **`silero-vad`** | Voice Activity Detection (16 kHz) | **`541 KB`** (`.svad` INT8) | `54 KB` / `~23 KB` | **`< 0.3 ms / 32 ms`** frame | [`models/silero-vad/`](./models/silero-vad/) |
+| **`gtcrn`** | Speech Denoising / Enhancement (16 kHz) | **`98 KB`** (`.gtcrn` FP16) | `61 KB` / `~26 KB` | **`> 30× RT`** streaming | [`models/gtcrn/`](./models/gtcrn/) |
+| **`smart-turn`** | Conversational Turn-Taking (Whisper) | **`4.84 MiB`** (`.sturn` Q4) | `124 KB` / `~49 KB` | **`~45 ms`** / utterance | [`models/smart-turn/`](./models/smart-turn/) |
+| **`campplus`** | Speaker Verification / Voiceprint (192-d) | **`7.20 MiB`** (`.camp` INT8) | `115 KB` / `~44 KB` | **`~8.4× RT`** (3s audio) | [`models/campplus/`](./models/campplus/) |
+| **`ced-tiny`** | Audio Event Tagging (527 AudioSet classes) | **`3.13 MiB`** (`.ced` Q4) | `128 KB` / `~53 KB` | **`~22 ms`** / 2s clip | [`models/ced-tiny/`](./models/ced-tiny/) |
+| **`snac`** | 0.98 kbps Multi-Scale Neural Audio Codec (24 kHz) | **`18.84 MiB`** (`.snac` INT8) | `62 KB` / `~27 KB` | **`3.7× RT`** enc / **`2.0× RT`** dec | [`models/snac/`](./models/snac/) |
+| **`bge-zh`** | Chinese Text Embeddings (`512-d`, BGE-Small) | **`12.8 MiB`** (`.bge` Q4) | `84 KB` / `~35 KB` | **`37 ms`** / query (`34 ms` JSC) | [`models/bge-zh/`](./models/bge-zh/) |
+| **`minilm-reranker`** | Cross-Encoder Search Reranker (MiniLM-L6) | **`12.32 MiB`** (`.rerank` Q4) | `85 KB` / `~35 KB` | **`39 ms`** / pair (`38 ms` JSC) | [`models/minilm-reranker/`](./models/minilm-reranker/) |
+| **`ettin`** | ModernBERT 17M Fill-Mask & Embeddings | **`11.46 MiB`** (`.ettin` Q4) | `119 KB` / `~49 KB` | **`5.1 ms`** / sentence | [`models/ettin/`](./models/ettin/) |
+| **`tinystories`** | Autoregressive Causal LLM (GPT-Neo 33M) | **`38.03 MiB`** (`.tllm` Q4) | `105 KB` / `~45 KB` | **`130–139 tok/s`** KV-cache | [`models/tinystories/`](./models/tinystories/) |
+| **`tinyclip`** | Vision-Language Zero-Shot Retrieval (ViT-8M) | **`16.20 MiB`** (`.tclip` Q4) | `131 KB` / `~56 KB` | **`81 ms`** img / **`1.8 ms`** txt | [`models/tinyclip/`](./models/tinyclip/) |
+| **`chronos-bolt`** | Zero-Shot Probabilistic Time-Series Forecast | **`5.88 MiB`** (`.cbolt` Q4) | `81 KB` / `~32 KB` | **`~2.2 ms`** / forecast | [`models/chronos-bolt/`](./models/chronos-bolt/) |
+| **`yolox-nano`** | Real-Time 80-Class Object Detection (416) | **`1.05 MiB`** (`.yolox` INT8) | `95 KB` / `~40 KB` | **`63 ms`** (**`15.8 FPS`**) | [`models/yolox-nano/`](./models/yolox-nano/) |
+| **`yunet`** | Real-Time Face Detection + 5 Landmarks (320) | **`107 KB`** (`.ynet` FP16) | `92 KB` / `~40 KB` | **`~24 ms`** (**`42 FPS`**) | [`models/yunet/`](./models/yunet/) |
+| **`rtmpose`** | 17-Keypoint Human Pose Estimation (SimCC) | **`3.33 MiB`** (`.rpose` INT8) | `127 KB` / `~49 KB` | **`45 ms`** (**`22.4 FPS`**) | [`models/rtmpose/`](./models/rtmpose/) |
+| **`modnet`** | Portrait Alpha Matting (MobileNetV2) | **`6.20 MiB`** (`.mnet` INT8) | `98 KB` / `~41 KB` | **`~360 ms`** (256) / `1.46 s` (512) | [`models/modnet/`](./models/modnet/) |
+| **`depth-anything`** | Monocular Relative Depth Estimation (V2 Small) | **`14.2 MiB`** (`.dpt` Q4) | `145 KB` / `~59 KB` | **`~0.6–1.1 s`** (DINOv2 ViT-S) | [`models/depth-anything/`](./models/depth-anything/) |
+| **`mobilesam`** | Interactive Point-Prompt Segmentation (1024) | **`5.91 MiB`** (`.msam` Q4) | `161 KB` / `~63 KB` | **`753 ms`** enc / **`37 ms`** click | [`models/mobilesam/`](./models/mobilesam/) |
+| **`pp-ocrv5`** | Bilingual (`zh + en`) Scene OCR (Det + Rec) | **`5.70 MiB`** (`.pocr` INT8) | `166 KB` / `~65 KB` | **`~47 ms`** det / **`~190 ms`** line | [`models/pp-ocrv5/`](./models/pp-ocrv5/) |
+| **`realesrgan`** | 4× Image Super-Resolution (SRVGGNetCompact) | **`1.23 MiB`** (`.esr` INT8) | `70 KB` / `~29 KB` | **`349 ms`** (`64→256`, Winograd) | [`models/realesrgan/`](./models/realesrgan/) |
 
 ---
 
