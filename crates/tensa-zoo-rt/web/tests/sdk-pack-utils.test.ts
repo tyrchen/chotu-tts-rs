@@ -8,7 +8,9 @@ import {
   f16BitsToF32,
   f32ToF16Bits,
   initZooWasm,
+  initZooWasmStreaming,
   isRelaxedSimdEnabled,
+  loadChunkedWasmModel,
   parseOnnxInitializers,
   parseOnnxTensorProto,
   parsePackedVarints,
@@ -22,6 +24,8 @@ import {
   resolveWasmSource,
   toUint8Array,
   transpose2d,
+  type ChunkedWasmLoader,
+  type ModelFetchProgress,
 } from "../index";
 
 // Helpers to construct synthetic protobuf wire messages for ONNX tests
@@ -198,6 +202,286 @@ describe("sdk-loader", () => {
     const u8 = toUint8Array(clamped);
     expect(u8).toBeInstanceOf(Uint8Array);
     expect(Array.from(u8)).toEqual([10, 20, 30, 255]);
+  });
+});
+
+describe("sdk-loader: streaming chunked WASM loader", () => {
+  class MockChunkedLoader implements ChunkedWasmLoader<{ payload: Uint8Array }> {
+    readonly declaredTotal: number;
+    readonly chunks: Uint8Array[] = [];
+    freed = false;
+    finished = false;
+    private received = 0;
+
+    constructor(totalBytes: number) {
+      this.declaredTotal = totalBytes;
+    }
+
+    append_chunk(chunk: Uint8Array): number {
+      this.chunks.push(new Uint8Array(chunk));
+      this.received += chunk.byteLength;
+      return this.received;
+    }
+
+    finish(): { payload: Uint8Array } {
+      this.finished = true;
+      const out = new Uint8Array(this.received);
+      let off = 0;
+      for (const c of this.chunks) {
+        out.set(c, off);
+        off += c.byteLength;
+      }
+      return { payload: out };
+    }
+
+    free(): void {
+      this.freed = true;
+    }
+  }
+
+  it("streams ReadableStream with HF fallback on HTML/404, emits progress, and builds handle", async () => {
+    const expected = new Uint8Array(25);
+    for (let i = 0; i < expected.length; i++) expected[i] = i + 1;
+
+    const calls: string[] = [];
+    const mockFetch = (async (input: string | URL | Request) => {
+      const url =
+        typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
+      calls.push(url);
+      if (url.includes("local.example")) {
+        // Simulate SPA returning HTML with 200 and no HTML content-type header
+        const htmlStream = new ReadableStream<Uint8Array>({
+          start(controller) {
+            controller.enqueue(new TextEncoder().encode("<!DOCTYPE html><html>SPA</html>"));
+            controller.close();
+          },
+        });
+        return new Response(htmlStream, {
+          status: 200,
+          headers: { "content-type": "application/octet-stream" },
+        });
+      }
+      const binStream = new ReadableStream<Uint8Array>({
+        start(controller) {
+          controller.enqueue(expected.subarray(0, 10));
+          controller.enqueue(expected.subarray(10, 20));
+          controller.enqueue(expected.subarray(20));
+          controller.close();
+        },
+      });
+      return new Response(binStream, {
+        status: 200,
+        headers: {
+          "content-type": "application/octet-stream",
+          "content-length": String(expected.byteLength),
+        },
+      });
+    }) as unknown as typeof fetch;
+
+    const createdLoaders: MockChunkedLoader[] = [];
+    const progressEvents: ModelFetchProgress[] = [];
+
+    const res = await loadChunkedWasmModel({
+      assetBaseUrl: "https://local.example",
+      defaultModelFile: "smollm2_135m_instruct_q4.sllm",
+      chunkBytes: 6,
+      onProgress: (p) => progressEvents.push(p),
+      fetchOptions: { fetchImpl: mockFetch, noCache: true },
+      createLoader: (total) => {
+        const loader = new MockChunkedLoader(total);
+        createdLoaders.push(loader);
+        return loader;
+      },
+    });
+
+    expect(calls.length).toBe(2);
+    expect(calls[0]).toBe("https://local.example/models/smollm2_135m_instruct_q4.sllm");
+    expect(calls[1]).toContain("huggingface.co/mlpupil/tensa-zoo-models");
+    // HTML fallback was rejected before creating any WASM loader.
+    expect(createdLoaders.length).toBe(1);
+    const loader = createdLoaders[0]!;
+    expect(loader.declaredTotal).toBe(expected.byteLength);
+    expect(loader.finished).toBe(true);
+    expect(loader.freed).toBe(false);
+    expect(Math.max(...loader.chunks.map((c) => c.byteLength))).toBeLessThanOrEqual(6);
+    expect(Array.from(res.handle.payload)).toEqual(Array.from(expected));
+    expect(res.source).toBe("remote");
+    expect(res.totalBytes).toBe(expected.byteLength);
+    expect(progressEvents.length).toBeGreaterThanOrEqual(3);
+    expect(progressEvents[progressEvents.length - 1]!.loaded).toBe(expected.byteLength);
+    expect(progressEvents[progressEvents.length - 1]!.source).toBe("remote");
+  });
+
+  it("passes totalBytes=0 to loader when Content-Length is omitted (unknown length)", async () => {
+    const payload = new Uint8Array([0x53, 0x4c, 0x4c, 0x4d, 1, 2, 3, 4, 5, 6]);
+    const mockFetch = (async () => {
+      const stream = new ReadableStream<Uint8Array>({
+        start(controller) {
+          controller.enqueue(payload.subarray(0, 4));
+          controller.enqueue(payload.subarray(4));
+          controller.close();
+        },
+      });
+      return new Response(stream, {
+        status: 200,
+        headers: { "content-type": "application/octet-stream" },
+      });
+    }) as unknown as typeof fetch;
+
+    let observedTotal = -1;
+    const res = await loadChunkedWasmModel({
+      modelUrl: "https://cdn.example/unknown_len.sllm",
+      fetchOptions: { fetchImpl: mockFetch, noCache: true },
+      createLoader: (total) => {
+        observedTotal = total;
+        return new MockChunkedLoader(total);
+      },
+    });
+
+    expect(observedTotal).toBe(0);
+    expect(res.totalBytes).toBe(payload.byteLength);
+    expect(Array.from(res.handle.payload)).toEqual(Array.from(payload));
+  });
+
+  it("chunks pre-loaded Uint8Array and ArrayBuffer inputs with max chunk <= chunkBytes", async () => {
+    const data = new Uint8Array(100);
+    for (let i = 0; i < data.length; i++) data[i] = i & 0xff;
+
+    let loader!: MockChunkedLoader;
+    const events: ModelFetchProgress[] = [];
+    const res = await loadChunkedWasmModel({
+      modelBytes: data,
+      chunkBytes: 16,
+      onProgress: (p) => events.push(p),
+      createLoader: (total) => {
+        loader = new MockChunkedLoader(total);
+        return loader;
+      },
+    });
+
+    expect(loader.declaredTotal).toBe(100);
+    expect(loader.chunks.length).toBe(7); // ceil(100 / 16)
+    expect(Math.max(...loader.chunks.map((c) => c.byteLength))).toBeLessThanOrEqual(16);
+    expect(Array.from(res.handle.payload)).toEqual(Array.from(data));
+    expect(res.source).toBe("memory");
+    expect(events.length).toBe(7);
+    expect(events[events.length - 1]!.loaded).toBe(100);
+
+    // ArrayBuffer input also works identically
+    let abLoader!: MockChunkedLoader;
+    const abRes = await loadChunkedWasmModel({
+      modelBytes: data.buffer,
+      chunkBytes: 32,
+      createLoader: (total) => {
+        abLoader = new MockChunkedLoader(total);
+        return abLoader;
+      },
+    });
+    expect(abLoader.chunks.length).toBe(4);
+    expect(Math.max(...abLoader.chunks.map((c) => c.byteLength))).toBeLessThanOrEqual(32);
+    expect(Array.from(abRes.handle.payload)).toEqual(Array.from(data));
+  });
+
+  it("calls loader.free() cleanly on mid-stream network failure and append_chunk error", async () => {
+    // 1. Mid-stream network error after first chunk
+    let netLoader!: MockChunkedLoader;
+    const brokenFetch = (async () => {
+      let sent = false;
+      const stream = new ReadableStream<Uint8Array>({
+        pull(controller) {
+          if (!sent) {
+            sent = true;
+            controller.enqueue(new Uint8Array([0x53, 0x4c, 0x4c, 0x4d, 1, 2]));
+          } else {
+            controller.error(new Error("simulated TCP reset"));
+          }
+        },
+      });
+      return new Response(stream, {
+        status: 200,
+        headers: { "content-type": "application/octet-stream", "content-length": "100" },
+      });
+    }) as unknown as typeof fetch;
+
+    await expect(
+      loadChunkedWasmModel({
+        modelUrl: "https://cdn.example/broken.sllm",
+        fetchOptions: { fetchImpl: brokenFetch, noCache: true },
+        createLoader: (total) => {
+          netLoader = new MockChunkedLoader(total);
+          return netLoader;
+        },
+      }),
+    ).rejects.toThrow(/simulated TCP reset/);
+    expect(netLoader.freed).toBe(true);
+    expect(netLoader.finished).toBe(false);
+
+    // 2. WASM loader error during append_chunk on pre-loaded bytes
+    let freedOnChunkErr = false;
+    await expect(
+      loadChunkedWasmModel({
+        modelBytes: new Uint8Array(64),
+        chunkBytes: 16,
+        createLoader: () => ({
+          append_chunk: () => {
+            throw new Error("chunk overflow");
+          },
+          finish: () => ({}),
+          free: () => {
+            freedOnChunkErr = true;
+          },
+        }),
+      }),
+    ).rejects.toThrow(/chunk overflow/);
+    expect(freedOnChunkErr).toBe(true);
+  });
+
+  it("initZooWasmStreaming uses Wasm*Loader when present and falls back cleanly when absent", async () => {
+    const payload = new Uint8Array([1, 2, 3, 4, 5, 6, 7, 8]);
+
+    // 1. Module with chunked loader
+    const streamingRes = await initZooWasmStreaming({
+      importGlue: async () => ({
+        default: async () => {},
+        WasmModel: class {
+          static capabilities_json() {
+            return JSON.stringify({ simd128: true, relaxedSimd: false });
+          }
+        },
+        WasmModelLoader: MockChunkedLoader,
+      }),
+      modelBytes: payload,
+      chunkBytes: 3,
+      getLoader: (m) => m.WasmModelLoader,
+      instantiateFallback: () => {
+        throw new Error("fallback should not be called when loader exists");
+      },
+    });
+    expect(streamingRes.usedStreamingLoader).toBe(true);
+    expect(streamingRes.backend).toBe("wasm-simd128");
+    expect(Array.from(streamingRes.handle.payload)).toEqual(Array.from(payload));
+
+    // 2. Older module without chunked loader falls back transparently
+    const fallbackRes = await initZooWasmStreaming({
+      importGlue: async () => ({
+        default: async () => {},
+        WasmModel: class {
+          readonly bytes: Uint8Array;
+          constructor(bytes: Uint8Array) {
+            this.bytes = bytes;
+          }
+          static capabilities_json() {
+            return JSON.stringify({ simd128: true, relaxedSimd: true });
+          }
+        },
+      }),
+      modelBytes: payload,
+      getLoader: () => undefined,
+      instantiateFallback: (m, bytes) => new m.WasmModel(bytes),
+    });
+    expect(fallbackRes.usedStreamingLoader).toBe(false);
+    expect(fallbackRes.backend).toBe("wasm-relaxed-simd");
+    expect(Array.from(fallbackRes.handle.bytes)).toEqual(Array.from(payload));
   });
 });
 

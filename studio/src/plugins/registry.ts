@@ -1,3 +1,4 @@
+import { benchmarkPlugin } from "./benchmark";
 import { bgeZhPlugin } from "./bge-zh";
 import { campplusPlugin } from "./campplus";
 import { cedTinyPlugin } from "./ced-tiny";
@@ -32,6 +33,7 @@ import { yunetPlugin } from "./yunet";
  * Adding a new edge model is a one-line import + append here.
  */
 export const ZOO_PLUGINS: readonly ZooModelPlugin[] = [
+  benchmarkPlugin,
   voiceAgentPlugin,
   chotuTtsPlugin,
   tinyAsrPlugin,

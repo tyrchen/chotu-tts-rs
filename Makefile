@@ -219,14 +219,25 @@ check-release:
 	cargo package --allow-dirty -p tensa-zoo-rt -p tensa-zoo-pack
 	cargo test -p tensa-zoo-pack
 
-TOP_NPM_MODEL_DIRS := silero-vad gtcrn openwakeword yunet bge-zh pp-ocrv5
+TOP_NPM_MODEL_DIRS := silero-vad gtcrn openwakeword yunet bge-zh pp-ocrv5 smollm2 glossa opus-mt minilm-reranker
 
-pack-npm-dry-run: build-rt-web build-vad-wasm build-gtcrn-wasm build-openwakeword-wasm build-yunet-wasm build-bge-wasm build-ppocr-wasm
-	@set -e; for m in $(TOP_NPM_MODEL_DIRS); do \
-		echo "=== npm pack --dry-run: models/$$m/web ==="; \
-		cp LICENSE NOTICE "models/$$m/web/"; \
-		(cd "models/$$m/web" && (bun install --frozen-lockfile || bun install) && bun run typecheck && bun test && bun run build && npm pack --dry-run); \
-	done
+pack-npm-dry-run: build-rt-web build-vad-wasm build-gtcrn-wasm build-openwakeword-wasm build-yunet-wasm build-bge-wasm build-ppocr-wasm build-smollm2-wasm build-glossa-wasm build-opus-mt-wasm build-minilm-wasm
+	@set -e; \
+		cleanup() { \
+			rm -f crates/tensa-zoo-rt/web/LICENSE crates/tensa-zoo-rt/web/NOTICE; \
+			for m in $(TOP_NPM_MODEL_DIRS); do \
+				rm -f "models/$$m/web/LICENSE" "models/$$m/web/NOTICE"; \
+			done; \
+		}; \
+		trap cleanup EXIT; \
+		echo "=== npm pack --dry-run: crates/tensa-zoo-rt/web ==="; \
+		cp LICENSE NOTICE crates/tensa-zoo-rt/web/; \
+		(cd crates/tensa-zoo-rt/web && bun run typecheck && bun test && bun run build && npm pack --dry-run); \
+		for m in $(TOP_NPM_MODEL_DIRS); do \
+			echo "=== npm pack --dry-run: models/$$m/web ==="; \
+			cp LICENSE NOTICE "models/$$m/web/"; \
+			(cd "models/$$m/web" && (bun install --frozen-lockfile || bun install) && bun run typecheck && bun test && bun run build && npm pack --dry-run); \
+		done
 
 pack-inspect:
 	@if [ -z "$(FILE)" ]; then \

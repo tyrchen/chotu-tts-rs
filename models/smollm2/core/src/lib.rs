@@ -242,6 +242,12 @@ mod wasm_api {
                 .map_err(tensa_zoo_rt::wasm::to_js_err)
         }
 
+        /// Alias for [`push_chunk`](Self::push_chunk) matching the streaming loader interface.
+        #[wasm_bindgen]
+        pub fn append_chunk(&mut self, chunk: &[u8]) -> Result<usize, JsValue> {
+            self.push_chunk(chunk)
+        }
+
         /// Finalizes the stream, parses the `.sllm` checkpoint into a [`WasmSmolLm2`] instance,
         /// and immediately drops the staging byte buffer.
         #[wasm_bindgen]
@@ -250,6 +256,12 @@ mod wasm_api {
             let inner = SmolLm2Engine::from_bytes(&bytes).map_err(tensa_zoo_rt::wasm::to_js_err)?;
             drop(bytes);
             Ok(WasmSmolLm2 { inner })
+        }
+
+        /// Alias for [`build`](Self::build) matching the streaming loader interface.
+        #[wasm_bindgen]
+        pub fn finish(self) -> Result<WasmSmolLm2, JsValue> {
+            self.build()
         }
     }
 }

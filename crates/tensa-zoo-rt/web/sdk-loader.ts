@@ -8,8 +8,13 @@
 
 import {
   DEFAULT_HF_MODELS_BASE,
+  DEFAULT_STREAM_CHUNK_BYTES,
   fetchModelBytes,
+  streamModelChunks,
   type FetchModelOptions,
+  type ModelFetchProgress,
+  type ModelFetchSource,
+  type StreamModelOptions,
 } from "./model-cache";
 import { isRelaxedSimdEnabled, isSimdEnabled, selectWasmVariant } from "./runtime";
 
@@ -279,4 +284,287 @@ export async function initZooWasm<Mod extends ZooWasmGlueModule, Handle>(
   const backend = inferBackendTier(capabilities, usedRelaxed);
 
   return { handle, backend, capabilities, mod, modelBytes };
+}
+
+/**
+ * WASM chunked model loader surface backed by `tensa_zoo_rt::wasm::ChunkedModelBuffer`.
+ * Supports both `{ append_chunk, finish }` and `{ push_chunk, build }` method pairs.
+ */
+export interface ChunkedWasmLoader<Handle> {
+  append_chunk?(chunk: Uint8Array): number;
+  push_chunk?(chunk: Uint8Array): number;
+  finish?(): Handle;
+  build?(): Handle;
+  free(): void;
+}
+
+/** Constructor interface for a `wasm-bindgen` chunked loader (e.g. `WasmSmolLm2Loader`). */
+export interface ChunkedWasmLoaderConstructor<Handle> {
+  new (totalBytes: number): ChunkedWasmLoader<Handle>;
+}
+
+/** Options for {@link loadChunkedWasmModel}. */
+export interface LoadChunkedWasmModelOptions<Handle> extends ResolveModelBytesOptions {
+  /** Instantiates a fresh WASM chunked loader (`totalBytes = 0` when `Content-Length` is unknown). */
+  readonly createLoader: (totalBytes: number) => ChunkedWasmLoader<Handle>;
+  /** Maximum byte length pushed per `append_chunk` call (defaults to 4 MiB). */
+  readonly chunkBytes?: number;
+  /** Optional streaming download/transfer progress callback. */
+  readonly onProgress?: (progress: ModelFetchProgress) => void;
+}
+
+/** Return payload from {@link loadChunkedWasmModel}. */
+export interface LoadChunkedWasmModelResult<Handle> {
+  readonly handle: Handle;
+  readonly totalBytes: number;
+  readonly source: ModelFetchSource | "memory";
+}
+
+/** Options for {@link initZooWasmStreaming}. */
+export interface InitZooWasmStreamingOptions<Mod extends ZooWasmGlueModule, Handle>
+  extends ResolveModelBytesOptions {
+  /** Dynamic importer returning the `wasm-bindgen` JS glue module. */
+  readonly importGlue: () => Promise<Mod>;
+  /** Explicit URL, bytes, or `WebAssembly.Module` for the baseline `+simd128` `.wasm` binary. */
+  readonly wasmUrl?: WasmSource;
+  /** Optional `+relaxed-simd` `.wasm` binary (auto-selected when the runtime supports it). */
+  readonly relaxedWasmUrl?: WasmSource;
+  /** Returns the chunked WASM loader constructor when supported by the loaded module. */
+  readonly getLoader?: (mod: Mod) => ChunkedWasmLoaderConstructor<Handle> | undefined;
+  /** Fallback one-shot constructor used when `getLoader` returns `undefined`. */
+  readonly instantiateFallback: (mod: Mod, modelBytes: Uint8Array) => Handle | Promise<Handle>;
+  /** Maximum byte length pushed per chunk (defaults to 4 MiB). */
+  readonly chunkBytes?: number;
+  /** Optional streaming download/transfer progress callback. */
+  readonly onProgress?: (progress: ModelFetchProgress) => void;
+  /**
+   * Optional capabilities extractor. When omitted, auto-detects a static `capabilities_json()`
+   * method on the exported `Wasm*` class in `mod`.
+   */
+  readonly getCapabilities?: (
+    mod: Mod,
+    handle: Handle,
+  ) => string | Record<string, unknown> | undefined;
+}
+
+/** Return payload from {@link initZooWasmStreaming}. */
+export interface InitZooWasmStreamingResult<Mod, Handle> {
+  readonly handle: Handle;
+  readonly backend: WasmBackendTier;
+  readonly capabilities: Record<string, unknown>;
+  readonly mod: Mod;
+  readonly totalBytes: number;
+  readonly usedStreamingLoader: boolean;
+}
+
+function appendChunkToLoader<Handle>(loader: ChunkedWasmLoader<Handle>, chunk: Uint8Array): number {
+  if (typeof loader.append_chunk === "function") {
+    return loader.append_chunk(chunk);
+  }
+  if (typeof loader.push_chunk === "function") {
+    return loader.push_chunk(chunk);
+  }
+  throw new Error("ChunkedWasmLoader is missing `append_chunk` / `push_chunk` method");
+}
+
+function finishChunkedLoader<Handle>(loader: ChunkedWasmLoader<Handle>): Handle {
+  if (typeof loader.finish === "function") {
+    return loader.finish();
+  }
+  if (typeof loader.build === "function") {
+    return loader.build();
+  }
+  throw new Error("ChunkedWasmLoader is missing `finish` / `build` method");
+}
+
+function resolveStreamTarget(options: ResolveModelBytesOptions): {
+  target: string;
+  fetchOptions: FetchModelOptions;
+} {
+  if (options.modelUrl !== undefined) {
+    const target = options.modelUrl instanceof URL ? options.modelUrl.toString() : options.modelUrl;
+    return { target, fetchOptions: options.fetchOptions ?? {} };
+  }
+  if (options.defaultModelFile !== undefined) {
+    const base = (options.assetBaseUrl ?? DEFAULT_ASSET_BASE).replace(/\/+$/, "");
+    const localUrl = `${base}/models/${options.defaultModelFile}`;
+    const remoteUrl = `${DEFAULT_HF_MODELS_BASE}/${options.defaultModelFile}`;
+    return {
+      target: options.defaultModelFile,
+      fetchOptions: {
+        localUrl,
+        remoteUrl,
+        ...options.fetchOptions,
+      },
+    };
+  }
+  throw new Error(
+    "Model source missing: provide `modelBytes`, `modelUrl`, or `defaultModelFile`",
+  );
+}
+
+/**
+ * Streams a model checkpoint directly into a WASM `ChunkedModelBuffer`-backed loader in
+ * bounded chunks (`<= 4 MiB` by default), eliminating full-file double-copies across the
+ * JS-to-WASM boundary.
+ *
+ * - Pre-loaded `Uint8Array | ArrayBuffer`: slices into zero-copy views (`<= chunkBytes`)
+ *   and pre-reserves exact capacity once (`new Loader(bytes.byteLength)`).
+ * - URL / `defaultModelFile`: streams `Response.body.getReader()` with Cache API + HF Hub
+ *   fallback, passing exact `Content-Length` (or `0` for dynamic growth) to `createLoader`.
+ * - Guarantees `loader.free()` is invoked if any stream or chunk error occurs before `finish()`.
+ */
+export async function loadChunkedWasmModel<Handle>(
+  options: LoadChunkedWasmModelOptions<Handle>,
+): Promise<LoadChunkedWasmModelResult<Handle>> {
+  const chunkBytes = Math.max(1, Math.floor(options.chunkBytes ?? DEFAULT_STREAM_CHUNK_BYTES));
+  const onProgress = options.onProgress ?? options.fetchOptions?.onProgress;
+
+  if (options.modelBytes !== undefined) {
+    const bytes = toUint8Array(options.modelBytes);
+    const totalBytes = bytes.byteLength;
+    const loader = options.createLoader(totalBytes);
+    let consumed = false;
+    try {
+      let loaded = 0;
+      for (let offset = 0; offset < totalBytes; offset += chunkBytes) {
+        const end = Math.min(offset + chunkBytes, totalBytes);
+        appendChunkToLoader(loader, bytes.subarray(offset, end));
+        loaded = end;
+        onProgress?.({ loaded, total: totalBytes, source: "local" });
+      }
+      if (totalBytes === 0) {
+        onProgress?.({ loaded: 0, total: 0, source: "local" });
+      }
+      consumed = true;
+      const handle = finishChunkedLoader(loader);
+      return { handle, totalBytes, source: "memory" };
+    } catch (err) {
+      if (!consumed) {
+        try {
+          loader.free();
+        } catch {
+          // Ignore double-free / cleanup errors on broken handles.
+        }
+      }
+      throw err;
+    }
+  }
+
+  const { target, fetchOptions } = resolveStreamTarget(options);
+  const streamOpts: StreamModelOptions = {
+    ...fetchOptions,
+    chunkBytes,
+    onProgress,
+  };
+
+  const state: { loader: ChunkedWasmLoader<Handle> | null } = { loader: null };
+  let consumed = false;
+  try {
+    const streamRes = await streamModelChunks(
+      target,
+      {
+        onStart: ({ totalBytes }) => {
+          state.loader = options.createLoader(totalBytes ?? 0);
+        },
+        onChunk: (chunk) => {
+          if (!state.loader) {
+            state.loader = options.createLoader(0);
+          }
+          appendChunkToLoader(state.loader, chunk);
+        },
+      },
+      streamOpts,
+    );
+
+    if (!state.loader) {
+      throw new Error(`Model stream for ${target} produced zero bytes`);
+    }
+
+    consumed = true;
+    const handle = finishChunkedLoader(state.loader);
+    return {
+      handle,
+      totalBytes: streamRes.totalBytes,
+      source: streamRes.source,
+    };
+  } catch (err) {
+    if (state.loader && !consumed) {
+      try {
+        state.loader.free();
+      } catch {
+        // Ignore cleanup errors.
+      }
+    }
+    throw err;
+  }
+}
+
+/**
+ * Streaming-first WASM initialization pipeline for large model checkpoints (`> 25 MiB`):
+ * 1. Imports and initializes the optimal `+relaxed-simd` / `+simd128` WASM module first.
+ * 2. When `getLoader(mod)` exposes a `ChunkedWasmLoaderConstructor`, streams the checkpoint
+ *    directly into WASM memory via {@link loadChunkedWasmModel}.
+ * 3. Otherwise falls back seamlessly to `resolveModelBytes` + `instantiateFallback`.
+ */
+export async function initZooWasmStreaming<Mod extends ZooWasmGlueModule, Handle>(
+  options: InitZooWasmStreamingOptions<Mod, Handle>,
+): Promise<InitZooWasmStreamingResult<Mod, Handle>> {
+  const mod = await options.importGlue();
+
+  let wasmInput: Uint8Array | string | URL | WebAssembly.Module | undefined;
+  let usedRelaxed = false;
+  if (options.wasmUrl !== undefined && options.relaxedWasmUrl !== undefined) {
+    const selected = selectWasmVariant(options.wasmUrl, options.relaxedWasmUrl);
+    wasmInput = resolveWasmSource(selected.target);
+    usedRelaxed = selected.relaxed;
+  } else if (options.wasmUrl !== undefined) {
+    wasmInput = resolveWasmSource(options.wasmUrl);
+  } else if (options.relaxedWasmUrl !== undefined && isRelaxedSimdEnabled()) {
+    wasmInput = resolveWasmSource(options.relaxedWasmUrl);
+    usedRelaxed = true;
+  }
+
+  await mod.default(wasmInput !== undefined ? { module_or_path: wasmInput } : undefined);
+
+  const LoaderCtor = options.getLoader?.(mod);
+  const onProgress = options.onProgress ?? options.fetchOptions?.onProgress;
+  let handle: Handle;
+  let totalBytes: number;
+  let usedStreamingLoader = false;
+
+  if (typeof LoaderCtor === "function") {
+    const loaded = await loadChunkedWasmModel<Handle>({
+      modelBytes: options.modelBytes,
+      modelUrl: options.modelUrl,
+      assetBaseUrl: options.assetBaseUrl,
+      defaultModelFile: options.defaultModelFile,
+      fetchOptions: options.fetchOptions,
+      chunkBytes: options.chunkBytes,
+      onProgress,
+      createLoader: (bytes) => new LoaderCtor(bytes),
+    });
+    handle = loaded.handle;
+    totalBytes = loaded.totalBytes;
+    usedStreamingLoader = true;
+  } else {
+    const modelBytes = await resolveModelBytes({
+      modelBytes: options.modelBytes,
+      modelUrl: options.modelUrl,
+      assetBaseUrl: options.assetBaseUrl,
+      defaultModelFile: options.defaultModelFile,
+      fetchOptions: onProgress
+        ? { ...options.fetchOptions, onProgress }
+        : options.fetchOptions,
+    });
+    handle = await options.instantiateFallback(mod, modelBytes);
+    totalBytes = modelBytes.byteLength;
+  }
+
+  const capabilities = options.getCapabilities
+    ? parseCapabilitiesValue(options.getCapabilities(mod, handle))
+    : extractAutoCapabilities(mod);
+  const backend = inferBackendTier(capabilities, usedRelaxed);
+
+  return { handle, backend, capabilities, mod, totalBytes, usedStreamingLoader };
 }

@@ -168,6 +168,12 @@ mod wasm_api {
                 .map_err(tensa_zoo_rt::wasm::to_js_err)
         }
 
+        /// Alias for [`push_chunk`](Self::push_chunk) matching the streaming loader interface.
+        #[wasm_bindgen]
+        pub fn append_chunk(&mut self, chunk: &[u8]) -> Result<usize, JsValue> {
+            self.push_chunk(chunk)
+        }
+
         /// Finalizes the stream, parses the `.tllm` checkpoint into a [`WasmTinyStories`]
         /// instance, and immediately drops the staging byte buffer.
         #[wasm_bindgen]
@@ -177,6 +183,12 @@ mod wasm_api {
                 TinyStoriesEngine::from_bytes(&bytes).map_err(tensa_zoo_rt::wasm::to_js_err)?;
             drop(bytes);
             Ok(WasmTinyStories { inner })
+        }
+
+        /// Alias for [`build`](Self::build) matching the streaming loader interface.
+        #[wasm_bindgen]
+        pub fn finish(self) -> Result<WasmTinyStories, JsValue> {
+            self.build()
         }
     }
 }

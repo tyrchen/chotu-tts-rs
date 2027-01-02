@@ -34,13 +34,15 @@ pub fn runtime_capabilities_json() -> String {
     s
 }
 
-/// Exact-capacity chunked accumulator for streaming large binary model checkpoints
-/// (`> 25 MiB`, such as SmolLM2-135M, OPUS-MT, or TinyStories-33M) across the
-/// JS-to-WASM boundary without single-call double copies or `Vec` doubling spikes.
+/// Exact-capacity (or dynamically growing) chunked accumulator for streaming large binary
+/// model checkpoints (`> 25 MiB`, such as SmolLM2-135M, OPUS-MT, or TinyStories-33M) across
+/// the JS-to-WASM boundary without single-call double copies or `Vec` doubling spikes.
 ///
-/// Pre-reserves the exact `total_bytes` capacity up front via [`Vec::with_capacity`],
-/// rejects any chunk that would overflow the declared size, and verifies exact byte
-/// completeness in [`finish`](Self::finish).
+/// - When `total_bytes > 0`, pre-reserves the exact capacity up front via [`Vec::with_capacity`],
+///   rejects any chunk that would overflow the declared size, and verifies exact byte
+///   completeness in [`finish`](Self::finish).
+/// - When `total_bytes == 0` (unknown `Content-Length`), grows dynamically as chunks arrive
+///   and returns all accumulated bytes in [`finish`](Self::finish).
 #[derive(Debug, Clone)]
 pub struct ChunkedModelBuffer {
     buf: Vec<u8>,
@@ -48,8 +50,8 @@ pub struct ChunkedModelBuffer {
 }
 
 impl ChunkedModelBuffer {
-    /// Creates a new buffer pre-allocated for exactly `total_bytes` bytes with zero
-    /// intermediate reallocation doubling spikes during chunked transfer.
+    /// Creates a new buffer pre-allocated for `total_bytes` bytes with zero intermediate
+    /// reallocation spikes when `total_bytes > 0`, or dynamically growing when `total_bytes == 0`.
     #[must_use]
     pub fn with_capacity(total_bytes: usize) -> Self {
         Self {
@@ -61,15 +63,15 @@ impl ChunkedModelBuffer {
     /// Appends `chunk` to the buffer and returns the cumulative number of bytes received.
     ///
     /// # Errors
-    /// Returns an error if appending `chunk` would exceed [`total_bytes`](Self::total_bytes)
-    /// or overflow `usize`.
+    /// Returns an error if `total_bytes > 0` and appending `chunk` would exceed
+    /// [`total_bytes`](Self::total_bytes), or if total length overflows `usize`.
     pub fn push_chunk(&mut self, chunk: &[u8]) -> Result<usize, &'static str> {
         let next_len = self
             .buf
             .len()
             .checked_add(chunk.len())
             .ok_or("chunked model buffer: chunk size overflow")?;
-        if next_len > self.expected_bytes {
+        if self.expected_bytes > 0 && next_len > self.expected_bytes {
             return Err("chunked model buffer: chunk exceeds declared total_bytes");
         }
         self.buf.extend_from_slice(chunk);
@@ -82,7 +84,7 @@ impl ChunkedModelBuffer {
         self.buf.len()
     }
 
-    /// Total number of bytes declared when this buffer was created.
+    /// Total number of bytes declared when this buffer was created (`0` when dynamic).
     #[must_use]
     pub fn total_bytes(&self) -> usize {
         self.expected_bytes
@@ -92,9 +94,10 @@ impl ChunkedModelBuffer {
     /// have been pushed.
     ///
     /// # Errors
-    /// Returns an error if fewer than [`total_bytes`](Self::total_bytes) have been received.
+    /// Returns an error if `total_bytes > 0` and fewer than [`total_bytes`](Self::total_bytes)
+    /// have been received.
     pub fn finish(self) -> Result<Vec<u8>, &'static str> {
-        if self.buf.len() != self.expected_bytes {
+        if self.expected_bytes > 0 && self.buf.len() != self.expected_bytes {
             return Err("chunked model buffer: incomplete model payload");
         }
         Ok(self.buf)
@@ -157,6 +160,19 @@ mod tests {
 
         let zero_len = ChunkedModelBuffer::with_capacity(0);
         assert_eq!(zero_len.finish()?, Vec::<u8>::new());
+        Ok(())
+    }
+
+    #[test]
+    fn grows_dynamically_when_total_bytes_unknown() -> Result<(), &'static str> {
+        let mut acc = ChunkedModelBuffer::with_capacity(0);
+        assert_eq!(acc.total_bytes(), 0);
+        assert_eq!(acc.push_chunk(b"hello ")?, 6);
+        assert_eq!(acc.push_chunk(b"streaming ")?, 16);
+        assert_eq!(acc.push_chunk(b"wasm")?, 20);
+        assert_eq!(acc.received_bytes(), 20);
+        let assembled = acc.finish()?;
+        assert_eq!(assembled.as_slice(), b"hello streaming wasm");
         Ok(())
     }
 }

@@ -1,14 +1,22 @@
 import {
   assertNotDisposed,
-  initZooWasm,
+  initZooWasmStreaming,
   isRelaxedSimdEnabled,
   isSimdEnabled,
   resolveOptimalWasmUrl,
   selectWasmVariant,
+  type ChunkedWasmLoaderConstructor,
+  type ModelFetchProgress,
   type WasmSource,
 } from "tensa-zoo-rt-web";
 
-export { isRelaxedSimdEnabled, isSimdEnabled, resolveOptimalWasmUrl, selectWasmVariant };
+export {
+  isRelaxedSimdEnabled,
+  isSimdEnabled,
+  resolveOptimalWasmUrl,
+  selectWasmVariant,
+  type ModelFetchProgress,
+};
 
 export const DEFAULT_SYSTEM_PROMPT =
   "You are a helpful AI assistant named SmolLM, trained by Hugging Face";
@@ -27,6 +35,8 @@ export interface SmolLm2Options {
   wasmUrl?: WasmInput;
   /** Optional explicit URL for `smollm2_core_relaxed_bg.wasm` (auto-selected when supported). */
   relaxedWasmUrl?: WasmInput;
+  /** Optional streaming download/transfer progress callback. */
+  onProgress?: (progress: ModelFetchProgress) => void;
 }
 
 export interface ChatOptions {
@@ -139,6 +149,7 @@ interface WasmSmolLm2Module {
     new (bytes: Uint8Array): WasmSmolLm2Handle;
     capabilities_json(): string;
   };
+  WasmSmolLm2Loader?: ChunkedWasmLoaderConstructor<WasmSmolLm2Handle>;
 }
 
 /** Deterministic Mulberry32 PRNG producing floats in `[0, 1)`. */
@@ -184,9 +195,9 @@ export class SmolLm2 {
     this.capabilities = capabilities;
   }
 
-  /** Initializes WASM (auto-selecting `+relaxed-simd` SDOT when supported) and loads `.sllm` weights. */
+  /** Initializes WASM (auto-selecting `+relaxed-simd` SDOT when supported) and streams `.sllm` weights. */
   static async create(options: SmolLm2Options = {}): Promise<SmolLm2> {
-    const { handle, backend, capabilities } = await initZooWasm<
+    const { handle, backend, capabilities } = await initZooWasmStreaming<
       WasmSmolLm2Module,
       WasmSmolLm2Handle
     >({
@@ -197,7 +208,9 @@ export class SmolLm2 {
       modelUrl: options.modelUrl,
       assetBaseUrl: options.assetBaseUrl,
       defaultModelFile: "smollm2_135m_instruct_q4.sllm",
-      instantiate: (m, bytes) => new m.WasmSmolLm2(bytes),
+      onProgress: options.onProgress,
+      getLoader: (m) => m.WasmSmolLm2Loader,
+      instantiateFallback: (m, bytes) => new m.WasmSmolLm2(bytes),
     });
     const activeBackend: ActiveSmolLm2Backend =
       backend === "wasm-relaxed-simd" ? "wasm-relaxed-simd" : "wasm-simd128";
