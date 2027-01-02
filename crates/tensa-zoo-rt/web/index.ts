@@ -16,6 +16,22 @@ export {
   type WorkerPoolOptions,
 } from "./worker-pool";
 export {
+  DEFAULT_TILE_OVERLAP,
+  DEFAULT_TILE_SIZE,
+  computeShardRanges,
+  mergeImageTilesRgba,
+  runTiledRgba,
+  splitImageTilesRgba,
+  type ImageTile,
+  type ProcessedImageTile,
+  type ShardRange,
+  type TileProcessResult,
+  type TileProgress,
+  type TileSplitOptions,
+  type TiledRgbaResult,
+  type TiledRunOptions,
+} from "./tile-pool";
+export {
   ALL_WGSL_SHADERS,
   WGSL_BILINEAR_RESIZE,
   WGSL_CONCAT_CH,

@@ -1,4 +1,11 @@
-import { isRelaxedSimdEnabled, isSimdEnabled, selectWasmVariant } from "tensa-zoo-rt-web";
+import {
+  isRelaxedSimdEnabled,
+  isSimdEnabled,
+  mergeImageTilesRgba,
+  selectWasmVariant,
+  splitImageTilesRgba,
+  type ProcessedImageTile,
+} from "tensa-zoo-rt-web";
 
 export { isRelaxedSimdEnabled, isSimdEnabled };
 
@@ -27,6 +34,22 @@ export interface UpscaleOptions {
   tileSize?: number;
   /** Context padding around interior tile borders (`8` by default). */
   tilePad?: number;
+}
+
+export interface UpscaleTileProgress {
+  /** Number of tiles finished so far (`1..total`). */
+  readonly completed: number;
+  /** Total number of tiles for the input image. */
+  readonly total: number;
+}
+
+export interface UpscaleTiledOptions {
+  /** Tile core width/height in LR pixels (`64` by default, `<= 0` disables tiling). */
+  tileSize?: number;
+  /** Context overlap around interior tile borders in LR pixels (`8` by default). */
+  overlap?: number;
+  /** Optional progress callback invoked after each tile completes. */
+  onProgress?: (progress: UpscaleTileProgress) => void;
 }
 
 export interface UpscaleResult {
@@ -147,6 +170,73 @@ export class RealEsrganUpscaler {
       rgba: out,
       width: width * this.scale,
       height: height * this.scale,
+      inputWidth: width,
+      inputHeight: height,
+      scale: this.scale,
+      elapsedMs,
+      backend: this.backend,
+    };
+  }
+
+  /**
+   * Asynchronously upscales an RGBA8 image by `scale` (`4×`) using JS-orchestrated overlapping
+   * tiles (`splitImageTilesRgba` + `mergeImageTilesRgba`).
+   *
+   * Yields to the event loop between tiles whenever an image spans multiple tiles so browser UIs
+   * remain responsive and can paint incremental `onProgress` updates without requiring
+   * `SharedArrayBuffer` / COOP+COEP headers.
+   */
+  async upscaleRgbaTiled(
+    rgba: Uint8Array | Uint8ClampedArray,
+    width: number,
+    height: number,
+    options: UpscaleTiledOptions = {},
+  ): Promise<UpscaleResult> {
+    const view =
+      rgba instanceof Uint8Array
+        ? rgba
+        : new Uint8Array(rgba.buffer, rgba.byteOffset, rgba.byteLength);
+    const tileSize = options.tileSize ?? 64;
+    const overlap = options.overlap ?? 8;
+    const t0 = performance.now();
+
+    const tiles = splitImageTilesRgba(view, width, height, { tileSize, overlap });
+    const total = tiles.length;
+    const processed: ProcessedImageTile[] = new Array(total);
+
+    for (let i = 0; i < total; i++) {
+      const tile = tiles[i]!;
+      // Disable inner Rust tiling (`tileSize = 0, tilePad = 0`) because `splitImageTilesRgba`
+      // already extracted each tile with its full overlap receptive-field context.
+      const tileOut = this.handle.upscale_rgba_tiled(tile.rgba, tile.width, tile.height, 0, 0);
+      processed[i] = {
+        tile,
+        rgba: tileOut,
+        width: tile.width * this.scale,
+        height: tile.height * this.scale,
+      };
+      options.onProgress?.({ completed: i + 1, total });
+
+      if (total > 1 && i + 1 < total) {
+        await new Promise<void>((resolve) => {
+          if (typeof setTimeout === "function") {
+            setTimeout(resolve, 0);
+          } else {
+            void Promise.resolve().then(resolve);
+          }
+        });
+      }
+    }
+
+    const outWidth = width * this.scale;
+    const outHeight = height * this.scale;
+    const out = mergeImageTilesRgba(processed, outWidth, outHeight, this.scale);
+    const elapsedMs = performance.now() - t0;
+
+    return {
+      rgba: out,
+      width: outWidth,
+      height: outHeight,
       inputWidth: width,
       inputHeight: height,
       scale: this.scale,

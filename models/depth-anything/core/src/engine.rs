@@ -5,7 +5,9 @@
 use tensa_zoo_rt::BinaryReader;
 use tensa_zoo_rt::attn::{MhaSdpaParams, sdpa_mha_strided_f32};
 use tensa_zoo_rt::conv::{
-    Conv2dParams, ConvTranspose2dParams, conv_transpose_2d_f32, conv2d_f32, conv2d_f32_fused,
+    Conv2dParams, ConvTranspose2dParams, conv_transpose_2d_f32, conv2d_1x1_prepacked_fused,
+    conv2d_f32_fused, conv2d_winograd_3x3_prepacked, prepack_conv2d_1x1_weight,
+    prepack_winograd_3x3_filter, winograd_3x3_packed_filter_len,
 };
 use tensa_zoo_rt::quant::{
     QuantizedActivationsI8, linear_q4_group_batch, linear_q4_group_batch_prequant,
@@ -13,7 +15,7 @@ use tensa_zoo_rt::quant::{
 };
 use tensa_zoo_rt::simd::{
     EpilogueAct, add_slice_f32, gelu_exact_inplace, layer_norm_inplace,
-    layer_scale_add_residual_f32, relu_inplace,
+    layer_scale_add_residual_f32, packed_rhs_len, relu_inplace,
 };
 use tensa_zoo_rt::vision::{ResizeMode, bicubic_resize_2d_f32, bilinear_resize_2d_f32};
 
@@ -210,13 +212,20 @@ impl QuantMatrix {
 }
 
 #[derive(Debug, Clone)]
+enum ConvWeight {
+    Unpacked(Vec<f32>),
+    Pointwise1x1(Vec<f32>),
+    Winograd3x3(Vec<f32>),
+}
+
+#[derive(Debug, Clone)]
 struct ConvLayer {
     in_c: usize,
     out_c: usize,
     k: usize,
     stride: usize,
     pad: usize,
-    weight: Vec<f32>,
+    weight: ConvWeight,
     bias: Option<Vec<f32>>,
 }
 
@@ -236,11 +245,22 @@ impl ConvLayer {
             .checked_mul(k)
             .and_then(|v| v.checked_mul(k))
             .ok_or("dpt: conv weight dims overflow")?;
-        let weight = read_conv_matrix(r, prec, out_c, cols)?;
+        let raw = read_conv_matrix(r, prec, out_c, cols)?;
         let bias = if has_bias {
             Some(r.vec_f32(out_c)?)
         } else {
             None
+        };
+        let weight = if k == 1 && stride == 1 && pad == 0 {
+            let mut packed = vec![0.0f32; packed_rhs_len(out_c, in_c)];
+            prepack_conv2d_1x1_weight(&raw, out_c, in_c, &mut packed);
+            ConvWeight::Pointwise1x1(packed)
+        } else if k == 3 && stride == 1 && pad == 1 && in_c >= 8 && out_c >= 8 {
+            let mut packed = vec![0.0f32; winograd_3x3_packed_filter_len(out_c, in_c)];
+            prepack_winograd_3x3_filter(&raw, out_c, in_c, &mut packed);
+            ConvWeight::Winograd3x3(packed)
+        } else {
+            ConvWeight::Unpacked(raw)
         };
         Ok(Self {
             in_c,
@@ -280,25 +300,45 @@ impl ConvLayer {
         let (oh, ow) = p.out_hw();
         let need = self.out_c * oh * ow;
         out.resize(need, 0.0);
-        if act == EpilogueAct::None {
-            conv2d_f32(
-                input,
-                &self.weight,
-                self.bias.as_deref(),
-                p,
-                &mut out[..need],
-                scratch,
-            );
-        } else {
-            conv2d_f32_fused(
-                input,
-                &self.weight,
-                self.bias.as_deref(),
-                p,
-                act,
-                &mut out[..need],
-                scratch,
-            );
+        match &self.weight {
+            ConvWeight::Pointwise1x1(pw) => {
+                conv2d_1x1_prepacked_fused(
+                    input,
+                    pw,
+                    self.bias.as_deref(),
+                    self.in_c,
+                    self.out_c,
+                    oh * ow,
+                    act,
+                    &mut out[..need],
+                    scratch,
+                );
+            }
+            ConvWeight::Winograd3x3(pw) => {
+                conv2d_winograd_3x3_prepacked(
+                    input,
+                    pw,
+                    self.bias.as_deref(),
+                    self.in_c,
+                    self.out_c,
+                    in_h,
+                    in_w,
+                    act,
+                    &mut out[..need],
+                    scratch,
+                );
+            }
+            ConvWeight::Unpacked(w) => {
+                conv2d_f32_fused(
+                    input,
+                    w,
+                    self.bias.as_deref(),
+                    p,
+                    act,
+                    &mut out[..need],
+                    scratch,
+                );
+            }
         }
         (oh, ow)
     }
