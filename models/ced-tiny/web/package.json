@@ -1,6 +1,6 @@
 {
   "name": "ced-tiny-web",
-  "version": "0.2.0",
+  "version": "0.3.0",
   "description": "Zero-backend CED-Tiny 527-class AudioSet general audio event tagging (mispeech/ced-tiny) powered by pure-Rust wasm32+simd128 built on tensa-cpu-kernels",
   "type": "module",
   "license": "SEE LICENSE IN LICENSE",

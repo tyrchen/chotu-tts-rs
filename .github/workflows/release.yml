@@ -81,7 +81,7 @@ jobs:
           cargo test --workspace
           cargo package --locked -p tensa-zoo-rt -p tensa-zoo-pack
 
-      - name: Build all 23 pure-Rust wasm32+simd128 (+ relaxed-simd) engines
+      - name: Build all 25 pure-Rust wasm32+simd128 (+ relaxed-simd) engines
         run: make build-all-wasm
 
       - name: Bundle all WASM + JS artifacts & generate SHA256SUMS.txt

@@ -1,6 +1,6 @@
 {
   "name": "chronos-bolt-web",
-  "version": "0.2.0",
+  "version": "0.3.0",
   "description": "Zero-backend zero-shot probabilistic time-series forecasting (amazon/chronos-bolt-tiny) powered by a pure-Rust wasm32+simd128 T5 encoder-decoder built on tensa-cpu-kernels",
   "type": "module",
   "license": "SEE LICENSE IN LICENSE",

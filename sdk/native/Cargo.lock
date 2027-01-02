@@ -4,35 +4,35 @@ version = 4
 
 [[package]]
 name = "bge-zh-core"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "tensa-zoo-rt",
 ]
 
 [[package]]
 name = "gtcrn-core"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "tensa-zoo-rt",
 ]
 
 [[package]]
 name = "openwakeword-core"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "tensa-zoo-rt",
 ]
 
 [[package]]
 name = "realesrgan-core"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "tensa-zoo-rt",
 ]
 
 [[package]]
 name = "silero-vad-core"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "tensa-zoo-rt",
 ]
@@ -45,7 +45,7 @@ checksum = "e3c3a4e570f79b755af57f99d8785ba92ca5d94a8b8f17aec3c9e8c966b25aa7"
 
 [[package]]
 name = "tensa-zoo-ffi"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "bge-zh-core",
  "gtcrn-core",
@@ -58,21 +58,21 @@ dependencies = [
 
 [[package]]
 name = "tensa-zoo-rt"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "tensa-cpu-kernels",
 ]
 
 [[package]]
 name = "tinystories-core"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "tensa-zoo-rt",
 ]
 
 [[package]]
 name = "yunet-core"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "tensa-zoo-rt",
 ]

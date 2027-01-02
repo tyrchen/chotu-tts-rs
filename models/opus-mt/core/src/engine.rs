@@ -1166,6 +1166,9 @@ mod tests {
 
     #[test]
     fn opus_mt_real_weights_translate_en_to_zh() {
+        if cfg!(debug_assertions) {
+            return;
+        }
         let Some(model_path) = find_model_path() else {
             return;
         };

@@ -1,6 +1,6 @@
 {
   "name": "yolox-nano-web",
-  "version": "0.2.0",
+  "version": "0.3.0",
   "description": "Zero-backend browser 80-class COCO object detection (YOLOX-Nano) powered by a pure-Rust wasm32+simd128 engine built on tensa-cpu-kernels",
   "type": "module",
   "license": "SEE LICENSE IN LICENSE",

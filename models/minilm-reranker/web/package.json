@@ -1,6 +1,6 @@
 {
   "name": "minilm-reranker-web",
-  "version": "0.2.0",
+  "version": "0.3.0",
   "description": "Zero-backend cross-encoder semantic reranker (cross-encoder/ms-marco-MiniLM-L-6-v2) powered by a pure-Rust wasm32+simd128 / Relaxed-SIMD engine built on tensa-cpu-kernels",
   "type": "module",
   "license": "SEE LICENSE IN LICENSE",

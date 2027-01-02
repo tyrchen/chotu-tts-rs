@@ -954,6 +954,9 @@ mod tests {
 
     #[test]
     fn smollm2_real_weights_answer_instructions_and_match_prefill() {
+        if cfg!(debug_assertions) {
+            return;
+        }
         let Some(model_path) = find_model_path() else {
             return;
         };

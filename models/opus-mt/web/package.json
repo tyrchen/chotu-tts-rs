@@ -1,6 +1,6 @@
 {
   "name": "opus-mt-web",
-  "version": "0.2.0",
+  "version": "0.3.0",
   "description": "Zero-backend offline English-to-Chinese neural machine translator (Helsinki-NLP/opus-mt-en-zh, 6+6 MarianMT + Viterbi SentencePiece + Q4 SDOT) powered by a pure-Rust wasm32+simd128 engine built on tensa-cpu-kernels",
   "type": "module",
   "license": "SEE LICENSE IN LICENSE",

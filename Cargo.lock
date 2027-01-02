@@ -4,7 +4,7 @@ version = 4
 
 [[package]]
 name = "bge-zh-core"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "tensa-zoo-rt",
  "wasm-bindgen",
@@ -18,7 +18,7 @@ checksum = "87a0cf66fd1eb2fb7b822cb78370d82303750809bc6ba855f3f58e517d3238db"
 
 [[package]]
 name = "campplus-core"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "tensa-zoo-rt",
  "wasm-bindgen",
@@ -26,7 +26,7 @@ dependencies = [
 
 [[package]]
 name = "ced-tiny-core"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "tensa-zoo-rt",
  "wasm-bindgen",
@@ -40,7 +40,7 @@ checksum = "4e7648175b45a9a48536d676f68d918270699102aa8dab5496df06904c914600"
 
 [[package]]
 name = "chotu-tts-core"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "tensa-zoo-rt",
  "wasm-bindgen",
@@ -48,7 +48,7 @@ dependencies = [
 
 [[package]]
 name = "chronos-bolt-core"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "tensa-zoo-rt",
  "wasm-bindgen",
@@ -56,7 +56,7 @@ dependencies = [
 
 [[package]]
 name = "depth-anything-core"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "tensa-zoo-rt",
  "wasm-bindgen",
@@ -64,7 +64,7 @@ dependencies = [
 
 [[package]]
 name = "ettin-core"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "tensa-zoo-rt",
  "wasm-bindgen",
@@ -72,7 +72,7 @@ dependencies = [
 
 [[package]]
 name = "gtcrn-core"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "tensa-zoo-rt",
  "wasm-bindgen",
@@ -80,7 +80,7 @@ dependencies = [
 
 [[package]]
 name = "minilm-reranker-core"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "tensa-zoo-rt",
  "wasm-bindgen",
@@ -88,7 +88,7 @@ dependencies = [
 
 [[package]]
 name = "mobilesam-core"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "tensa-zoo-rt",
  "wasm-bindgen",
@@ -96,7 +96,7 @@ dependencies = [
 
 [[package]]
 name = "modnet-core"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "tensa-zoo-rt",
  "wasm-bindgen",
@@ -104,7 +104,7 @@ dependencies = [
 
 [[package]]
 name = "openwakeword-core"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "tensa-zoo-rt",
  "wasm-bindgen",
@@ -112,7 +112,7 @@ dependencies = [
 
 [[package]]
 name = "opus-mt-core"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "tensa-zoo-rt",
  "wasm-bindgen",
@@ -120,7 +120,7 @@ dependencies = [
 
 [[package]]
 name = "pp-ocrv5-core"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "tensa-zoo-rt",
  "wasm-bindgen",
@@ -146,7 +146,7 @@ dependencies = [
 
 [[package]]
 name = "realesrgan-core"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "tensa-zoo-rt",
  "wasm-bindgen",
@@ -154,7 +154,7 @@ dependencies = [
 
 [[package]]
 name = "rtmpose-core"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "tensa-zoo-rt",
  "wasm-bindgen",
@@ -168,7 +168,7 @@ checksum = "cf54715a573b99ac80df0bc206da022bcd442c974952c7b9720069370852e21f"
 
 [[package]]
 name = "silero-vad-core"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "tensa-zoo-rt",
  "wasm-bindgen",
@@ -176,7 +176,7 @@ dependencies = [
 
 [[package]]
 name = "smart-turn-core"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "tensa-zoo-rt",
  "wasm-bindgen",
@@ -184,7 +184,7 @@ dependencies = [
 
 [[package]]
 name = "smollm2-core"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "tensa-zoo-rt",
  "wasm-bindgen",
@@ -192,7 +192,7 @@ dependencies = [
 
 [[package]]
 name = "snac-core"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "tensa-zoo-rt",
  "wasm-bindgen",
@@ -217,7 +217,7 @@ checksum = "e3c3a4e570f79b755af57f99d8785ba92ca5d94a8b8f17aec3c9e8c966b25aa7"
 
 [[package]]
 name = "tensa-zoo-pack"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "bge-zh-core",
  "minilm-reranker-core",
@@ -227,7 +227,7 @@ dependencies = [
 
 [[package]]
 name = "tensa-zoo-rt"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "tensa-cpu-kernels",
  "wasm-bindgen",
@@ -235,7 +235,7 @@ dependencies = [
 
 [[package]]
 name = "tinyasr-core"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "tensa-zoo-rt",
  "wasm-bindgen",
@@ -243,7 +243,7 @@ dependencies = [
 
 [[package]]
 name = "tinyclip-core"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "tensa-zoo-rt",
  "wasm-bindgen",
@@ -251,7 +251,7 @@ dependencies = [
 
 [[package]]
 name = "tinystories-core"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "tensa-zoo-rt",
  "wasm-bindgen",
@@ -309,7 +309,7 @@ dependencies = [
 
 [[package]]
 name = "yolox-nano-core"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "tensa-zoo-rt",
  "wasm-bindgen",
@@ -317,7 +317,7 @@ dependencies = [
 
 [[package]]
 name = "yunet-core"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "tensa-zoo-rt",
  "wasm-bindgen",

@@ -1,6 +1,6 @@
 {
   "name": "pp-ocrv5-web",
-  "version": "0.2.0",
+  "version": "0.3.0",
   "description": "Zero-backend browser bilingual OCR (PP-OCRv5 Mobile Det + Rec: Chinese, English, Digits) powered by a pure-Rust wasm32+simd128 engine built on tensa-cpu-kernels",
   "type": "module",
   "license": "SEE LICENSE IN LICENSE",
