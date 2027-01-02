@@ -235,9 +235,14 @@ name = "tensa-zoo-pack"
 version = "0.4.0"
 dependencies = [
  "bge-zh-core",
+ "depth-anything-core",
+ "ettin-core",
  "minilm-reranker-core",
+ "opus-mt-core",
  "realesrgan-core",
+ "smollm2-core",
  "tensa-zoo-rt",
+ "tinyclip-core",
 ]
 
 [[package]]

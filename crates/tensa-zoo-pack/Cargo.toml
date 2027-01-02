@@ -17,8 +17,13 @@ tensa-zoo-rt = { version = "0.4.0", path = "../tensa-zoo-rt" }
 
 [dev-dependencies]
 bge-zh-core = { path = "../../models/bge-zh/core" }
+depth-anything-core = { path = "../../models/depth-anything/core" }
+ettin-core = { path = "../../models/ettin/core" }
 minilm-reranker-core = { path = "../../models/minilm-reranker/core" }
+opus-mt-core = { path = "../../models/opus-mt/core" }
 realesrgan-core = { path = "../../models/realesrgan/core" }
+smollm2-core = { path = "../../models/smollm2/core" }
+tinyclip-core = { path = "../../models/tinyclip/core" }
 
 [lints]
 workspace = true

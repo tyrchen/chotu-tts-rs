@@ -17,6 +17,8 @@ pub enum PackError {
     Quant(String),
     /// Manifest parsing or verification error.
     Manifest(String),
+    /// Remote checkpoint download or integrity verification error.
+    Fetch(String),
     /// Command-line argument usage error.
     Cli(String),
 }
@@ -30,6 +32,7 @@ impl fmt::Display for PackError {
             Self::Format(msg) => write!(f, "format error: {msg}"),
             Self::Quant(msg) => write!(f, "quantization error: {msg}"),
             Self::Manifest(msg) => write!(f, "manifest error: {msg}"),
+            Self::Fetch(msg) => write!(f, "fetch error: {msg}"),
             Self::Cli(msg) => write!(f, "cli error: {msg}"),
         }
     }
