@@ -26,16 +26,19 @@ use crate::simd::{
     rmsnorm_f32, shortlist_logits_i8, shortlist_logits_pair_i8, sigmoid_fast, silu_mul_inplace,
     sin_cos_fast, softmax_inplace, ssru_step_inplace,
 };
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(any(not(target_arch = "wasm32"), target_feature = "relaxed-simd"))]
 use crate::simd::{
-    dequant_row_q4_g64, matmul_batch_f32, matmul_batch_q4_g64_prequant, matvec_f32,
-    matvec_q4_g64_prequant, shortlist_logits_f32, shortlist_logits_pair_q4_g64,
-    shortlist_logits_q4_g64,
+    dequant_row_q4_g64, matmul_batch_q4_g64_prequant, matvec_q4_g64_prequant,
+    shortlist_logits_pair_q4_g64, shortlist_logits_q4_g64,
 };
-use crate::tokenizer::{GlossaTokenizer, special};
-use crate::weights::{Direction, ModelConfig, PackedGlossaWeights, WeightMatrix, WeightsError};
 #[cfg(not(target_arch = "wasm32"))]
-use crate::weights::{GlossaWeights, Q4_GROUP_SIZE};
+use crate::simd::{matmul_batch_f32, matvec_f32, shortlist_logits_f32};
+use crate::tokenizer::{GlossaTokenizer, special};
+#[cfg(not(target_arch = "wasm32"))]
+use crate::weights::GlossaWeights;
+#[cfg(any(not(target_arch = "wasm32"), target_feature = "relaxed-simd"))]
+use crate::weights::Q4_GROUP_SIZE;
+use crate::weights::{Direction, ModelConfig, PackedGlossaWeights, WeightMatrix, WeightsError};
 
 const RMS_EPS: f32 = 1e-6;
 const ROPE_THETA: f32 = 10_000.0;
@@ -2732,7 +2735,7 @@ impl GlossaEngine {
                     out,
                 );
             }
-            #[cfg(not(target_arch = "wasm32"))]
+            #[cfg(any(not(target_arch = "wasm32"), target_feature = "relaxed-simd"))]
             (
                 WeightMatrix::Q4G64 {
                     data: low_q4,
@@ -2776,7 +2779,7 @@ impl GlossaEngine {
                     out,
                 );
             }
-            #[cfg(not(target_arch = "wasm32"))]
+            #[cfg(any(not(target_arch = "wasm32"), target_feature = "relaxed-simd"))]
             _ => {
                 for (slot, &b) in alive.iter().enumerate() {
                     self.embed_token(prev_toks[b], &mut out[slot * d..(slot + 1) * d]);
@@ -2808,7 +2811,7 @@ impl GlossaEngine {
                 let e_s = low_s[tid];
                 matvec_i8_prequant(proj_q, proj_s, e_q, e_s, None, d, r, out);
             }
-            #[cfg(not(target_arch = "wasm32"))]
+            #[cfg(any(not(target_arch = "wasm32"), target_feature = "relaxed-simd"))]
             (
                 WeightMatrix::I8 {
                     data: low_q,
@@ -2893,7 +2896,7 @@ impl GlossaEngine {
                 let e_s = quantize_vec_i8(&low[tid * r..(tid + 1) * r], q_buf);
                 matvec_q4_g64_prequant(proj_q4, proj_s, q_buf, e_s, None, d, r, out);
             }
-            #[cfg(not(target_arch = "wasm32"))]
+            #[cfg(any(not(target_arch = "wasm32"), target_feature = "relaxed-simd"))]
             (
                 WeightMatrix::Q4G64 {
                     data: low_q4,
@@ -3254,7 +3257,7 @@ fn matvec_matrix(
                 out,
             );
         }
-        #[cfg(not(target_arch = "wasm32"))]
+        #[cfg(any(not(target_arch = "wasm32"), target_feature = "relaxed-simd"))]
         WeightMatrix::Q4G64 {
             data,
             scales,
@@ -3298,7 +3301,7 @@ fn matvec_matrix_prequant(
         } => {
             matvec_i8_prequant(data, scales, x_q, x_scale, bias, *rows, *cols, out);
         }
-        #[cfg(not(target_arch = "wasm32"))]
+        #[cfg(any(not(target_arch = "wasm32"), target_feature = "relaxed-simd"))]
         WeightMatrix::Q4G64 {
             data,
             scales,
@@ -3346,7 +3349,7 @@ fn matmul_batch_matrix_prequant(
                 out,
             );
         }
-        #[cfg(not(target_arch = "wasm32"))]
+        #[cfg(any(not(target_arch = "wasm32"), target_feature = "relaxed-simd"))]
         WeightMatrix::Q4G64 {
             data, scales, cols, ..
         } => {
@@ -3459,7 +3462,7 @@ fn shortlist_matrix_one_prequant(
         WeightMatrix::I8 { data, scales, .. } => {
             shortlist_logits_i8(data, scales, out_bias, u_q, u_scale, r, active_vocab, out);
         }
-        #[cfg(not(target_arch = "wasm32"))]
+        #[cfg(any(not(target_arch = "wasm32"), target_feature = "relaxed-simd"))]
         WeightMatrix::Q4G64 { data, scales, .. } => {
             shortlist_logits_q4_g64(data, scales, out_bias, u_q, u_scale, r, active_vocab, out);
         }
@@ -3501,7 +3504,7 @@ fn shortlist_matrix_pair_prequant(
                 out1,
             );
         }
-        #[cfg(not(target_arch = "wasm32"))]
+        #[cfg(any(not(target_arch = "wasm32"), target_feature = "relaxed-simd"))]
         WeightMatrix::Q4G64 { data, scales, .. } => {
             shortlist_logits_pair_q4_g64(
                 data,

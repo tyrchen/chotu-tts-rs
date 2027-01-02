@@ -243,8 +243,7 @@ dependencies = [
 [[package]]
 name = "tensa-cpu-kernels"
 version = "0.20.1"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "5f67b7bc9a9c0bfa661576a22bc2f93575db6accb473acd064f3279c7d93332a"
+source = "git+https://github.com/tyrchen/tensa.git?rev=2ca59935b93dac283b093e0a30a7c1eb14fbc740#2ca59935b93dac283b093e0a30a7c1eb14fbc740"
 
 [[package]]
 name = "tensa-zoo-pack"
