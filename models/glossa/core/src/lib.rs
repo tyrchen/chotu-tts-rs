@@ -25,9 +25,11 @@ pub use engine::{DecodeMode, DecodeScratch, EncodeScratch, EncodedClause, Glossa
 pub use lexicon::{GlossaLexicon, LexiconEntry, LexiconError, UserGlossary};
 pub use markdown::{DocumentUnit, InlineShield, ShieldEntry, ShieldKind};
 pub use tokenizer::{GlossaTokenizer, PlaceholderKind, special};
+#[cfg(not(target_arch = "wasm32"))]
+pub use weights::GlossaWeights;
 pub use weights::{
-    AblationPreset, Direction, GlossaWeights, ModelConfig, PackedGlossaWeights, Q4QuantMode,
-    WeightMatrix, WeightsError,
+    AblationPreset, Direction, ModelConfig, PackedGlossaWeights, Q4QuantMode, WeightMatrix,
+    WeightsError,
 };
 
 #[cfg(feature = "wasm")]
@@ -54,15 +56,12 @@ mod wasm_api {
         /// and `vocab_16k.json` text (keeps INT8 `.glm` matrices resident as compact `i8` + scales).
         #[wasm_bindgen(constructor)]
         pub fn new(glm_bytes: &[u8], glx_bytes: &[u8], vocab_json: &str) -> Result<Self, JsValue> {
-            let mut weights = PackedGlossaWeights::from_glm_bytes(glm_bytes)
-                .map_err(tensa_zoo_rt::wasm::to_js_err)?;
-            if weights.is_quantized_q4() {
-                weights.unpack_q4_to_i8();
-            }
-            let lexicon =
-                GlossaLexicon::from_bytes(glx_bytes).map_err(tensa_zoo_rt::wasm::to_js_err)?;
+            let weights = PackedGlossaWeights::from_glm_bytes(glm_bytes)
+                .map_err(|e| JsValue::from_str(weights_err_str(&e)))?;
+            let lexicon = GlossaLexicon::from_bytes(glx_bytes)
+                .map_err(|e| JsValue::from_str(lexicon_err_str(&e)))?;
             let tokenizer = GlossaTokenizer::from_vocab_json(vocab_json, weights.config.vocab_size)
-                .map_err(tensa_zoo_rt::wasm::to_js_err)?;
+                .map_err(JsValue::from_str)?;
             Ok(Self {
                 engine: GlossaEngine::from_packed(weights, tokenizer, lexicon),
                 user_glossary: UserGlossary::new(),
@@ -201,6 +200,27 @@ mod wasm_api {
                 decode_mode,
                 use_prev_context,
             )
+        }
+    }
+
+    fn weights_err_str(e: &crate::WeightsError) -> &'static str {
+        match e {
+            crate::WeightsError::Truncated => "glm buffer truncated",
+            crate::WeightsError::BadMagic => "invalid glm magic header",
+            crate::WeightsError::UnsupportedVersion(_) => "unsupported glm version",
+            crate::WeightsError::InvalidHeader(msg) => msg,
+            crate::WeightsError::ChecksumMismatch => "glm payload crc32 mismatch",
+            crate::WeightsError::ShapeMismatch(_) => "glm shape mismatch",
+        }
+    }
+
+    fn lexicon_err_str(e: &crate::LexiconError) -> &'static str {
+        match e {
+            crate::LexiconError::Truncated => "glx buffer truncated",
+            crate::LexiconError::BadMagic => "invalid glx magic header",
+            crate::LexiconError::UnsupportedVersion(_) => "unsupported glx version",
+            crate::LexiconError::InvalidUtf8 => "invalid utf-8 inside glx entry",
+            crate::LexiconError::CorruptedLayout => "corrupted glx section offsets",
         }
     }
 
