@@ -10,6 +10,20 @@ dependencies = [
 ]
 
 [[package]]
+name = "chotu-tts-core"
+version = "0.4.0"
+dependencies = [
+ "tensa-zoo-rt",
+]
+
+[[package]]
+name = "glossa-core"
+version = "0.4.0"
+dependencies = [
+ "tensa-zoo-rt",
+]
+
+[[package]]
 name = "gtcrn-core"
 version = "0.4.0"
 dependencies = [
@@ -17,7 +31,21 @@ dependencies = [
 ]
 
 [[package]]
+name = "minilm-reranker-core"
+version = "0.4.0"
+dependencies = [
+ "tensa-zoo-rt",
+]
+
+[[package]]
 name = "openwakeword-core"
+version = "0.4.0"
+dependencies = [
+ "tensa-zoo-rt",
+]
+
+[[package]]
+name = "pp-ocrv5-core"
 version = "0.4.0"
 dependencies = [
  "tensa-zoo-rt",
@@ -38,6 +66,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "smollm2-core"
+version = "0.4.0"
+dependencies = [
+ "tensa-zoo-rt",
+]
+
+[[package]]
 name = "tensa-cpu-kernels"
 version = "0.20.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -48,10 +83,16 @@ name = "tensa-zoo-ffi"
 version = "0.4.0"
 dependencies = [
  "bge-zh-core",
+ "chotu-tts-core",
+ "glossa-core",
  "gtcrn-core",
+ "minilm-reranker-core",
  "openwakeword-core",
+ "pp-ocrv5-core",
  "realesrgan-core",
  "silero-vad-core",
+ "smollm2-core",
+ "tinyasr-core",
  "tinystories-core",
  "yunet-core",
 ]
@@ -61,6 +102,13 @@ name = "tensa-zoo-rt"
 version = "0.4.0"
 dependencies = [
  "tensa-cpu-kernels",
+]
+
+[[package]]
+name = "tinyasr-core"
+version = "0.4.0"
+dependencies = [
+ "tensa-zoo-rt",
 ]
 
 [[package]]

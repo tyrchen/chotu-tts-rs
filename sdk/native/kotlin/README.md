@@ -1,6 +1,6 @@
 # Tensa-Zoo Native FFI SDK — Kotlin / Android / JVM & Apple Build Guide
 
-`sdk/native` compiles 7 pure-Rust `tensa-zoo` engines (`Silero VAD v5`, `GTCRN`, `OpenWakeWord`, `BGE-small-zh-v1.5`, `YuNet`, `Real-ESRGAN x4v3`, and `TinyStories-33M`) into a single C ABI library (`libtensa_zoo_ffi.a` / `libtensa_zoo_ffi.so` / `libtensa_zoo_ffi.dylib`) with zero Python or C++ runtime dependencies.
+`sdk/native` compiles 13 pure-Rust `tensa-zoo` engines (`Silero VAD v5`, `GTCRN`, `OpenWakeWord`, `BGE-small-zh-v1.5`, `YuNet`, `Real-ESRGAN x4v3`, `TinyStories-33M`, `SmolLM2-135M-Instruct`, `Glossa EN->ZH`, `PP-OCRv5 Mobile`, `TinyASR`, `Chotu-TTS v0.3`, and `MiniLM-L6-v2 Reranker`) into a single C ABI library (`libtensa_zoo_ffi.a` / `libtensa_zoo_ffi.so` / `libtensa_zoo_ffi.dylib`) with zero Python or C++ runtime dependencies.
 
 ## 1. Android (`aarch64-linux-android` & `x86_64-linux-android`)
 

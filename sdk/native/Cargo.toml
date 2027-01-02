@@ -18,10 +18,16 @@ crate-type = ["cdylib", "staticlib", "rlib"]
 
 [dependencies]
 bge-zh-core = { path = "../../models/bge-zh/core" }
+chotu-tts-core = { path = "../../models/chotu-tts/core" }
+glossa-core = { path = "../../models/glossa/core" }
 gtcrn-core = { path = "../../models/gtcrn/core" }
+minilm-reranker-core = { path = "../../models/minilm-reranker/core" }
 openwakeword-core = { path = "../../models/openwakeword/core" }
+pp-ocrv5-core = { path = "../../models/pp-ocrv5/core" }
 realesrgan-core = { path = "../../models/realesrgan/core" }
 silero-vad-core = { path = "../../models/silero-vad/core" }
+smollm2-core = { path = "../../models/smollm2/core" }
+tinyasr-core = { path = "../../models/tinyasr/core" }
 tinystories-core = { path = "../../models/tinystories/core" }
 yunet-core = { path = "../../models/yunet/core" }
 
