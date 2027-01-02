@@ -210,6 +210,7 @@ ALL_HF_MODEL_FILES := \
 	minilm_l6_reranker_q4.rerank \
 	mobilesam_q4.msam \
 	modnet_i8.mnet \
+	openwakeword_v01_i8.oww \
 	pp_ocrv5_mobile_i8.pocr \
 	realesrgan_general_x4v3_i8.esr \
 	rtmpose_t_i8.rpose \
