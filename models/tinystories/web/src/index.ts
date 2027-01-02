@@ -1,27 +1,17 @@
 import {
+  assertNotDisposed,
+  initZooWasm,
   isRelaxedSimdEnabled,
   isSimdEnabled,
+  resolveOptimalWasmUrl,
   selectWasmVariant,
+  type WasmSource,
 } from "tensa-zoo-rt-web";
 
-export { isRelaxedSimdEnabled, isSimdEnabled, selectWasmVariant };
-
-const DEFAULT_ASSET_BASE = "https://tyrchen.github.io/tensa-zoo";
+export { isRelaxedSimdEnabled, isSimdEnabled, resolveOptimalWasmUrl, selectWasmVariant };
 
 export type ActiveTinyStoriesBackend = "wasm-relaxed-simd" | "wasm-simd128";
-
-export type WasmInput = string | URL | ArrayBuffer | Uint8Array | WebAssembly.Module;
-
-/**
- * Resolves the optimal WASM binary target (`+relaxed-simd` SDOT when supported, otherwise
- * baseline `+simd128`) using `tensa-zoo-rt-web`'s live instruction probe.
- */
-export function resolveOptimalWasmUrl<T>(baseline: T, relaxed?: T): T {
-  if (relaxed !== undefined) {
-    return selectWasmVariant(baseline, relaxed).target;
-  }
-  return baseline;
-}
+export type WasmInput = WasmSource;
 
 export interface TinyStoriesOptions {
   /** Pre-loaded `.tllm` (`TLLM` v1) binary blob (skips `fetch`). */
@@ -158,6 +148,7 @@ function makePrng(seed?: number): () => number {
  */
 export class TinyStories {
   private handle: WasmTinyStoriesHandle;
+  private disposed = false;
   public readonly vocabSize: number;
   public readonly maxPos: number;
   public readonly eosTokenId: number;
@@ -179,56 +170,46 @@ export class TinyStories {
 
   /** Initializes WASM (auto-selecting `+relaxed-simd` SDOT when supported) and loads `.tllm` weights. */
   static async create(options: TinyStoriesOptions = {}): Promise<TinyStories> {
-    let bytes: Uint8Array;
-    if (options.modelBytes) {
-      bytes =
-        options.modelBytes instanceof Uint8Array
-          ? options.modelBytes
-          : new Uint8Array(options.modelBytes);
-    } else {
-      const base = (options.assetBaseUrl ?? DEFAULT_ASSET_BASE).replace(/\/+$/, "");
-      const url = options.modelUrl ?? `${base}/models/tinystories_33m_q4.tllm`;
-      const res = await fetch(url);
-      if (!res.ok) {
-        throw new Error(`Failed to fetch TinyStories weights (${res.status}): ${url}`);
-      }
-      bytes = new Uint8Array(await res.arrayBuffer());
-    }
-
-    const mod = (await import("../wasm/tinystories_core.js" as string)) as WasmTinyStoriesModule;
-    let wasmInput: WasmInput | undefined = options.wasmUrl;
-    if (options.wasmUrl !== undefined) {
-      wasmInput = resolveOptimalWasmUrl(options.wasmUrl, options.relaxedWasmUrl);
-    } else if (options.relaxedWasmUrl !== undefined && isRelaxedSimdEnabled()) {
-      wasmInput = options.relaxedWasmUrl;
-    }
-    await mod.default(wasmInput ? { module_or_path: wasmInput } : undefined);
-
-    const handle = new mod.WasmTinyStories(bytes);
-    const caps = JSON.parse(mod.WasmTinyStories.capabilities_json()) as Record<string, unknown>;
-    const backend: ActiveTinyStoriesBackend = caps.relaxedSimd
-      ? "wasm-relaxed-simd"
-      : "wasm-simd128";
-    return new TinyStories(handle, backend, caps);
+    const { handle, backend, capabilities } = await initZooWasm<
+      WasmTinyStoriesModule,
+      WasmTinyStoriesHandle
+    >({
+      importGlue: () =>
+        import("../wasm/tinystories_core.js" as string) as Promise<WasmTinyStoriesModule>,
+      wasmUrl: options.wasmUrl,
+      relaxedWasmUrl: options.relaxedWasmUrl,
+      modelBytes: options.modelBytes,
+      modelUrl: options.modelUrl,
+      assetBaseUrl: options.assetBaseUrl,
+      defaultModelFile: "tinystories_33m_q4.tllm",
+      instantiate: (m, bytes) => new m.WasmTinyStories(bytes),
+    });
+    const activeBackend: ActiveTinyStoriesBackend =
+      backend === "wasm-relaxed-simd" ? "wasm-relaxed-simd" : "wasm-simd128";
+    return new TinyStories(handle, activeBackend, capabilities);
   }
 
   /** Current number of tokens stored in the KV-cache. */
   get cachedLen(): number {
+    assertNotDisposed(this.disposed, "TinyStories");
     return this.handle.cached_len;
   }
 
   /** Clears the KV-cache for a fresh story. */
   reset(): void {
+    assertNotDisposed(this.disposed, "TinyStories");
     this.handle.reset();
   }
 
   /** Resets KV-cache, tokenizes `prompt`, and batch-prefills `ids[..len - 1]`. */
   prefill(prompt: string): Uint32Array {
+    assertNotDisposed(this.disposed, "TinyStories");
     return this.handle.prefill(prompt);
   }
 
   /** Advances KV-cache by one token and samples the next token ID. */
   stepToken(tokenId: number, opts: SamplingOptions = {}): number {
+    assertNotDisposed(this.disposed, "TinyStories");
     const temp = opts.temperature ?? 0.7;
     const topK = opts.topK ?? 40;
     const topP = opts.topP ?? 0.9;
@@ -238,17 +219,20 @@ export class TinyStories {
 
   /** Decodes a single GPT-2 BPE token ID into UTF-8 text. */
   decodeToken(id: number): string {
+    assertNotDisposed(this.disposed, "TinyStories");
     return this.handle.decode_token(id);
   }
 
   /** Decodes a sequence of GPT-2 BPE token IDs into UTF-8 text. */
   decodeIds(ids: Uint32Array | readonly number[]): string {
+    assertNotDisposed(this.disposed, "TinyStories");
     const arr = ids instanceof Uint32Array ? ids : Uint32Array.from(ids);
     return this.handle.decode_ids(arr);
   }
 
   /** Synchronously generates a story completion inside Rust/WASM and returns the full string. */
   generate(prompt: string, opts: GenerateOptions = {}): string {
+    assertNotDisposed(this.disposed, "TinyStories");
     const maxNewTokens = opts.maxNewTokens ?? 96;
     const temp = opts.temperature ?? 0.7;
     const topK = opts.topK ?? 40;
@@ -267,6 +251,7 @@ export class TinyStories {
     opts: GenerateOptions = {},
     onToken?: (event: StreamTokenEvent) => void | boolean | Promise<void | boolean>,
   ): Promise<GenerateResult> {
+    assertNotDisposed(this.disposed, "TinyStories");
     const maxNewTokens = Math.max(0, opts.maxNewTokens ?? 96);
     const temp = opts.temperature ?? 0.7;
     const topK = opts.topK ?? 40;
@@ -344,6 +329,8 @@ export class TinyStories {
 
   /** Releases underlying WASM memory. */
   dispose(): void {
+    if (this.disposed) return;
+    this.disposed = true;
     this.handle.free();
   }
 }

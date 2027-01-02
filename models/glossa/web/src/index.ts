@@ -1,7 +1,13 @@
 import {
+  assertNotDisposed,
+  initZooWasm,
   isRelaxedSimdEnabled,
   isSimdEnabled,
+  resolveModelBytes,
+  resolveOptimalWasmUrl,
   selectWasmVariant,
+  type WasmBackendTier,
+  type WasmSource,
 } from "tensa-zoo-rt-web";
 import {
   assembleStreamingOutput,
@@ -13,27 +19,15 @@ export {
   assembleStreamingOutput,
   isRelaxedSimdEnabled,
   isSimdEnabled,
+  resolveOptimalWasmUrl,
   selectWasmVariant,
   splitDocumentChunks,
 };
 export type { DocumentSegment };
 
-const DEFAULT_ASSET_BASE = "https://tyrchen.github.io/tensa-zoo";
-
-export type ActiveGlossaBackend = "wasm-relaxed-simd" | "wasm-simd128" | "wasm-scalar";
+export type ActiveGlossaBackend = WasmBackendTier;
 export type GlossaDecodeMode = "auto" | "greedy" | "beam2";
-export type WasmInput = string | URL | ArrayBuffer | Uint8Array | WebAssembly.Module;
-
-/**
- * Resolves the optimal WASM binary target (`+relaxed-simd` when supported, otherwise
- * baseline `+simd128`) using `tensa-zoo-rt-web`'s live instruction probe.
- */
-export function resolveOptimalWasmUrl<T>(baseline: T, relaxed?: T): T {
-  if (relaxed !== undefined) {
-    return selectWasmVariant(baseline, relaxed).target;
-  }
-  return baseline;
-}
+export type WasmInput = WasmSource;
 
 export interface LockedTerm {
   readonly source: string;
@@ -105,10 +99,6 @@ interface WasmGlossaModule {
   };
 }
 
-function toU8(input: Uint8Array | ArrayBuffer): Uint8Array {
-  return input instanceof Uint8Array ? input : new Uint8Array(input);
-}
-
 /**
  * High-level browser/Bun SDK for Glossa EN→ZH neural machine translation
  * (6L+4L Pointer-SSRU Q4_Mixed, Pass-1 domain-scoped `.glx` glossary locking,
@@ -116,6 +106,7 @@ function toU8(input: Uint8Array | ArrayBuffer): Uint8Array {
  */
 export class Glossa {
   private handle: WasmGlossaHandle;
+  private disposed = false;
   public readonly vocabSize: number;
   public readonly lexiconEntries: number;
   public readonly weightMemoryBytes: number;
@@ -131,81 +122,69 @@ export class Glossa {
 
   /** Initializes WASM SIMD128/Relaxed-SIMD and instantiates a Glossa translator. */
   static async create(options: GlossaOptions = {}): Promise<Glossa> {
-    const base = (options.assetBaseUrl ?? DEFAULT_ASSET_BASE).replace(/\/+$/, "");
-
     const [glmBytes, glxBytes, vocabJson] = await Promise.all([
-      options.glmBytes
-        ? Promise.resolve(toU8(options.glmBytes))
-        : fetch(options.glmUrl ?? `${base}/models/glossa_en2zh_v5_q4_mixed.glm`).then(
-            async (res) => {
-              if (!res.ok) throw new Error(`Failed to fetch Glossa .glm (${res.status})`);
-              return new Uint8Array(await res.arrayBuffer());
-            },
-          ),
-      options.glxBytes
-        ? Promise.resolve(toU8(options.glxBytes))
-        : fetch(options.glxUrl ?? `${base}/models/glossa_en2zh_v5_5.glx`).then(
-            async (res) => {
-              if (!res.ok) throw new Error(`Failed to fetch Glossa .glx (${res.status})`);
-              return new Uint8Array(await res.arrayBuffer());
-            },
-          ),
+      resolveModelBytes({
+        modelBytes: options.glmBytes,
+        modelUrl: options.glmUrl,
+        assetBaseUrl: options.assetBaseUrl,
+        defaultModelFile: "glossa_en2zh_v5_q4_mixed.glm",
+      }),
+      resolveModelBytes({
+        modelBytes: options.glxBytes,
+        modelUrl: options.glxUrl,
+        assetBaseUrl: options.assetBaseUrl,
+        defaultModelFile: "glossa_en2zh_v5_5.glx",
+      }),
       options.vocabJson !== undefined
         ? Promise.resolve(options.vocabJson)
-        : fetch(options.vocabUrl ?? `${base}/models/glossa_vocab_32k.json`).then(
-            async (res) => {
-              if (!res.ok) throw new Error(`Failed to fetch Glossa vocab (${res.status})`);
-              return res.text();
-            },
-          ),
+        : resolveModelBytes({
+            modelUrl: options.vocabUrl,
+            assetBaseUrl: options.assetBaseUrl,
+            defaultModelFile: "glossa_vocab_32k.json",
+          }).then((b) => new TextDecoder().decode(b)),
     ]);
 
-    const mod = (await import("../wasm/glossa_core.js" as string)) as WasmGlossaModule;
-    let wasmInput: WasmInput | undefined = options.wasmUrl;
-    let usedRelaxed = false;
-    if (options.wasmUrl !== undefined && options.relaxedWasmUrl !== undefined) {
-      const sel = selectWasmVariant(options.wasmUrl, options.relaxedWasmUrl);
-      wasmInput = sel.target;
-      usedRelaxed = sel.relaxed;
-    } else if (options.relaxedWasmUrl !== undefined && isRelaxedSimdEnabled()) {
-      wasmInput = options.relaxedWasmUrl;
-      usedRelaxed = true;
-    }
+    const { handle, backend } = await initZooWasm<WasmGlossaModule, WasmGlossaHandle>({
+      importGlue: () => import("../wasm/glossa_core.js" as string) as Promise<WasmGlossaModule>,
+      wasmUrl: options.wasmUrl,
+      relaxedWasmUrl: options.relaxedWasmUrl,
+      instantiate: (m) => {
+        const h = new m.WasmGlossa(glmBytes, glxBytes, vocabJson);
+        if (options.terms) {
+          for (const [source, target] of options.terms) {
+            h.set_term(source, target);
+          }
+        }
+        return h;
+      },
+      getCapabilities: (m) =>
+        m.WasmGlossa.is_simd_enabled() ? undefined : { simd128: false, relaxedSimd: false },
+    });
 
-    await mod.default(wasmInput ? { module_or_path: wasmInput } : undefined);
-    const handle = new mod.WasmGlossa(glmBytes, glxBytes, vocabJson);
-    if (options.terms) {
-      for (const [source, target] of options.terms) {
-        handle.set_term(source, target);
-      }
-    }
-
-    const simd = mod.WasmGlossa.is_simd_enabled();
-    const backend: ActiveGlossaBackend = !simd
-      ? "wasm-scalar"
-      : usedRelaxed
-        ? "wasm-relaxed-simd"
-        : "wasm-simd128";
     return new Glossa(handle, backend);
   }
 
   /** Registers or overrides a hot-swappable runtime glossary term (`source -> target`). */
   setTerm(source: string, target: string): void {
+    assertNotDisposed(this.disposed, "Glossa");
     this.handle.set_term(source, target);
   }
 
   /** Clears all runtime user glossary overrides (restoring base `.glx` lexicon behavior). */
   clearTerms(): void {
+    assertNotDisposed(this.disposed, "Glossa");
     this.handle.clear_terms();
   }
 
   /** Runs Pass-1 `DocumentAnalyzer` (<5 ms) and returns locked terms for `text`. */
   inspectTerms(text: string): LockedTerm[] {
+    assertNotDisposed(this.disposed, "Glossa");
     return JSON.parse(this.handle.inspect_terms(text)) as LockedTerm[];
   }
 
   /** Translates English `text` (plain prose or Markdown) into Simplified Chinese. */
   translate(text: string, opts: GlossaTranslateOptions = {}): string {
+    assertNotDisposed(this.disposed, "Glossa");
     const mode = opts.mode ?? "auto";
     const usePrev = opts.usePrevContext ?? true;
     return this.handle.translate_with_mode(text, mode, usePrev);
@@ -216,6 +195,7 @@ export class Glossa {
     text: string,
     opts: GlossaTranslateOptions = {},
   ): GlossaTranslationStats {
+    assertNotDisposed(this.disposed, "Glossa");
     const t0 = performance.now();
     const lockedTerms = this.inspectTerms(text);
     const translated = this.translate(text, opts);
@@ -232,6 +212,8 @@ export class Glossa {
 
   /** Releases underlying WASM memory. */
   dispose(): void {
+    if (this.disposed) return;
+    this.disposed = true;
     this.handle.free();
   }
 }

@@ -1,8 +1,13 @@
-import { isRelaxedSimdEnabled, isSimdEnabled, selectWasmVariant } from "tensa-zoo-rt-web";
+import {
+  assertNotDisposed,
+  initZooWasm,
+  isRelaxedSimdEnabled,
+  isSimdEnabled,
+  toUint8Array,
+  type WasmSource,
+} from "tensa-zoo-rt-web";
 
 export { isRelaxedSimdEnabled, isSimdEnabled };
-
-const DEFAULT_ASSET_BASE = "https://tyrchen.github.io/tensa-zoo";
 
 export type YoloxPrecision = "i8" | "fp16";
 export type ActiveYoloxBackend = "wasm-relaxed-simd" | "wasm-simd128";
@@ -17,9 +22,9 @@ export interface YoloxNanoOptions {
   /** Base URL hosting `models/` when `modelUrl` and `modelBytes` are omitted. */
   assetBaseUrl?: string;
   /** Explicit URL, `BufferSource`, or `WebAssembly.Module` for `yolox_nano_core_bg.wasm`. */
-  wasmUrl?: string | URL | ArrayBuffer | Uint8Array | WebAssembly.Module;
+  wasmUrl?: WasmSource;
   /** Optional explicit URL for `yolox_nano_core_relaxed_bg.wasm` (auto-selected when supported). */
-  relaxedWasmUrl?: string | URL | ArrayBuffer | Uint8Array | WebAssembly.Module;
+  relaxedWasmUrl?: WasmSource;
 }
 
 export interface YoloxDetection {
@@ -67,6 +72,7 @@ interface WasmYoloxModule {
 export class YoloxNanoDetector {
   private handle: WasmYoloxHandle;
   private classNameFn: (classId: number) => string;
+  private disposed = false;
   public readonly backend: ActiveYoloxBackend;
   public readonly capabilities: Record<string, unknown>;
 
@@ -84,36 +90,29 @@ export class YoloxNanoDetector {
 
   /** Loads `.yolox` weights and initializes the WASM SIMD128 / Relaxed-SIMD detector. */
   static async create(options: YoloxNanoOptions = {}): Promise<YoloxNanoDetector> {
-    let bytes: Uint8Array;
-    if (options.modelBytes) {
-      bytes =
-        options.modelBytes instanceof Uint8Array
-          ? options.modelBytes
-          : new Uint8Array(options.modelBytes);
-    } else {
-      const precision = options.precision ?? "i8";
-      const base = (options.assetBaseUrl ?? DEFAULT_ASSET_BASE).replace(/\/+$/, "");
-      const url = options.modelUrl ?? `${base}/models/yolox_nano_${precision}.yolox`;
-      const res = await fetch(url);
-      if (!res.ok) {
-        throw new Error(`Failed to fetch YOLOX-Nano weights (${res.status}): ${url}`);
-      }
-      bytes = new Uint8Array(await res.arrayBuffer());
-    }
-
-    const mod = (await import("../wasm/yolox_nano_core.js" as string)) as WasmYoloxModule;
-    let wasmInput = options.wasmUrl;
-    if (options.relaxedWasmUrl && options.wasmUrl) {
-      wasmInput = selectWasmVariant(options.wasmUrl, options.relaxedWasmUrl).target;
-    } else if (!wasmInput && options.relaxedWasmUrl && isRelaxedSimdEnabled()) {
-      wasmInput = options.relaxedWasmUrl;
-    }
-    await mod.default(wasmInput ? { module_or_path: wasmInput } : undefined);
-
-    const handle = new mod.WasmYoloxNano(bytes);
-    const caps = JSON.parse(mod.WasmYoloxNano.capabilities_json()) as Record<string, unknown>;
-    const backend: ActiveYoloxBackend = caps.relaxedSimd ? "wasm-relaxed-simd" : "wasm-simd128";
-    return new YoloxNanoDetector(handle, (id) => mod.WasmYoloxNano.class_name(id), backend, caps);
+    const precision = options.precision ?? "i8";
+    const { handle, mod, backend, capabilities } = await initZooWasm<
+      WasmYoloxModule,
+      WasmYoloxHandle
+    >({
+      importGlue: () =>
+        import("../wasm/yolox_nano_core.js" as string) as Promise<WasmYoloxModule>,
+      wasmUrl: options.wasmUrl,
+      relaxedWasmUrl: options.relaxedWasmUrl,
+      modelBytes: options.modelBytes,
+      modelUrl: options.modelUrl,
+      assetBaseUrl: options.assetBaseUrl,
+      defaultModelFile: `yolox_nano_${precision}.yolox`,
+      instantiate: (m, bytes) => new m.WasmYoloxNano(bytes),
+    });
+    const activeBackend: ActiveYoloxBackend =
+      backend === "wasm-relaxed-simd" ? "wasm-relaxed-simd" : "wasm-simd128";
+    return new YoloxNanoDetector(
+      handle,
+      (id) => mod.WasmYoloxNano.class_name(id),
+      activeBackend,
+      capabilities,
+    );
   }
 
   /** Runs 80-class COCO object detection on an RGBA image buffer. */
@@ -124,12 +123,9 @@ export class YoloxNanoDetector {
     confThresh = 0.25,
     nmsThresh = 0.45,
   ): YoloxDetectResult {
-    const view =
-      rgba instanceof Uint8Array
-        ? rgba
-        : new Uint8Array(rgba.buffer, rgba.byteOffset, rgba.byteLength);
+    assertNotDisposed(this.disposed, "YoloxNanoDetector");
     const t0 = performance.now();
-    const flat = this.handle.detect_rgba(view, width, height, confThresh, nmsThresh);
+    const flat = this.handle.detect_rgba(toUint8Array(rgba), width, height, confThresh, nmsThresh);
     const elapsedMs = performance.now() - t0;
 
     const detections: YoloxDetection[] = [];
@@ -155,6 +151,8 @@ export class YoloxNanoDetector {
 
   /** Releases underlying WASM memory. */
   dispose(): void {
+    if (this.disposed) return;
+    this.disposed = true;
     this.handle.free();
   }
 }

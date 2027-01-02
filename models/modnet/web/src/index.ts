@@ -1,13 +1,15 @@
 import {
   WebGpuModnetEngine,
+  assertNotDisposed,
+  initZooWasm,
   isRelaxedSimdEnabled,
   isSimdEnabled,
-  selectWasmVariant,
+  resolveModelBytes,
+  toUint8Array,
+  type WasmSource,
 } from "tensa-zoo-rt-web";
 
 export { WebGpuModnetEngine, isRelaxedSimdEnabled, isSimdEnabled };
-
-const DEFAULT_ASSET_BASE = "https://tyrchen.github.io/tensa-zoo";
 
 export type ModnetPrecision = "i8" | "fp16";
 export type ModnetBackendPreference = "auto" | "webgpu" | "wasm";
@@ -25,9 +27,9 @@ export interface ModnetOptions {
   /** Base URL hosting `models/` when `modelUrl` and `modelBytes` are omitted. */
   assetBaseUrl?: string;
   /** Explicit URL, `BufferSource`, or `WebAssembly.Module` for `modnet_core_bg.wasm`. */
-  wasmUrl?: string | URL | ArrayBuffer | Uint8Array | WebAssembly.Module;
+  wasmUrl?: WasmSource;
   /** Optional explicit URL for `modnet_core_relaxed_bg.wasm` (auto-selected when supported). */
-  relaxedWasmUrl?: string | URL | ArrayBuffer | Uint8Array | WebAssembly.Module;
+  relaxedWasmUrl?: WasmSource;
 }
 
 export interface MatteResult {
@@ -59,6 +61,7 @@ interface WasmModnetModule {
 export class ModnetMatter {
   private wasmHandle: WasmModnetHandle | null;
   private webgpuEngine: WebGpuModnetEngine | null;
+  private disposed = false;
   public readonly backend: ActiveModnetBackend;
   public readonly capabilities: Record<string, unknown>;
 
@@ -76,22 +79,13 @@ export class ModnetMatter {
 
   /** Initializes WebGPU (when available & enabled) or WASM (auto-selecting `+relaxed-simd`). */
   static async create(options: ModnetOptions = {}): Promise<ModnetMatter> {
-    let bytes: Uint8Array;
-    if (options.modelBytes) {
-      bytes =
-        options.modelBytes instanceof Uint8Array
-          ? options.modelBytes
-          : new Uint8Array(options.modelBytes);
-    } else {
-      const precision = options.precision ?? "i8";
-      const base = (options.assetBaseUrl ?? DEFAULT_ASSET_BASE).replace(/\/+$/, "");
-      const url = options.modelUrl ?? `${base}/models/modnet_${precision}.mnet`;
-      const res = await fetch(url);
-      if (!res.ok) {
-        throw new Error(`Failed to fetch MODNet weights (${res.status}): ${url}`);
-      }
-      bytes = new Uint8Array(await res.arrayBuffer());
-    }
+    const precision = options.precision ?? "i8";
+    const bytes = await resolveModelBytes({
+      modelBytes: options.modelBytes,
+      modelUrl: options.modelUrl,
+      assetBaseUrl: options.assetBaseUrl,
+      defaultModelFile: `modnet_${precision}.mnet`,
+    });
 
     const pref = options.backend ?? "auto";
     if (pref === "auto" || pref === "webgpu") {
@@ -109,32 +103,29 @@ export class ModnetMatter {
       }
     }
 
-    const mod = (await import("../wasm/modnet_core.js" as string)) as WasmModnetModule;
-    let wasmInput = options.wasmUrl;
-    if (options.relaxedWasmUrl && options.wasmUrl) {
-      wasmInput = selectWasmVariant(options.wasmUrl, options.relaxedWasmUrl).target;
-    } else if (!wasmInput && options.relaxedWasmUrl && isRelaxedSimdEnabled()) {
-      wasmInput = options.relaxedWasmUrl;
-    }
-    await mod.default(wasmInput ? { module_or_path: wasmInput } : undefined);
-
-    const handle = new mod.WasmModnet(bytes);
-    const caps = JSON.parse(mod.WasmModnet.capabilities_json()) as Record<string, unknown>;
-    const backend: ActiveModnetBackend = caps.relaxedSimd ? "wasm-relaxed-simd" : "wasm-simd128";
-    return new ModnetMatter(handle, null, backend, caps);
+    const { handle, backend, capabilities } = await initZooWasm<
+      WasmModnetModule,
+      WasmModnetHandle
+    >({
+      importGlue: () => import("../wasm/modnet_core.js" as string) as Promise<WasmModnetModule>,
+      wasmUrl: options.wasmUrl,
+      relaxedWasmUrl: options.relaxedWasmUrl,
+      modelBytes: bytes,
+      instantiate: (m, b) => new m.WasmModnet(b),
+    });
+    const activeBackend: ActiveModnetBackend =
+      backend === "wasm-relaxed-simd" ? "wasm-relaxed-simd" : "wasm-simd128";
+    return new ModnetMatter(handle, null, activeBackend, capabilities);
   }
 
   /** Synchronous WASM prediction (throws if active backend is async `"webgpu"` — use `predictRgbaAsync`). */
   predictRgba(rgba: Uint8Array | Uint8ClampedArray, width: number, height: number): MatteResult {
+    assertNotDisposed(this.disposed, "ModnetMatter");
     if (!this.wasmHandle) {
       throw new Error("Active MODNet backend is WebGPU; call predictRgbaAsync() instead");
     }
-    const view =
-      rgba instanceof Uint8Array
-        ? rgba
-        : new Uint8Array(rgba.buffer, rgba.byteOffset, rgba.byteLength);
     const t0 = performance.now();
-    const alpha = this.wasmHandle.predict_rgba(view, width, height);
+    const alpha = this.wasmHandle.predict_rgba(toUint8Array(rgba), width, height);
     return { alpha, width, height, elapsedMs: performance.now() - t0, backend: this.backend };
   }
 
@@ -144,6 +135,7 @@ export class ModnetMatter {
     width: number,
     height: number,
   ): Promise<MatteResult> {
+    assertNotDisposed(this.disposed, "ModnetMatter");
     if (this.webgpuEngine) {
       const t0 = performance.now();
       const alpha = await this.webgpuEngine.predictRgba(rgba, width, height);
@@ -154,6 +146,8 @@ export class ModnetMatter {
 
   /** Releases underlying GPU or WASM resources. */
   dispose(): void {
+    if (this.disposed) return;
+    this.disposed = true;
     this.wasmHandle?.free();
     this.webgpuEngine?.dispose();
   }

@@ -1,13 +1,14 @@
 import {
   WasmWorkerPool,
+  assertNotDisposed,
+  initZooWasm,
   isRelaxedSimdEnabled,
   isSimdEnabled,
   selectWasmVariant,
+  type WasmSource,
 } from "tensa-zoo-rt-web";
 
 export { WasmWorkerPool, isRelaxedSimdEnabled, isSimdEnabled, selectWasmVariant };
-
-const DEFAULT_ASSET_BASE = "https://tyrchen.github.io/tensa-zoo";
 
 export interface MiniLmRerankerOptions {
   /** Pre-loaded `.rerank` (`RRK1` v1) binary blob (skips `fetch`). */
@@ -17,9 +18,9 @@ export interface MiniLmRerankerOptions {
   /** Base URL hosting `models/` when `modelUrl` and `modelBytes` are omitted. */
   assetBaseUrl?: string;
   /** Explicit URL, `BufferSource`, or `WebAssembly.Module` for `minilm_reranker_core_bg.wasm`. */
-  wasmUrl?: string | URL | ArrayBuffer | Uint8Array | WebAssembly.Module;
+  wasmUrl?: WasmSource;
   /** Optional explicit URL/buffer for the `+relaxed-simd` build (auto-selected when supported). */
-  relaxedWasmUrl?: string | URL | ArrayBuffer | Uint8Array | WebAssembly.Module;
+  relaxedWasmUrl?: WasmSource;
 }
 
 export interface RerankResult {
@@ -57,6 +58,7 @@ interface WasmMiniLmModule {
 export class MiniLmReranker {
   private handle: WasmMiniLmRerankerHandle;
   private mod: WasmMiniLmModule;
+  private disposed = false;
   public readonly capabilities: Record<string, unknown>;
 
   private constructor(
@@ -71,34 +73,21 @@ export class MiniLmReranker {
 
   /** Initializes WASM (auto-selecting `+relaxed-simd` SDOT when supported) and loads `.rerank` weights. */
   static async create(options: MiniLmRerankerOptions = {}): Promise<MiniLmReranker> {
-    const mod = (await import("../wasm/minilm_reranker_core.js" as string)) as WasmMiniLmModule;
-    let wasmInput = options.wasmUrl;
-    if (options.relaxedWasmUrl && options.wasmUrl) {
-      wasmInput = selectWasmVariant(options.wasmUrl, options.relaxedWasmUrl).target;
-    } else if (!wasmInput && options.relaxedWasmUrl && isRelaxedSimdEnabled()) {
-      wasmInput = options.relaxedWasmUrl;
-    }
-    await mod.default(wasmInput ? { module_or_path: wasmInput } : undefined);
-
-    let bytes: Uint8Array;
-    if (options.modelBytes) {
-      bytes =
-        options.modelBytes instanceof Uint8Array
-          ? options.modelBytes
-          : new Uint8Array(options.modelBytes);
-    } else {
-      const base = (options.assetBaseUrl ?? DEFAULT_ASSET_BASE).replace(/\/+$/, "");
-      const url = options.modelUrl ?? `${base}/models/minilm_l6_reranker_q4.rerank`;
-      const res = await fetch(url);
-      if (!res.ok) {
-        throw new Error(`Failed to fetch MiniLM reranker weights (${res.status}): ${url}`);
-      }
-      bytes = new Uint8Array(await res.arrayBuffer());
-    }
-
-    const handle = new mod.WasmMiniLmReranker(bytes);
-    const caps = JSON.parse(mod.WasmMiniLmReranker.capabilities_json()) as Record<string, unknown>;
-    return new MiniLmReranker(handle, mod, caps);
+    const { handle, mod, capabilities } = await initZooWasm<
+      WasmMiniLmModule,
+      WasmMiniLmRerankerHandle
+    >({
+      importGlue: () =>
+        import("../wasm/minilm_reranker_core.js" as string) as Promise<WasmMiniLmModule>,
+      wasmUrl: options.wasmUrl,
+      relaxedWasmUrl: options.relaxedWasmUrl,
+      modelBytes: options.modelBytes,
+      modelUrl: options.modelUrl,
+      assetBaseUrl: options.assetBaseUrl,
+      defaultModelFile: "minilm_l6_reranker_q4.rerank",
+      instantiate: (m, bytes) => new m.WasmMiniLmReranker(bytes),
+    });
+    return new MiniLmReranker(handle, mod, capabilities);
   }
 
   /** Converts a raw relevance logit to a `(0, 1)` relevance probability. */
@@ -108,11 +97,13 @@ export class MiniLmReranker {
 
   /** Tokenizes a `(query, doc)` pair into `[CLS] query [SEP] doc [SEP]` WordPiece IDs. */
   tokenizePair(query: string, doc: string, maxLen = 256): Uint32Array {
+    assertNotDisposed(this.disposed, "MiniLmReranker");
     return this.handle.tokenize_pair(query, doc, maxLen);
   }
 
   /** Scores a single `(query, doc)` pair and returns the raw MS-MARCO relevance logit. */
   score(query: string, doc: string, maxLen = 256): number {
+    assertNotDisposed(this.disposed, "MiniLmReranker");
     return this.handle.score(query, doc, maxLen);
   }
 
@@ -123,6 +114,7 @@ export class MiniLmReranker {
 
   /** Computes raw logits for all candidate passages in input order in a single WASM batch call. */
   rerankLogits(query: string, docs: readonly string[], maxLen = 256): Float32Array {
+    assertNotDisposed(this.disposed, "MiniLmReranker");
     if (docs.length === 0) {
       return new Float32Array(0);
     }
@@ -158,6 +150,8 @@ export class MiniLmReranker {
 
   /** Releases underlying WASM memory. */
   dispose(): void {
+    if (this.disposed) return;
+    this.disposed = true;
     this.handle.free();
   }
 }

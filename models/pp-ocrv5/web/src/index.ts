@@ -1,8 +1,13 @@
-import { isRelaxedSimdEnabled, isSimdEnabled, selectWasmVariant } from "tensa-zoo-rt-web";
+import {
+  assertNotDisposed,
+  initZooWasm,
+  isRelaxedSimdEnabled,
+  isSimdEnabled,
+  toUint8Array,
+  type WasmSource,
+} from "tensa-zoo-rt-web";
 
 export { isRelaxedSimdEnabled, isSimdEnabled };
-
-const DEFAULT_ASSET_BASE = "https://tyrchen.github.io/tensa-zoo";
 
 export type PpOcrPrecision = "i8" | "fp16";
 export type ActivePpOcrBackend = "wasm-relaxed-simd" | "wasm-simd128";
@@ -17,9 +22,9 @@ export interface PpOcrOptions {
   /** Base URL hosting `models/` when `modelUrl` and `modelBytes` are omitted. */
   assetBaseUrl?: string;
   /** Explicit URL, `BufferSource`, or `WebAssembly.Module` for `pp_ocrv5_core_bg.wasm`. */
-  wasmUrl?: string | URL | ArrayBuffer | Uint8Array | WebAssembly.Module;
+  wasmUrl?: WasmSource;
   /** Optional explicit URL for `pp_ocrv5_core_relaxed_bg.wasm` (auto-selected when supported). */
-  relaxedWasmUrl?: string | URL | ArrayBuffer | Uint8Array | WebAssembly.Module;
+  relaxedWasmUrl?: WasmSource;
 }
 
 export interface PpOcrBox {
@@ -79,12 +84,6 @@ interface WasmPpOcrModule {
   };
 }
 
-function asUint8(rgba: Uint8Array | Uint8ClampedArray): Uint8Array {
-  return rgba instanceof Uint8Array
-    ? rgba
-    : new Uint8Array(rgba.buffer, rgba.byteOffset, rgba.byteLength);
-}
-
 /**
  * High-level browser/Bun SDK for PP-OCRv5 Mobile bilingual (Chinese + English + Digits)
  * end-to-end text detection and recognition powered by pure-Rust WASM
@@ -92,6 +91,7 @@ function asUint8(rgba: Uint8Array | Uint8ClampedArray): Uint8Array {
  */
 export class PpOcrRecognizer {
   private handle: WasmPpOcrHandle;
+  private disposed = false;
   public readonly backend: ActivePpOcrBackend;
   public readonly vocabSize: number;
   public readonly capabilities: Record<string, unknown>;
@@ -110,36 +110,20 @@ export class PpOcrRecognizer {
 
   /** Loads `.pocr` weights and initializes the WASM SIMD128 / Relaxed-SIMD OCR engine. */
   static async create(options: PpOcrOptions = {}): Promise<PpOcrRecognizer> {
-    let bytes: Uint8Array;
-    if (options.modelBytes) {
-      bytes =
-        options.modelBytes instanceof Uint8Array
-          ? options.modelBytes
-          : new Uint8Array(options.modelBytes);
-    } else {
-      const precision = options.precision ?? "i8";
-      const base = (options.assetBaseUrl ?? DEFAULT_ASSET_BASE).replace(/\/+$/, "");
-      const url = options.modelUrl ?? `${base}/models/pp_ocrv5_mobile_${precision}.pocr`;
-      const res = await fetch(url);
-      if (!res.ok) {
-        throw new Error(`Failed to fetch PP-OCRv5 weights (${res.status}): ${url}`);
-      }
-      bytes = new Uint8Array(await res.arrayBuffer());
-    }
-
-    const mod = (await import("../wasm/pp_ocrv5_core.js" as string)) as WasmPpOcrModule;
-    let wasmInput = options.wasmUrl;
-    if (options.relaxedWasmUrl && options.wasmUrl) {
-      wasmInput = selectWasmVariant(options.wasmUrl, options.relaxedWasmUrl).target;
-    } else if (!wasmInput && options.relaxedWasmUrl && isRelaxedSimdEnabled()) {
-      wasmInput = options.relaxedWasmUrl;
-    }
-    await mod.default(wasmInput ? { module_or_path: wasmInput } : undefined);
-
-    const handle = new mod.WasmPpOcr(bytes);
-    const caps = JSON.parse(mod.WasmPpOcr.capabilities_json()) as Record<string, unknown>;
-    const backend: ActivePpOcrBackend = caps.relaxedSimd ? "wasm-relaxed-simd" : "wasm-simd128";
-    return new PpOcrRecognizer(handle, backend, handle.vocab_size(), caps);
+    const precision = options.precision ?? "i8";
+    const { handle, backend, capabilities } = await initZooWasm<WasmPpOcrModule, WasmPpOcrHandle>({
+      importGlue: () => import("../wasm/pp_ocrv5_core.js" as string) as Promise<WasmPpOcrModule>,
+      wasmUrl: options.wasmUrl,
+      relaxedWasmUrl: options.relaxedWasmUrl,
+      modelBytes: options.modelBytes,
+      modelUrl: options.modelUrl,
+      assetBaseUrl: options.assetBaseUrl,
+      defaultModelFile: `pp_ocrv5_mobile_${precision}.pocr`,
+      instantiate: (m, bytes) => new m.WasmPpOcr(bytes),
+    });
+    const activeBackend: ActivePpOcrBackend =
+      backend === "wasm-relaxed-simd" ? "wasm-relaxed-simd" : "wasm-simd128";
+    return new PpOcrRecognizer(handle, activeBackend, handle.vocab_size(), capabilities);
   }
 
   /** Runs DBNet text-region detection only on an RGBA image buffer. */
@@ -148,8 +132,9 @@ export class PpOcrRecognizer {
     width: number,
     height: number,
   ): PpOcrDetectResult {
+    assertNotDisposed(this.disposed, "PpOcrRecognizer");
     const t0 = performance.now();
-    const json = this.handle.detect_rgba(asUint8(rgba), width, height);
+    const json = this.handle.detect_rgba(toUint8Array(rgba), width, height);
     const elapsedMs = performance.now() - t0;
     const boxes = JSON.parse(json) as PpOcrBox[];
     return { boxes, width, height, elapsedMs, backend: this.backend };
@@ -161,8 +146,9 @@ export class PpOcrRecognizer {
     width: number,
     height: number,
   ): PpOcrLineResult {
+    assertNotDisposed(this.disposed, "PpOcrRecognizer");
     const t0 = performance.now();
-    const json = this.handle.recognize_line_rgba(asUint8(rgba), width, height);
+    const json = this.handle.recognize_line_rgba(toUint8Array(rgba), width, height);
     const elapsedMs = performance.now() - t0;
     const parsed = JSON.parse(json) as { text: string; confidence: number };
     return {
@@ -179,8 +165,9 @@ export class PpOcrRecognizer {
     width: number,
     height: number,
   ): PpOcrResult {
+    assertNotDisposed(this.disposed, "PpOcrRecognizer");
     const t0 = performance.now();
-    const json = this.handle.recognize_rgba(asUint8(rgba), width, height);
+    const json = this.handle.recognize_rgba(toUint8Array(rgba), width, height);
     const elapsedMs = performance.now() - t0;
     const lines = JSON.parse(json) as PpOcrLine[];
     const fullText = lines.map((l) => l.text).join("\n");
@@ -189,6 +176,8 @@ export class PpOcrRecognizer {
 
   /** Releases underlying WASM memory. */
   dispose(): void {
+    if (this.disposed) return;
+    this.disposed = true;
     this.handle.free();
   }
 }

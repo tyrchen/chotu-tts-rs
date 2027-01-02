@@ -1,28 +1,24 @@
 import {
   WasmWorkerPool,
+  assertNotDisposed,
+  initZooWasm,
   isRelaxedSimdEnabled,
   isSimdEnabled,
+  resolveOptimalWasmUrl,
   selectWasmVariant,
+  type WasmSource,
 } from "tensa-zoo-rt-web";
 
-export { WasmWorkerPool, isRelaxedSimdEnabled, isSimdEnabled, selectWasmVariant };
-
-const DEFAULT_ASSET_BASE = "https://tyrchen.github.io/tensa-zoo";
+export {
+  WasmWorkerPool,
+  isRelaxedSimdEnabled,
+  isSimdEnabled,
+  resolveOptimalWasmUrl,
+  selectWasmVariant,
+};
 
 export type ActiveEttinBackend = "wasm-relaxed-simd" | "wasm-simd128";
-
-export type WasmInput = string | URL | ArrayBuffer | Uint8Array | WebAssembly.Module;
-
-/**
- * Resolves the optimal WASM binary target (`+relaxed-simd` SDOT when supported, otherwise
- * baseline `+simd128`) using `tensa-zoo-rt-web`'s live instruction probe.
- */
-export function resolveOptimalWasmUrl<T>(baseline: T, relaxed?: T): T {
-  if (relaxed !== undefined) {
-    return selectWasmVariant(baseline, relaxed).target;
-  }
-  return baseline;
-}
+export type WasmInput = WasmSource;
 
 export interface EttinOptions {
   /** Pre-loaded `.ettin` (`ETIN` v1) binary blob (skips `fetch`). */
@@ -88,6 +84,7 @@ interface WasmEttinModule {
 export class EttinModel {
   private handle: WasmEttinHandle;
   private mod: WasmEttinModule;
+  private disposed = false;
   public readonly hiddenSize: number;
   public readonly vocabSize: number;
   public readonly numLayers: number;
@@ -111,57 +108,46 @@ export class EttinModel {
 
   /** Initializes WASM (auto-selecting `+relaxed-simd` SDOT when supported) and loads `.ettin` weights. */
   static async create(options: EttinOptions = {}): Promise<EttinModel> {
-    const mod = (await import("../wasm/ettin_core.js" as string)) as WasmEttinModule;
-    let wasmInput: WasmInput | undefined = options.wasmUrl;
-    if (options.wasmUrl !== undefined) {
-      wasmInput = resolveOptimalWasmUrl(options.wasmUrl, options.relaxedWasmUrl);
-    } else if (options.relaxedWasmUrl !== undefined && isRelaxedSimdEnabled()) {
-      wasmInput = options.relaxedWasmUrl;
-    }
-    await mod.default(wasmInput ? { module_or_path: wasmInput } : undefined);
-
-    let bytes: Uint8Array;
-    if (options.modelBytes) {
-      bytes =
-        options.modelBytes instanceof Uint8Array
-          ? options.modelBytes
-          : new Uint8Array(options.modelBytes);
-    } else {
-      const base = (options.assetBaseUrl ?? DEFAULT_ASSET_BASE).replace(/\/+$/, "");
-      const url = options.modelUrl ?? `${base}/models/ettin_encoder_17m_q4.ettin`;
-      const res = await fetch(url);
-      if (!res.ok) {
-        throw new Error(`Failed to fetch Ettin weights (${res.status}): ${url}`);
-      }
-      bytes = new Uint8Array(await res.arrayBuffer());
-    }
-
-    const handle = new mod.WasmEttin(bytes);
-    const caps = JSON.parse(mod.WasmEttin.capabilities_json()) as Record<string, unknown>;
-    const backend: ActiveEttinBackend = caps.relaxedSimd
-      ? "wasm-relaxed-simd"
-      : "wasm-simd128";
-    return new EttinModel(handle, mod, backend, caps);
+    const { handle, mod, backend, capabilities } = await initZooWasm<
+      WasmEttinModule,
+      WasmEttinHandle
+    >({
+      importGlue: () => import("../wasm/ettin_core.js" as string) as Promise<WasmEttinModule>,
+      wasmUrl: options.wasmUrl,
+      relaxedWasmUrl: options.relaxedWasmUrl,
+      modelBytes: options.modelBytes,
+      modelUrl: options.modelUrl,
+      assetBaseUrl: options.assetBaseUrl,
+      defaultModelFile: "ettin_encoder_17m_q4.ettin",
+      instantiate: (m, bytes) => new m.WasmEttin(bytes),
+    });
+    const activeBackend: ActiveEttinBackend =
+      backend === "wasm-relaxed-simd" ? "wasm-relaxed-simd" : "wasm-simd128";
+    return new EttinModel(handle, mod, activeBackend, capabilities);
   }
 
   /** Tokenizes UTF-8 text into ModernBERT Byte-BPE IDs (`[CLS] ... [SEP]`). */
   tokenize(text: string, maxLen = 128): Uint32Array {
+    assertNotDisposed(this.disposed, "EttinModel");
     return this.handle.tokenize(text, maxLen);
   }
 
   /** Runs Masked-LM fill-mask on the first `[MASK]` token in `textWithMask`. */
   fillMask(textWithMask: string, topK = 5): MaskPrediction[] {
+    assertNotDisposed(this.disposed, "EttinModel");
     const raw = this.handle.fill_mask(textWithMask, topK);
     return JSON.parse(raw) as MaskPrediction[];
   }
 
   /** Computes a mean-pooled L2-normalized 256-dim sentence embedding. */
   embed(text: string, maxLen = 128): Float32Array {
+    assertNotDisposed(this.disposed, "EttinModel");
     return this.handle.embed(text, maxLen);
   }
 
   /** Computes mean-pooled L2-normalized embeddings for a batch of texts. */
   embedBatch(texts: readonly string[], maxLen = 128): Float32Array[] {
+    assertNotDisposed(this.disposed, "EttinModel");
     return texts.map((text) => this.handle.embed(text, maxLen));
   }
 
@@ -200,6 +186,8 @@ export class EttinModel {
 
   /** Releases underlying WASM memory. */
   dispose(): void {
+    if (this.disposed) return;
+    this.disposed = true;
     this.handle.free();
   }
 }

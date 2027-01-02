@@ -1,16 +1,18 @@
 import {
   WebGpuRealEsrganEngine,
+  assertNotDisposed,
+  initZooWasm,
   isRelaxedSimdEnabled,
   isSimdEnabled,
   mergeImageTilesRgba,
-  selectWasmVariant,
+  resolveModelBytes,
   splitImageTilesRgba,
+  toUint8Array,
   type ProcessedImageTile,
+  type WasmSource,
 } from "tensa-zoo-rt-web";
 
 export { WebGpuRealEsrganEngine, isRelaxedSimdEnabled, isSimdEnabled };
-
-const DEFAULT_ASSET_BASE = "https://tyrchen.github.io/tensa-zoo";
 
 export type RealEsrganPrecision = "i8" | "fp16";
 export type RealEsrganBackendPreference = "auto" | "webgpu" | "wasm";
@@ -28,9 +30,9 @@ export interface RealEsrganOptions {
   /** Base URL hosting `models/` when `modelUrl` and `modelBytes` are omitted. */
   assetBaseUrl?: string;
   /** Explicit URL, `BufferSource`, or `WebAssembly.Module` for `realesrgan_core_bg.wasm`. */
-  wasmUrl?: string | URL | ArrayBuffer | Uint8Array | WebAssembly.Module;
+  wasmUrl?: WasmSource;
   /** Optional explicit URL for `realesrgan_core_relaxed_bg.wasm` (auto-selected when supported). */
-  relaxedWasmUrl?: string | URL | ArrayBuffer | Uint8Array | WebAssembly.Module;
+  relaxedWasmUrl?: WasmSource;
 }
 
 export interface UpscaleOptions {
@@ -97,6 +99,7 @@ interface WasmRealEsrganModule {
 export class RealEsrganUpscaler {
   private handle: WasmRealEsrganHandle | null;
   private webgpuEngine: WebGpuRealEsrganEngine | null;
+  private disposed = false;
   public readonly scale: number;
   public readonly backend: ActiveRealEsrganBackend;
   public readonly capabilities: Record<string, unknown>;
@@ -120,22 +123,13 @@ export class RealEsrganUpscaler {
    * `"webgpu"` and supported) or falls back cleanly to WASM Relaxed-SIMD / SIMD128.
    */
   static async create(options: RealEsrganOptions = {}): Promise<RealEsrganUpscaler> {
-    let bytes: Uint8Array;
-    if (options.modelBytes) {
-      bytes =
-        options.modelBytes instanceof Uint8Array
-          ? options.modelBytes
-          : new Uint8Array(options.modelBytes);
-    } else {
-      const precision = options.precision ?? "i8";
-      const base = (options.assetBaseUrl ?? DEFAULT_ASSET_BASE).replace(/\/+$/, "");
-      const url = options.modelUrl ?? `${base}/models/realesrgan_general_x4v3_${precision}.esr`;
-      const res = await fetch(url);
-      if (!res.ok) {
-        throw new Error(`Failed to fetch Real-ESRGAN weights (${res.status}): ${url}`);
-      }
-      bytes = new Uint8Array(await res.arrayBuffer());
-    }
+    const precision = options.precision ?? "i8";
+    const bytes = await resolveModelBytes({
+      modelBytes: options.modelBytes,
+      modelUrl: options.modelUrl,
+      assetBaseUrl: options.assetBaseUrl,
+      defaultModelFile: `realesrgan_general_x4v3_${precision}.esr`,
+    });
 
     const pref = options.preferredBackend ?? "auto";
     if (pref === "auto" || pref === "webgpu") {
@@ -153,20 +147,20 @@ export class RealEsrganUpscaler {
       }
     }
 
-    const mod = (await import("../wasm/realesrgan_core.js" as string)) as WasmRealEsrganModule;
-    let wasmInput = options.wasmUrl;
-    if (options.relaxedWasmUrl && options.wasmUrl) {
-      wasmInput = selectWasmVariant(options.wasmUrl, options.relaxedWasmUrl).target;
-    } else if (!wasmInput && options.relaxedWasmUrl && isRelaxedSimdEnabled()) {
-      wasmInput = options.relaxedWasmUrl;
-    }
-    await mod.default(wasmInput ? { module_or_path: wasmInput } : undefined);
-
-    const handle = new mod.WasmRealEsrgan(bytes);
-    const scale = handle.upscale_factor();
-    const caps = JSON.parse(mod.WasmRealEsrgan.capabilities_json()) as Record<string, unknown>;
-    const backend: ActiveRealEsrganBackend = caps.relaxedSimd ? "wasm-relaxed-simd" : "wasm-simd128";
-    return new RealEsrganUpscaler(handle, null, scale, backend, caps);
+    const { handle, backend, capabilities } = await initZooWasm<
+      WasmRealEsrganModule,
+      WasmRealEsrganHandle
+    >({
+      importGlue: () =>
+        import("../wasm/realesrgan_core.js" as string) as Promise<WasmRealEsrganModule>,
+      wasmUrl: options.wasmUrl,
+      relaxedWasmUrl: options.relaxedWasmUrl,
+      modelBytes: bytes,
+      instantiate: (m, b) => new m.WasmRealEsrgan(b),
+    });
+    const activeBackend: ActiveRealEsrganBackend =
+      backend === "wasm-relaxed-simd" ? "wasm-relaxed-simd" : "wasm-simd128";
+    return new RealEsrganUpscaler(handle, null, handle.upscale_factor(), activeBackend, capabilities);
   }
 
   /**
@@ -179,15 +173,13 @@ export class RealEsrganUpscaler {
     height: number,
     options?: UpscaleOptions,
   ): UpscaleResult {
+    assertNotDisposed(this.disposed, "RealEsrganUpscaler");
     if (!this.handle) {
       throw new Error(
         "Active Real-ESRGAN backend is WebGPU; call upscaleRgbaAsync() or upscaleRgbaTiled() instead",
       );
     }
-    const view =
-      rgba instanceof Uint8Array
-        ? rgba
-        : new Uint8Array(rgba.buffer, rgba.byteOffset, rgba.byteLength);
+    const view = toUint8Array(rgba);
     const t0 = performance.now();
     const out =
       options && (options.tileSize !== undefined || options.tilePad !== undefined)
@@ -219,6 +211,7 @@ export class RealEsrganUpscaler {
     height: number,
     options?: UpscaleOptions,
   ): Promise<UpscaleResult> {
+    assertNotDisposed(this.disposed, "RealEsrganUpscaler");
     if (this.webgpuEngine) {
       if (
         options?.tileSize &&
@@ -260,10 +253,8 @@ export class RealEsrganUpscaler {
     height: number,
     options: UpscaleTiledOptions = {},
   ): Promise<UpscaleResult> {
-    const view =
-      rgba instanceof Uint8Array
-        ? rgba
-        : new Uint8Array(rgba.buffer, rgba.byteOffset, rgba.byteLength);
+    assertNotDisposed(this.disposed, "RealEsrganUpscaler");
+    const view = toUint8Array(rgba);
     const tileSize = options.tileSize ?? 64;
     const overlap = options.overlap ?? 8;
     const t0 = performance.now();
@@ -317,6 +308,8 @@ export class RealEsrganUpscaler {
 
   /** Releases underlying WebGPU or WASM memory. */
   dispose(): void {
+    if (this.disposed) return;
+    this.disposed = true;
     this.handle?.free();
     this.webgpuEngine?.dispose();
   }
