@@ -1,27 +1,18 @@
 import {
+  assertNotDisposed,
+  initZooWasm,
   isRelaxedSimdEnabled,
   isSimdEnabled,
+  resolveOptimalWasmUrl,
   selectWasmVariant,
+  toUint8Array,
+  type WasmSource,
 } from "tensa-zoo-rt-web";
 
-export { isRelaxedSimdEnabled, isSimdEnabled, selectWasmVariant };
-
-const DEFAULT_ASSET_BASE = "https://tyrchen.github.io/tensa-zoo";
+export { isRelaxedSimdEnabled, isSimdEnabled, resolveOptimalWasmUrl, selectWasmVariant };
 
 export type ActiveTinyClipBackend = "wasm-relaxed-simd" | "wasm-simd128";
-
-export type WasmInput = string | URL | ArrayBuffer | Uint8Array | WebAssembly.Module;
-
-/**
- * Resolves the optimal WASM binary target (`+relaxed-simd` SDOT when supported, otherwise
- * baseline `+simd128`) using `tensa-zoo-rt-web`'s live instruction probe.
- */
-export function resolveOptimalWasmUrl<T>(baseline: T, relaxed?: T): T {
-  if (relaxed !== undefined) {
-    return selectWasmVariant(baseline, relaxed).target;
-  }
-  return baseline;
-}
+export type WasmInput = WasmSource;
 
 export interface TinyClipOptions {
   /** Pre-loaded `.tclip` (`TCLP` v1) binary blob (skips `fetch`). */
@@ -104,6 +95,7 @@ interface WasmTinyClipModule {
 export class TinyClip {
   private handle: WasmTinyClipHandle;
   private mod: WasmTinyClipModule;
+  private disposed = false;
   public readonly embeddingDim: number;
   public readonly imageSize: number;
   public readonly logitScale: number;
@@ -127,41 +119,28 @@ export class TinyClip {
 
   /** Initializes WASM (auto-selecting `+relaxed-simd` when supported) and loads `.tclip` weights. */
   static async create(options: TinyClipOptions = {}): Promise<TinyClip> {
-    let bytes: Uint8Array;
-    if (options.modelBytes) {
-      bytes =
-        options.modelBytes instanceof Uint8Array
-          ? options.modelBytes
-          : new Uint8Array(options.modelBytes);
-    } else {
-      const base = (options.assetBaseUrl ?? DEFAULT_ASSET_BASE).replace(/\/+$/, "");
-      const url = options.modelUrl ?? `${base}/models/tinyclip_vit8m_q4.tclip`;
-      const res = await fetch(url);
-      if (!res.ok) {
-        throw new Error(`Failed to fetch TinyCLIP weights (${res.status}): ${url}`);
-      }
-      bytes = new Uint8Array(await res.arrayBuffer());
-    }
-
-    const mod = (await import("../wasm/tinyclip_core.js" as string)) as WasmTinyClipModule;
-    let wasmInput: WasmInput | undefined = options.wasmUrl;
-    if (options.wasmUrl !== undefined) {
-      wasmInput = resolveOptimalWasmUrl(options.wasmUrl, options.relaxedWasmUrl);
-    } else if (options.relaxedWasmUrl !== undefined && isRelaxedSimdEnabled()) {
-      wasmInput = options.relaxedWasmUrl;
-    }
-    await mod.default(wasmInput ? { module_or_path: wasmInput } : undefined);
-
-    const handle = new mod.WasmTinyClip(bytes);
-    const caps = JSON.parse(mod.WasmTinyClip.capabilities_json()) as Record<string, unknown>;
-    const backend: ActiveTinyClipBackend = caps.relaxedSimd
-      ? "wasm-relaxed-simd"
-      : "wasm-simd128";
-    return new TinyClip(handle, mod, backend, caps);
+    const { handle, mod, backend, capabilities } = await initZooWasm<
+      WasmTinyClipModule,
+      WasmTinyClipHandle
+    >({
+      importGlue: () =>
+        import("../wasm/tinyclip_core.js" as string) as Promise<WasmTinyClipModule>,
+      wasmUrl: options.wasmUrl,
+      relaxedWasmUrl: options.relaxedWasmUrl,
+      modelBytes: options.modelBytes,
+      modelUrl: options.modelUrl,
+      assetBaseUrl: options.assetBaseUrl,
+      defaultModelFile: "tinyclip_vit8m_q4.tclip",
+      instantiate: (m, bytes) => new m.WasmTinyClip(bytes),
+    });
+    const activeBackend: ActiveTinyClipBackend =
+      backend === "wasm-relaxed-simd" ? "wasm-relaxed-simd" : "wasm-simd128";
+    return new TinyClip(handle, mod, activeBackend, capabilities);
   }
 
   /** Tokenizes UTF-8 text into CLIP BPE token IDs (`[SOT] ... [EOT]`). */
   tokenize(text: string): Uint32Array {
+    assertNotDisposed(this.disposed, "TinyClip");
     return this.handle.tokenize(text);
   }
 
@@ -171,18 +150,16 @@ export class TinyClip {
     width: number,
     height: number,
   ): ImageEncodeResult {
-    const view =
-      rgba instanceof Uint8Array
-        ? rgba
-        : new Uint8Array(rgba.buffer, rgba.byteOffset, rgba.byteLength);
+    assertNotDisposed(this.disposed, "TinyClip");
     const t0 = performance.now();
-    const embedding = this.handle.encode_image_rgba(view, width, height);
+    const embedding = this.handle.encode_image_rgba(toUint8Array(rgba), width, height);
     const elapsedMs = performance.now() - t0;
     return { embedding, elapsedMs, backend: this.backend };
   }
 
   /** Encodes UTF-8 text into a 512-dim L2-normalized joint embedding. */
   encodeText(text: string): TextEncodeResult {
+    assertNotDisposed(this.disposed, "TinyClip");
     const tokenCount = this.handle.tokenize(text).length;
     const t0 = performance.now();
     const embedding = this.handle.encode_text(text);
@@ -205,6 +182,7 @@ export class TinyClip {
     height: number,
     labels: readonly string[],
   ): ZeroShotResult {
+    assertNotDisposed(this.disposed, "TinyClip");
     const cleanLabels = labels.map((l) => l.trim()).filter((l) => l.length > 0);
     const imgRes = this.encodeImageRgba(rgba, width, height);
     const t0 = performance.now();
@@ -245,6 +223,7 @@ export class TinyClip {
     imageEmbedding: Float32Array,
     labels: readonly string[],
   ): { ranked: ZeroShotScore[]; probabilities: Float32Array; elapsedMs: number } {
+    assertNotDisposed(this.disposed, "TinyClip");
     const cleanLabels = labels.map((l) => l.trim()).filter((l) => l.length > 0);
     const t0 = performance.now();
     const probabilities = this.handle.zero_shot_from_embedding(
@@ -267,6 +246,8 @@ export class TinyClip {
 
   /** Releases underlying WASM memory. */
   dispose(): void {
+    if (this.disposed) return;
+    this.disposed = true;
     this.handle.free();
   }
 }

@@ -1,13 +1,14 @@
 import {
   WasmWorkerPool,
+  assertNotDisposed,
+  initZooWasm,
   isRelaxedSimdEnabled,
   isSimdEnabled,
   selectWasmVariant,
+  type WasmSource,
 } from "tensa-zoo-rt-web";
 
 export { WasmWorkerPool, isRelaxedSimdEnabled, isSimdEnabled, selectWasmVariant };
-
-const DEFAULT_ASSET_BASE = "https://tyrchen.github.io/tensa-zoo";
 
 export interface ChronosBoltOptions {
   /** Pre-loaded `.cbolt` binary blob (skips `fetch`). */
@@ -17,9 +18,9 @@ export interface ChronosBoltOptions {
   /** Base URL hosting `models/` when `modelUrl` and `modelBytes` are omitted. */
   assetBaseUrl?: string;
   /** Explicit URL, `BufferSource`, or `WebAssembly.Module` for `chronos_bolt_core_bg.wasm`. */
-  wasmUrl?: string | URL | ArrayBuffer | Uint8Array | WebAssembly.Module;
+  wasmUrl?: WasmSource;
   /** Optional explicit URL/bytes for the `+relaxed-simd` build (auto-selected when supported). */
-  relaxedWasmUrl?: string | URL | ArrayBuffer | Uint8Array | WebAssembly.Module;
+  relaxedWasmUrl?: WasmSource;
 }
 
 export interface ChronosForecastResult {
@@ -67,6 +68,7 @@ interface WasmChronosBoltModule {
  */
 export class ChronosBoltForecaster {
   private handle: WasmChronosBoltHandle;
+  private disposed = false;
   public readonly predictionLength: number;
   public readonly numQuantiles: number;
   public readonly contextLength: number;
@@ -87,44 +89,33 @@ export class ChronosBoltForecaster {
 
   /** Initializes WASM (auto-selecting `+relaxed-simd` SDOT when supported) and loads `.cbolt` weights. */
   static async create(options: ChronosBoltOptions = {}): Promise<ChronosBoltForecaster> {
-    const mod = (await import("../wasm/chronos_bolt_core.js" as string)) as WasmChronosBoltModule;
-    let wasmInput = options.wasmUrl;
-    if (options.relaxedWasmUrl && options.wasmUrl) {
-      wasmInput = selectWasmVariant(options.wasmUrl, options.relaxedWasmUrl).target;
-    } else if (!wasmInput && options.relaxedWasmUrl && isRelaxedSimdEnabled()) {
-      wasmInput = options.relaxedWasmUrl;
-    }
-    await mod.default(wasmInput ? { module_or_path: wasmInput } : undefined);
-
-    let bytes: Uint8Array;
-    if (options.modelBytes) {
-      bytes =
-        options.modelBytes instanceof Uint8Array
-          ? options.modelBytes
-          : new Uint8Array(options.modelBytes);
-    } else {
-      const base = (options.assetBaseUrl ?? DEFAULT_ASSET_BASE).replace(/\/+$/, "");
-      const url = options.modelUrl ?? `${base}/models/chronos_bolt_tiny_q4.cbolt`;
-      const res = await fetch(url);
-      if (!res.ok) {
-        throw new Error(`Failed to fetch Chronos-Bolt weights (${res.status}): ${url}`);
-      }
-      bytes = new Uint8Array(await res.arrayBuffer());
-    }
-
-    const handle = new mod.WasmChronosBolt(bytes);
-    const caps = JSON.parse(mod.WasmChronosBolt.capabilities_json()) as Record<string, unknown>;
-    return new ChronosBoltForecaster(handle, caps);
+    const { handle, capabilities } = await initZooWasm<
+      WasmChronosBoltModule,
+      WasmChronosBoltHandle
+    >({
+      importGlue: () =>
+        import("../wasm/chronos_bolt_core.js" as string) as Promise<WasmChronosBoltModule>,
+      wasmUrl: options.wasmUrl,
+      relaxedWasmUrl: options.relaxedWasmUrl,
+      modelBytes: options.modelBytes,
+      modelUrl: options.modelUrl,
+      assetBaseUrl: options.assetBaseUrl,
+      defaultModelFile: "chronos_bolt_tiny_q4.cbolt",
+      instantiate: (m, bytes) => new m.WasmChronosBolt(bytes),
+    });
+    return new ChronosBoltForecaster(handle, capabilities);
   }
 
   /** Forecasts raw `[numQuantiles * predictionLength]` quantiles (`Float32Array`). */
   forecastRaw(series: Float32Array | readonly number[]): Float32Array {
+    assertNotDisposed(this.disposed, "ChronosBoltForecaster");
     const input = series instanceof Float32Array ? series : Float32Array.from(series);
     return this.handle.forecast(input);
   }
 
   /** Runs probabilistic forecasting and returns structured P10..P90 trajectories + latency. */
   forecast(series: Float32Array | readonly number[]): ChronosForecastResult {
+    assertNotDisposed(this.disposed, "ChronosBoltForecaster");
     const input = series instanceof Float32Array ? series : Float32Array.from(series);
     const t0 = performance.now();
     const raw = this.handle.forecast(input);
@@ -157,6 +148,8 @@ export class ChronosBoltForecaster {
 
   /** Releases underlying WASM memory. */
   dispose(): void {
+    if (this.disposed) return;
+    this.disposed = true;
     this.handle.free();
   }
 }

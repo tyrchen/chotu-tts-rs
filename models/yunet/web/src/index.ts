@@ -1,8 +1,13 @@
-import { isRelaxedSimdEnabled, isSimdEnabled, selectWasmVariant } from "tensa-zoo-rt-web";
+import {
+  assertNotDisposed,
+  initZooWasm,
+  isRelaxedSimdEnabled,
+  isSimdEnabled,
+  toUint8Array,
+  type WasmSource,
+} from "tensa-zoo-rt-web";
 
 export { isRelaxedSimdEnabled, isSimdEnabled };
-
-const DEFAULT_ASSET_BASE = "https://tyrchen.github.io/tensa-zoo";
 
 export type ActiveYuNetBackend = "wasm-relaxed-simd" | "wasm-simd128";
 
@@ -49,9 +54,9 @@ export interface YuNetOptions {
   /** Base URL hosting `models/` when `modelUrl` and `modelBytes` are omitted. */
   assetBaseUrl?: string;
   /** Explicit URL, `BufferSource`, or `WebAssembly.Module` for `yunet_core_bg.wasm`. */
-  wasmUrl?: string | URL | ArrayBuffer | Uint8Array | WebAssembly.Module;
+  wasmUrl?: WasmSource;
   /** Optional explicit URL for a relaxed-SIMD WASM variant if provided. */
-  relaxedWasmUrl?: string | URL | ArrayBuffer | Uint8Array | WebAssembly.Module;
+  relaxedWasmUrl?: WasmSource;
 }
 
 interface WasmYuNetHandle {
@@ -79,6 +84,7 @@ interface WasmYuNetModule {
  */
 export class YuNetDetector {
   private handle: WasmYuNetHandle;
+  private disposed = false;
   public readonly backend: ActiveYuNetBackend;
   public readonly capabilities: Record<string, unknown>;
 
@@ -94,35 +100,19 @@ export class YuNetDetector {
 
   /** Loads `.ynet` FP16 weights and initializes the WASM SIMD128 detector. */
   static async create(options: YuNetOptions = {}): Promise<YuNetDetector> {
-    let bytes: Uint8Array;
-    if (options.modelBytes) {
-      bytes =
-        options.modelBytes instanceof Uint8Array
-          ? options.modelBytes
-          : new Uint8Array(options.modelBytes);
-    } else {
-      const base = (options.assetBaseUrl ?? DEFAULT_ASSET_BASE).replace(/\/+$/, "");
-      const url = options.modelUrl ?? `${base}/models/yunet_2023mar_fp16.ynet`;
-      const res = await fetch(url);
-      if (!res.ok) {
-        throw new Error(`Failed to fetch YuNet weights (${res.status}): ${url}`);
-      }
-      bytes = new Uint8Array(await res.arrayBuffer());
-    }
-
-    const mod = (await import("../wasm/yunet_core.js" as string)) as WasmYuNetModule;
-    let wasmInput = options.wasmUrl;
-    if (options.relaxedWasmUrl && options.wasmUrl) {
-      wasmInput = selectWasmVariant(options.wasmUrl, options.relaxedWasmUrl).target;
-    } else if (!wasmInput && options.relaxedWasmUrl && isRelaxedSimdEnabled()) {
-      wasmInput = options.relaxedWasmUrl;
-    }
-    await mod.default(wasmInput ? { module_or_path: wasmInput } : undefined);
-
-    const handle = new mod.WasmYuNet(bytes);
-    const caps = JSON.parse(mod.WasmYuNet.capabilities_json()) as Record<string, unknown>;
-    const backend: ActiveYuNetBackend = caps.relaxedSimd ? "wasm-relaxed-simd" : "wasm-simd128";
-    return new YuNetDetector(handle, backend, caps);
+    const { handle, backend, capabilities } = await initZooWasm<WasmYuNetModule, WasmYuNetHandle>({
+      importGlue: () => import("../wasm/yunet_core.js" as string) as Promise<WasmYuNetModule>,
+      wasmUrl: options.wasmUrl,
+      relaxedWasmUrl: options.relaxedWasmUrl,
+      modelBytes: options.modelBytes,
+      modelUrl: options.modelUrl,
+      assetBaseUrl: options.assetBaseUrl,
+      defaultModelFile: "yunet_2023mar_fp16.ynet",
+      instantiate: (m, bytes) => new m.WasmYuNet(bytes),
+    });
+    const activeBackend: ActiveYuNetBackend =
+      backend === "wasm-relaxed-simd" ? "wasm-relaxed-simd" : "wasm-simd128";
+    return new YuNetDetector(handle, activeBackend, capabilities);
   }
 
   /** Runs face + 5-landmark detection on an RGBA image buffer (`width × height × 4`). */
@@ -133,12 +123,9 @@ export class YuNetDetector {
     scoreThresh = 0.6,
     nmsThresh = 0.3,
   ): YuNetDetectResult {
-    const view =
-      rgba instanceof Uint8Array
-        ? rgba
-        : new Uint8Array(rgba.buffer, rgba.byteOffset, rgba.byteLength);
+    assertNotDisposed(this.disposed, "YuNetDetector");
     const t0 = performance.now();
-    const json = this.handle.detect_rgba(view, width, height, scoreThresh, nmsThresh);
+    const json = this.handle.detect_rgba(toUint8Array(rgba), width, height, scoreThresh, nmsThresh);
     const elapsedMs = performance.now() - t0;
     const faces = JSON.parse(json) as YuNetFace[];
     const fps = elapsedMs > 0 ? 1000 / elapsedMs : 0;
@@ -147,6 +134,8 @@ export class YuNetDetector {
 
   /** Releases underlying WASM memory. */
   dispose(): void {
+    if (this.disposed) return;
+    this.disposed = true;
     this.handle.free();
   }
 }

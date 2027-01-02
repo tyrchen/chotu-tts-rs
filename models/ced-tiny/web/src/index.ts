@@ -1,13 +1,15 @@
 import {
   WasmWorkerPool,
+  assertNotDisposed,
+  initZooWasm,
   isRelaxedSimdEnabled,
   isSimdEnabled,
   selectWasmVariant,
+  type WasmSource,
 } from "tensa-zoo-rt-web";
 
 export { WasmWorkerPool, isRelaxedSimdEnabled, isSimdEnabled, selectWasmVariant };
 
-const DEFAULT_ASSET_BASE = "https://tyrchen.github.io/tensa-zoo";
 const CED_N_MELS = 64;
 
 export interface CedTinyOptions {
@@ -18,9 +20,9 @@ export interface CedTinyOptions {
   /** Base URL hosting `models/` when `modelUrl` and `modelBytes` are omitted. */
   assetBaseUrl?: string;
   /** Explicit URL, `BufferSource`, or `WebAssembly.Module` for `ced_tiny_core_bg.wasm`. */
-  wasmUrl?: string | URL | ArrayBuffer | Uint8Array | WebAssembly.Module;
+  wasmUrl?: WasmSource;
   /** Optional explicit URL for the `+relaxed-simd` build (auto-selected when supported). */
-  relaxedWasmUrl?: string | URL | ArrayBuffer | Uint8Array | WebAssembly.Module;
+  relaxedWasmUrl?: WasmSource;
 }
 
 export interface AudioEventPrediction {
@@ -76,6 +78,7 @@ interface WasmCedTinyModule {
  */
 export class CedTinyClassifier {
   private handle: WasmCedTinyHandle;
+  private disposed = false;
   public readonly sampleRate: number;
   public readonly numClasses: number;
   public readonly capabilities: Record<string, unknown>;
@@ -89,38 +92,23 @@ export class CedTinyClassifier {
 
   /** Initializes WASM (auto-selecting `+relaxed-simd` SDOT when supported) and loads `.ced` weights. */
   static async create(options: CedTinyOptions = {}): Promise<CedTinyClassifier> {
-    const mod = (await import("../wasm/ced_tiny_core.js" as string)) as WasmCedTinyModule;
-    let wasmInput = options.wasmUrl;
-    if (options.relaxedWasmUrl && options.wasmUrl) {
-      wasmInput = selectWasmVariant(options.wasmUrl, options.relaxedWasmUrl).target;
-    } else if (!wasmInput && options.relaxedWasmUrl && isRelaxedSimdEnabled()) {
-      wasmInput = options.relaxedWasmUrl;
-    }
-    await mod.default(wasmInput ? { module_or_path: wasmInput } : undefined);
-
-    let bytes: Uint8Array;
-    if (options.modelBytes) {
-      bytes =
-        options.modelBytes instanceof Uint8Array
-          ? options.modelBytes
-          : new Uint8Array(options.modelBytes);
-    } else {
-      const base = (options.assetBaseUrl ?? DEFAULT_ASSET_BASE).replace(/\/+$/, "");
-      const url = options.modelUrl ?? `${base}/models/ced_tiny_q4.ced`;
-      const res = await fetch(url);
-      if (!res.ok) {
-        throw new Error(`Failed to fetch CED-Tiny weights (${res.status}): ${url}`);
-      }
-      bytes = new Uint8Array(await res.arrayBuffer());
-    }
-
-    const handle = new mod.WasmCedTiny(bytes);
-    const caps = JSON.parse(mod.WasmCedTiny.capabilities_json()) as Record<string, unknown>;
-    return new CedTinyClassifier(handle, caps);
+    const { handle, capabilities } = await initZooWasm<WasmCedTinyModule, WasmCedTinyHandle>({
+      importGlue: () =>
+        import("../wasm/ced_tiny_core.js" as string) as Promise<WasmCedTinyModule>,
+      wasmUrl: options.wasmUrl,
+      relaxedWasmUrl: options.relaxedWasmUrl,
+      modelBytes: options.modelBytes,
+      modelUrl: options.modelUrl,
+      assetBaseUrl: options.assetBaseUrl,
+      defaultModelFile: "ced_tiny_q4.ced",
+      instantiate: (m, bytes) => new m.WasmCedTiny(bytes),
+    });
+    return new CedTinyClassifier(handle, capabilities);
   }
 
   /** Classifies 16 kHz mono PCM and returns the top-K AudioSet event predictions. */
   classify(pcm16k: Float32Array, topK = 10): AudioEventPrediction[] {
+    assertNotDisposed(this.disposed, "CedTinyClassifier");
     const raw = this.handle.classify_pcm(pcm16k, topK);
     return JSON.parse(raw) as AudioEventPrediction[];
   }
@@ -139,11 +127,13 @@ export class CedTinyClassifier {
 
   /** Returns all 527 AudioSet Sigmoid probabilities for 16 kHz mono PCM. */
   predictProbs(pcm16k: Float32Array): Float32Array {
+    assertNotDisposed(this.disposed, "CedTinyClassifier");
     return this.handle.predict_probs(pcm16k);
   }
 
   /** Extracts the `[64, nFrames]` dB Log-Mel spectrogram for visualization or inspection. */
   extractMel(pcm16k: Float32Array): MelSpectrogram {
+    assertNotDisposed(this.disposed, "CedTinyClassifier");
     const data = this.handle.extract_mel(pcm16k);
     const nFrames = Math.floor(data.length / CED_N_MELS);
     return { data, nMels: CED_N_MELS, nFrames };
@@ -151,11 +141,14 @@ export class CedTinyClassifier {
 
   /** Looks up the AudioSet label string for a given class index (`0..526`). */
   label(classId: number): string {
+    assertNotDisposed(this.disposed, "CedTinyClassifier");
     return this.handle.label(classId);
   }
 
   /** Releases underlying WASM memory. */
   dispose(): void {
+    if (this.disposed) return;
+    this.disposed = true;
     this.handle.free();
   }
 }

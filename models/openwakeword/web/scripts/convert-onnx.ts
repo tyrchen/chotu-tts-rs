@@ -16,6 +16,12 @@
 
 import { existsSync } from "node:fs";
 import { join } from "node:path";
+import {
+  BinaryWriter,
+  parseOnnxInitializers,
+  transpose2d,
+  type OnnxTensor,
+} from "../../../../crates/tensa-zoo-rt/web/pack-utils";
 
 const [onnxDir, outPath, precisionArg = "i8"] = process.argv.slice(2);
 if (!onnxDir || !outPath) {
@@ -39,184 +45,13 @@ if (precisionCode < 0) {
   );
 }
 
-const td = new TextDecoder();
-const te = new TextEncoder();
-
-function readVarint(b: Uint8Array, pos: number): [bigint, number] {
-  let res = 0n;
-  let shift = 0n;
-  while (true) {
-    const byte = b[pos++]!;
-    res |= BigInt(byte & 0x7f) << shift;
-    if ((byte & 0x80) === 0) break;
-    shift += 7n;
-  }
-  return [res, pos];
-}
-
-function readSignedInt64(v: bigint): number {
-  return v >= 1n << 63n ? Number(v - (1n << 64n)) : Number(v);
-}
-
-interface Field {
-  num: number;
-  wt: number;
-  val: bigint | Uint8Array;
-}
-
-function parseFields(b: Uint8Array, start = 0, end = b.length): Field[] {
-  const fields: Field[] = [];
-  let pos = start;
-  while (pos < end) {
-    const [tag, p1] = readVarint(b, pos);
-    pos = p1;
-    const num = Number(tag >> 3n);
-    const wt = Number(tag & 7n);
-    if (wt === 0) {
-      const [v, p2] = readVarint(b, pos);
-      pos = p2;
-      fields.push({ num, wt, val: v });
-    } else if (wt === 1) {
-      fields.push({ num, wt, val: b.subarray(pos, pos + 8) });
-      pos += 8;
-    } else if (wt === 2) {
-      const [len, p2] = readVarint(b, pos);
-      pos = p2;
-      fields.push({ num, wt, val: b.subarray(pos, pos + Number(len)) });
-      pos += Number(len);
-    } else if (wt === 5) {
-      fields.push({ num, wt, val: b.subarray(pos, pos + 4) });
-      pos += 4;
-    } else {
-      throw new Error(`Unsupported protobuf wire type ${wt}`);
-    }
-  }
-  return fields;
-}
-
-function parseInts(fs: Field[], fieldNum: number): number[] {
-  const out: number[] = [];
-  for (const f of fs) {
-    if (f.num !== fieldNum) continue;
-    if (f.wt === 0) {
-      out.push(readSignedInt64(f.val as bigint));
-    } else if (f.wt === 2) {
-      const b = f.val as Uint8Array;
-      let p = 0;
-      while (p < b.length) {
-        const [v, p2] = readVarint(b, p);
-        p = p2;
-        out.push(readSignedInt64(v));
-      }
-    }
-  }
-  return out;
-}
-
-interface OnnxTensor {
-  dims: number[];
-  data: Float32Array;
-}
-
-async function loadOnnxInitializers(
-  filePath: string,
-): Promise<Map<string, OnnxTensor>> {
+async function loadOnnxInitializers(filePath: string): Promise<Map<string, OnnxTensor>> {
   const buf = new Uint8Array(await Bun.file(filePath).arrayBuffer());
-  const model = parseFields(buf);
-  const graphField = model.find((f) => f.num === 7);
-  if (!graphField) throw new Error(`Missing ONNX graph in ${filePath}`);
-  const graph = parseFields(graphField.val as Uint8Array);
-
-  const tensors = new Map<string, OnnxTensor>();
-  for (const inf of graph.filter((f) => f.num === 5)) {
-    const tf = parseFields(inf.val as Uint8Array);
-    const dtype = Number(
-      (tf.find((x) => x.num === 2)?.val as bigint | undefined) ?? 0n,
-    );
-    if (dtype !== 1) continue; // FP32 only
-    const dims = parseInts(tf, 1);
-    const name = td.decode(
-      (tf.find((x) => x.num === 8)?.val as Uint8Array) ?? new Uint8Array(),
-    );
-    const raw = tf.find((x) => x.num === 9)?.val as Uint8Array | undefined;
-    if (raw) {
-      const copy = new Uint8Array(raw.length);
-      copy.set(raw);
-      tensors.set(name, { dims, data: new Float32Array(copy.buffer) });
-    } else {
-      const f4 = tf.filter((x) => x.num === 4);
-      if (f4.length > 0) {
-        const arr = new Float32Array(f4.length);
-        for (let i = 0; i < f4.length; i++) {
-          const b = f4[i]!.val as Uint8Array;
-          arr[i] = new DataView(b.buffer, b.byteOffset, 4).getFloat32(0, true);
-        }
-        tensors.set(name, { dims, data: arr });
-      }
-    }
-  }
-  return tensors;
+  return parseOnnxInitializers(buf, { fp32Only: true });
 }
 
-function f32ToF16(val: number): number {
-  const f32 = new Float32Array([val]);
-  const u32 = new Uint32Array(f32.buffer)[0]!;
-  const sign = (u32 >>> 16) & 0x8000;
-  const exp = ((u32 >>> 23) & 0xff) - 127 + 15;
-  const mant = u32 & 0x007fffff;
-  if (exp >= 31) return sign | 0x7c00;
-  if (exp <= 0) {
-    if (exp < -10) return sign;
-    const m = (mant | 0x00800000) >>> (1 - exp);
-    return sign | ((m >>> 13) + ((m >>> 12) & 1));
-  }
-  const rounded = mant + 0x00000fff + ((mant >>> 13) & 1);
-  if ((rounded & 0x00800000) !== 0) {
-    const e2 = exp + 1;
-    return e2 >= 31 ? sign | 0x7c00 : sign | (e2 << 10);
-  }
-  return sign | (exp << 10) | (rounded >>> 13);
-}
+const writer = new BinaryWriter(2 * 1024 * 1024);
 
-const chunks: Uint8Array[] = [];
-
-function pushU8(v: number) {
-  chunks.push(new Uint8Array([v & 0xff]));
-}
-function pushU16(v: number) {
-  const b = new Uint8Array(2);
-  new DataView(b.buffer).setUint16(0, v, true);
-  chunks.push(b);
-}
-function pushU32(v: number) {
-  const b = new Uint8Array(4);
-  new DataView(b.buffer).setUint32(0, v, true);
-  chunks.push(b);
-}
-function pushF32(v: number) {
-  const b = new Uint8Array(4);
-  new DataView(b.buffer).setFloat32(0, v, true);
-  chunks.push(b);
-}
-function pushF32Array(arr: Float32Array) {
-  const b = new Uint8Array(arr.length * 4);
-  const dv = new DataView(b.buffer);
-  for (let i = 0; i < arr.length; i++) dv.setFloat32(i * 4, arr[i]!, true);
-  chunks.push(b);
-}
-function pushF16Array(arr: Float32Array) {
-  const b = new Uint8Array(arr.length * 2);
-  const dv = new DataView(b.buffer);
-  for (let i = 0; i < arr.length; i++) {
-    dv.setUint16(i * 2, f32ToF16(arr[i]!), true);
-  }
-  chunks.push(b);
-}
-function pushStringU16(s: string) {
-  const bytes = te.encode(s);
-  pushU16(bytes.length);
-  chunks.push(bytes);
-}
 function pushMatrix(arr: Float32Array, rows: number, cols: number) {
   if (arr.length !== rows * cols) {
     throw new Error(
@@ -224,33 +59,11 @@ function pushMatrix(arr: Float32Array, rows: number, cols: number) {
     );
   }
   if (precisionCode === 0) {
-    pushF32Array(arr);
+    writer.writeF32Array(arr);
   } else if (precisionCode === 1) {
-    pushF16Array(arr);
+    writer.writeF16Array(arr);
   } else {
-    // Per-channel symmetric INT8: [rows * f16 scales] + [rows * cols * i8]
-    const scales = new Uint8Array(rows * 2);
-    const sdv = new DataView(scales.buffer);
-    const q = new Int8Array(rows * cols);
-    for (let r = 0; r < rows; r++) {
-      let maxAbs = 0;
-      const off = r * cols;
-      for (let c = 0; c < cols; c++) {
-        const a = Math.abs(arr[off + c]!);
-        if (a > maxAbs) maxAbs = a;
-      }
-      const scale = maxAbs > 1e-8 ? maxAbs / 127.0 : 1.0 / 127.0;
-      sdv.setUint16(r * 2, f32ToF16(scale), true);
-      const inv = maxAbs > 1e-8 ? 127.0 / maxAbs : 0.0;
-      for (let c = 0; c < cols; c++) {
-        q[off + c] = Math.max(
-          -127,
-          Math.min(127, Math.round(arr[off + c]! * inv)),
-        );
-      }
-    }
-    chunks.push(scales);
-    chunks.push(new Uint8Array(q.buffer));
+    writer.writePerChannelI8(arr, rows, cols);
   }
 }
 
@@ -277,12 +90,7 @@ const convReal = need(melTensors, "0.stft.conv_real.weight", 257 * 512);
 const stftWindow = convReal.slice(0, 512); // k=0 => win[n] * cos(0) = win[n]
 const melW = need(melTensors, "1.melW", 257 * 32);
 // Transpose melW [257, 32] -> [32, 257] for SIMD dot products
-const melWT = new Float32Array(32 * 257);
-for (let k = 0; k < 257; k++) {
-  for (let m = 0; m < 32; m++) {
-    melWT[m * 257 + k] = melW[k * 32 + m]!;
-  }
-}
+const melWT = transpose2d(melW, 257, 32);
 
 // 2. Load embedding_model.onnx
 const embTensors = await loadOnnxInitializers(
@@ -405,35 +213,31 @@ function parseMlp(
 }
 
 function pushMlp(mlp: ParsedMlp) {
-  pushU16(mlp.hiddenDim);
-  pushU8(mlp.hasLayerNorm ? 1 : 0);
+  writer.writeU16(mlp.hiddenDim).writeU8(mlp.hasLayerNorm ? 1 : 0);
   pushMatrix(mlp.fc1W, mlp.hiddenDim, mlp.inDim);
-  pushF32Array(mlp.fc1B);
+  writer.writeF32Array(mlp.fc1B);
   if (mlp.hasLayerNorm) {
-    pushF32Array(mlp.ln1W!);
-    pushF32Array(mlp.ln1B!);
+    writer.writeF32Array(mlp.ln1W!).writeF32Array(mlp.ln1B!);
   }
   pushMatrix(mlp.fc2W, mlp.hiddenDim, mlp.hiddenDim);
-  pushF32Array(mlp.fc2B);
+  writer.writeF32Array(mlp.fc2B);
   if (mlp.hasLayerNorm) {
-    pushF32Array(mlp.ln2W!);
-    pushF32Array(mlp.ln2B!);
+    writer.writeF32Array(mlp.ln2W!).writeF32Array(mlp.ln2B!);
   }
-  pushF32Array(mlp.fc3W);
-  pushF32(mlp.fc3B);
+  writer.writeF32Array(mlp.fc3W).writeF32(mlp.fc3B);
 }
 
 // Write OWW1 header (16 bytes)
-chunks.push(te.encode("OWW1"));
-pushU16(1); // format version
-pushU16(precisionCode);
-pushU32(16000); // sample rate
-pushU16(WAKE_WORDS.length);
-pushU16(0); // reserved flags
+writer
+  .writeMagic("OWW1")
+  .writeU16(1) // format version
+  .writeU16(precisionCode)
+  .writeU32(16000) // sample rate
+  .writeU16(WAKE_WORDS.length)
+  .writeU16(0); // reserved flags
 
 // Section 1: Mel frontend (STFT window [512] FP16 + transposed melW [32, 257] FP16)
-pushF16Array(stftWindow);
-pushF16Array(melWT);
+writer.writeF16Array(stftWindow).writeF16Array(melWT);
 
 // Section 2: Shared Google Speech Embedding backbone (20 Conv2d layers)
 for (const spec of EMB_CONVS) {
@@ -441,7 +245,7 @@ for (const spec of EMB_CONVS) {
   const w = need(embTensors, spec.wName, spec.outC * cols);
   pushMatrix(w, spec.outC, cols);
   if (spec.bName) {
-    pushF32Array(need(embTensors, spec.bName, spec.outC));
+    writer.writeF32Array(need(embTensors, spec.bName, spec.outC));
   }
 }
 
@@ -457,11 +261,9 @@ for (const ww of WAKE_WORDS) {
   const hasVerifier = tensors.has("verifier_model.1.weight");
   const verifier = hasVerifier ? parseMlp(tensors, "verifier_model.") : null;
 
-  pushStringU16(ww.name);
-  pushU16(embedFrames);
-  pushU8(hasVerifier ? 1 : 0);
+  writer.writeStringU16(ww.name).writeU16(embedFrames).writeU8(hasVerifier ? 1 : 0);
   if (hasVerifier) {
-    pushF32(0.5); // official ONNX GreaterOrEqual threshold
+    writer.writeF32(0.5); // official ONNX GreaterOrEqual threshold
   }
   pushMlp(primary);
   if (verifier) {
@@ -472,14 +274,8 @@ for (const ww of WAKE_WORDS) {
   );
 }
 
-const totalBytes = chunks.reduce((a, b) => a + b.length, 0);
-const out = new Uint8Array(totalBytes);
-let offset = 0;
-for (const c of chunks) {
-  out.set(c, offset);
-  offset += c.length;
-}
+const out = writer.toUint8Array();
 await Bun.write(outPath, out);
 console.log(
-  `Wrote ${outPath} (${precisionArg}): ${totalBytes} bytes (${(totalBytes / 1024).toFixed(2)} KB / ${(totalBytes / (1024 * 1024)).toFixed(3)} MiB)`,
+  `Wrote ${outPath} (${precisionArg}): ${out.byteLength} bytes (${(out.byteLength / 1024).toFixed(2)} KB / ${(out.byteLength / (1024 * 1024)).toFixed(3)} MiB)`,
 );
