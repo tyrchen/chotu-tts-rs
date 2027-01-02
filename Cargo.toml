@@ -20,6 +20,12 @@ lto = "thin"
 codegen-units = 1
 panic = "abort"
 
+[profile.release.package.tensa-cpu-kernels]
+opt-level = 3
+
+[profile.release.package.tensa-zoo-rt]
+opt-level = 3
+
 [workspace.lints.rust]
 unsafe_code = "forbid"
 missing_docs = "warn"

@@ -480,12 +480,13 @@ fn load_tokenizer(
     vocab_size: usize,
 ) -> TrainResult<(GlossaTokenizer, String)> {
     let candidate = vocab_arg.map(PathBuf::from).or_else(|| {
-        if vocab_size == 16_000 {
-            let sibling = data_path.parent()?.join("vocab_16k.json");
-            sibling.exists().then_some(sibling)
-        } else {
-            None
-        }
+        let name = match vocab_size {
+            32_768 => "glossa_vocab_32k.json",
+            16_000 => "vocab_16k.json",
+            _ => return None,
+        };
+        let sibling = data_path.parent()?.join(name);
+        sibling.exists().then_some(sibling)
     });
     if let Some(path) = candidate {
         let raw =
@@ -590,13 +591,7 @@ fn load_optional_lexicon(path: Option<&Path>) -> TrainResult<GlossaLexicon> {
 
 fn extract_ordered_placeholders(s: &str) -> Vec<&str> {
     s.split(|c: char| !c.is_ascii_alphanumeric())
-        .filter(|tok| {
-            tok.strip_prefix("XCode")
-                .or_else(|| tok.strip_prefix("XPath"))
-                .or_else(|| tok.strip_prefix("XUrl"))
-                .or_else(|| tok.strip_prefix("XVer"))
-                .is_some_and(|rest| !rest.is_empty() && rest.bytes().all(|b| b.is_ascii_digit()))
-        })
+        .filter(|tok| glossa_core::markdown::is_placeholder_token(tok))
         .collect()
 }
 
@@ -828,12 +823,7 @@ fn run_mine_cpo_only(cli: &Cli, out_path: &Path) -> TrainResult<()> {
     let cfg = packed.config;
 
     let (tokenizer, tok_src) = load_tokenizer(cli.vocab.as_deref(), data_path, cfg.vocab_size)?;
-    let lexicon = if let Some(glx_path) = &cli.lexicon {
-        let raw = fs::read(glx_path).map_err(|e| format!("read {}: {e}", glx_path.display()))?;
-        GlossaLexicon::from_bytes(&raw).map_err(|e| format!("parse {}: {e}", glx_path.display()))?
-    } else {
-        GlossaLexicon::default()
-    };
+    let lexicon = load_optional_lexicon(cli.lexicon.as_deref())?;
 
     // Load candidate rows (plain or .zst) directly into train_pool without requiring eval rows.
     let samples = load_parallel_samples_any(data_path, cli.max_rows)?;
