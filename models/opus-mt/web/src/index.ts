@@ -1,14 +1,22 @@
 import {
   assertNotDisposed,
-  initZooWasm,
+  initZooWasmStreaming,
   isRelaxedSimdEnabled,
   isSimdEnabled,
   resolveOptimalWasmUrl,
   selectWasmVariant,
+  type ChunkedWasmLoaderConstructor,
+  type ModelFetchProgress,
   type WasmSource,
 } from "tensa-zoo-rt-web";
 
-export { isRelaxedSimdEnabled, isSimdEnabled, resolveOptimalWasmUrl, selectWasmVariant };
+export {
+  isRelaxedSimdEnabled,
+  isSimdEnabled,
+  resolveOptimalWasmUrl,
+  selectWasmVariant,
+  type ModelFetchProgress,
+};
 
 export type ActiveOpusMtBackend = "wasm-relaxed-simd" | "wasm-simd128";
 export type WasmInput = WasmSource;
@@ -24,6 +32,8 @@ export interface OpusMtOptions {
   wasmUrl?: WasmInput;
   /** Optional explicit URL for `opus_mt_core_relaxed_bg.wasm` (auto-selected when supported). */
   relaxedWasmUrl?: WasmInput;
+  /** Optional streaming download/transfer progress callback. */
+  onProgress?: (progress: ModelFetchProgress) => void;
 }
 
 export interface TranslateOptions {
@@ -62,6 +72,7 @@ interface WasmOpusMtModule {
     new (bytes: Uint8Array): WasmOpusMtHandle;
     capabilities_json(): string;
   };
+  WasmOpusMtLoader?: ChunkedWasmLoaderConstructor<WasmOpusMtHandle>;
 }
 
 /**
@@ -89,9 +100,9 @@ export class OpusMt {
     this.capabilities = capabilities;
   }
 
-  /** Initializes WASM (auto-selecting `+relaxed-simd` SDOT when supported) and loads `.omt` weights. */
+  /** Initializes WASM (auto-selecting `+relaxed-simd` SDOT when supported) and streams `.omt` weights. */
   static async create(options: OpusMtOptions = {}): Promise<OpusMt> {
-    const { handle, backend, capabilities } = await initZooWasm<
+    const { handle, backend, capabilities } = await initZooWasmStreaming<
       WasmOpusMtModule,
       WasmOpusMtHandle
     >({
@@ -102,7 +113,9 @@ export class OpusMt {
       modelUrl: options.modelUrl,
       assetBaseUrl: options.assetBaseUrl,
       defaultModelFile: "opus_mt_en_zh_q4.omt",
-      instantiate: (m, bytes) => new m.WasmOpusMt(bytes),
+      onProgress: options.onProgress,
+      getLoader: (m) => m.WasmOpusMtLoader,
+      instantiateFallback: (m, bytes) => new m.WasmOpusMt(bytes),
     });
     const activeBackend: ActiveOpusMtBackend =
       backend === "wasm-relaxed-simd" ? "wasm-relaxed-simd" : "wasm-simd128";

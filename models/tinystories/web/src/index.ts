@@ -1,14 +1,22 @@
 import {
   assertNotDisposed,
-  initZooWasm,
+  initZooWasmStreaming,
   isRelaxedSimdEnabled,
   isSimdEnabled,
   resolveOptimalWasmUrl,
   selectWasmVariant,
+  type ChunkedWasmLoaderConstructor,
+  type ModelFetchProgress,
   type WasmSource,
 } from "tensa-zoo-rt-web";
 
-export { isRelaxedSimdEnabled, isSimdEnabled, resolveOptimalWasmUrl, selectWasmVariant };
+export {
+  isRelaxedSimdEnabled,
+  isSimdEnabled,
+  resolveOptimalWasmUrl,
+  selectWasmVariant,
+  type ModelFetchProgress,
+};
 
 export type ActiveTinyStoriesBackend = "wasm-relaxed-simd" | "wasm-simd128";
 export type WasmInput = WasmSource;
@@ -24,6 +32,8 @@ export interface TinyStoriesOptions {
   wasmUrl?: WasmInput;
   /** Optional explicit URL for `tinystories_core_relaxed_bg.wasm` (auto-selected when supported). */
   relaxedWasmUrl?: WasmInput;
+  /** Optional streaming download/transfer progress callback. */
+  onProgress?: (progress: ModelFetchProgress) => void;
 }
 
 export interface SamplingOptions {
@@ -125,6 +135,7 @@ interface WasmTinyStoriesModule {
     new (bytes: Uint8Array): WasmTinyStoriesHandle;
     capabilities_json(): string;
   };
+  WasmTinyStoriesLoader?: ChunkedWasmLoaderConstructor<WasmTinyStoriesHandle>;
 }
 
 /** Deterministic Mulberry32 PRNG producing floats in `[0, 1)`. */
@@ -168,9 +179,9 @@ export class TinyStories {
     this.capabilities = capabilities;
   }
 
-  /** Initializes WASM (auto-selecting `+relaxed-simd` SDOT when supported) and loads `.tllm` weights. */
+  /** Initializes WASM (auto-selecting `+relaxed-simd` SDOT when supported) and streams `.tllm` weights. */
   static async create(options: TinyStoriesOptions = {}): Promise<TinyStories> {
-    const { handle, backend, capabilities } = await initZooWasm<
+    const { handle, backend, capabilities } = await initZooWasmStreaming<
       WasmTinyStoriesModule,
       WasmTinyStoriesHandle
     >({
@@ -182,7 +193,9 @@ export class TinyStories {
       modelUrl: options.modelUrl,
       assetBaseUrl: options.assetBaseUrl,
       defaultModelFile: "tinystories_33m_q4.tllm",
-      instantiate: (m, bytes) => new m.WasmTinyStories(bytes),
+      onProgress: options.onProgress,
+      getLoader: (m) => m.WasmTinyStoriesLoader,
+      instantiateFallback: (m, bytes) => new m.WasmTinyStories(bytes),
     });
     const activeBackend: ActiveTinyStoriesBackend =
       backend === "wasm-relaxed-simd" ? "wasm-relaxed-simd" : "wasm-simd128";

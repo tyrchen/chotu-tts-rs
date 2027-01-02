@@ -5,18 +5,29 @@ import { TinyStories } from "../src/index";
 
 const SIMD_WASM = resolve(import.meta.dir, "../wasm/tinystories_core_bg.wasm");
 const RELAXED_WASM = resolve(import.meta.dir, "../wasm/tinystories_core_relaxed_bg.wasm");
-const TLLM_MODEL = resolve(
-  import.meta.dir,
-  "../../../../studio/public/models/tinystories_33m_q4.tllm",
-);
+
+function findModelPath(): string | null {
+  const candidates = [
+    resolve(import.meta.dir, "../../../../studio/public/models/tinystories_33m_q4.tllm"),
+    resolve(
+      import.meta.dir,
+      "../../../../../tensa-zoo/studio/public/models/tinystories_33m_q4.tllm",
+    ),
+  ];
+  for (const p of candidates) {
+    if (existsSync(p)) return p;
+  }
+  return null;
+}
 
 describe("TinyStories-33M WASM Causal LM (Q4 SDOT + KV-Cache)", () => {
   it("auto-selects relaxed-simd and streams a coherent English story", async () => {
-    if (!existsSync(SIMD_WASM) || !existsSync(TLLM_MODEL)) {
+    const modelPath = findModelPath();
+    if (!existsSync(SIMD_WASM) || !modelPath) {
       return;
     }
 
-    const modelBytes = new Uint8Array(readFileSync(TLLM_MODEL));
+    const modelBytes = new Uint8Array(readFileSync(modelPath));
     const simdBytes = new Uint8Array(readFileSync(SIMD_WASM));
     const relaxedBytes = existsSync(RELAXED_WASM)
       ? new Uint8Array(readFileSync(RELAXED_WASM))
