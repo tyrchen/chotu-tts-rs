@@ -6,7 +6,7 @@ TARGET_DIR := $(shell cargo metadata --format-version 1 --no-deps | bun -e 'cons
 ALL_MODEL_DIRS := \
 	chotu-tts tinyasr moonshine-tiny silero-vad bge-zh modnet gtcrn smart-turn yolox-nano depth-anything \
 	tinyclip chronos-bolt mobilesam pp-ocrv5 tinystories realesrgan campplus yunet \
-	rtmpose ced-tiny snac minilm-reranker ettin openwakeword smollm2 opus-mt glossa \
+	rtmpose ced-tiny snac minilm-reranker ettin openwakeword smollm2 smolvlm opus-mt glossa \
 	openmed-pii
 
 ALL_WASM_CRATES := tensa-zoo-rt $(addsuffix -core,$(ALL_MODEL_DIRS))
@@ -39,6 +39,7 @@ WASM_BUILD_SPECS := \
 	build-ettin-wasm:ettin:3:dual \
 	build-openwakeword-wasm:openwakeword:3:dual \
 	build-smollm2-wasm:smollm2:3:dual \
+	build-smolvlm-wasm:smolvlm:3:dual \
 	build-opus-mt-wasm:opus-mt:3:dual \
 	build-glossa-wasm:glossa:p:dual \
 	build-pii-wasm:openmed-pii:3:dual
@@ -188,7 +189,7 @@ ALL_HF_MODEL_FILES := \
 	mobilesam_q4.msam modnet_i8.mnet moonshine_tiny_q4.mshn openmed_pii_33m_q4.pii openwakeword_v01_i8.oww opus_mt_en_zh_q4.omt \
 	pp_ocrv5_mobile_i8.pocr realesrgan_general_x4v3_i8.esr rtmpose_t_i8.rpose \
 	silero_vad_v5_fp16.svad silero_vad_v5_i8.svad smart_turn_v3_q4.sturn \
-	smollm2_135m_instruct_q4.sllm snac_24khz_i8.snac tinyasr_zh_rvq3b.tzf.gz \
+	smollm2_135m_instruct_q4.sllm smolvlm_256m_q4.svlm snac_24khz_i8.snac tinyasr_zh_rvq3b.tzf.gz \
 	tinyasr_zh_mixed23b.tzf.gz tinyclip_vit8m_q4.tclip tinystories_33m_q4.tllm \
 	yolox_nano_i8.yolox yunet_2023mar_fp16.ynet
 

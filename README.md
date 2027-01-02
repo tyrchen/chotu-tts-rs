@@ -6,9 +6,9 @@
 
 ---
 
-## Models in the Zoo (28 Cross-Modality Edge Models)
+## Models in the Zoo (29 Cross-Modality Edge Models)
 
-All 28 models run 100% locally in pure Rust + WebAssembly (`+simd128` & `+relaxed-simd` dual-binary auto-selection) on top of [`tensa-cpu-kernels`](https://github.com/tyrchen/tensa) with `#![forbid(unsafe_code)]`, zero runtime crates, and zero Python.
+All 29 models run 100% locally in pure Rust + WebAssembly (`+simd128` & `+relaxed-simd` dual-binary auto-selection) on top of [`tensa-cpu-kernels`](https://github.com/tyrchen/tensa) with `#![forbid(unsafe_code)]`, zero runtime crates, and zero Python.
 
 | Model | Domain / Task | Compact Weights | WASM Engine (raw / gz) | Browser Speed (V8 `relaxed-simd`) | Directory |
 | :--- | :--- | :---: | :---: | :---: | :--- |
@@ -27,6 +27,7 @@ All 28 models run 100% locally in pure Rust + WebAssembly (`+simd128` & `+relaxe
 | **`openmed-pii`** | 54-Class PII Privacy Redaction & NER (OpenMed-PII 33M) | **`17.68 MiB`** (`.pii` Q4) | `135 KB` / `~55 KB` | **`~38 ms`** / note (12L BERT) | [`models/openmed-pii/`](./models/openmed-pii/) |
 | **`ettin`** | ModernBERT 17M Fill-Mask & Embeddings | **`11.46 MiB`** (`.ettin` Q4) | `119 KB` / `~49 KB` | **`5.1 ms`** / sentence | [`models/ettin/`](./models/ettin/) |
 | **`smollm2`** | Instruction-Following Chat LLM (SmolLM2-135M, 30L Llama GQA) | **`69.27 MiB`** (`.sllm` Q4) | `126 KB` / `~53 KB` | **`72–77 tok/s`** KV-cache | [`models/smollm2/`](./models/smollm2/) |
+| **`smolvlm`** | Multimodal Visual Question Answering VLM (SmolVLM-256M, SigLIP-512 + 30L Llama GQA) | **`133.40 MiB`** (`.svlm` Q4) | `171 KB` / `~66 KB` | **`7.5 s`** vis / **`32–96 tok/s`** | [`models/smolvlm/`](./models/smolvlm/) |
 | **`glossa`** | Offline Technical EN → ZH Translator (52.6M Pointer-SSRU + Pass-1 Glossary) | **`32.60 MiB`** (`.glm` Q4_Mixed) | `256 KB` / `~106 KB` | **`3.1–4.7×`** multi-worker | [`models/glossa/`](./models/glossa/) |
 | **`opus-mt`** | Offline English → Chinese Translator (MarianMT 6+6) | **`41.41 MiB`** (`.omt` Q4) | `110 KB` / `~47 KB` | **`22–50 ms`** / sentence | [`models/opus-mt/`](./models/opus-mt/) |
 | **`tinystories`** | Autoregressive Causal LLM (GPT-Neo 33M) | **`38.03 MiB`** (`.tllm` Q4) | `105 KB` / `~45 KB` | **`130–139 tok/s`** KV-cache | [`models/tinystories/`](./models/tinystories/) |
