@@ -1,6 +1,6 @@
 {
   "name": "tinyclip-web",
-  "version": "0.3.0",
+  "version": "0.4.0",
   "description": "Zero-backend browser vision-language zero-shot classification & text-image retrieval (TinyCLIP ViT-8M-16-Text-3M) powered by a pure-Rust wasm32+simd128 engine built on tensa-cpu-kernels",
   "type": "module",
   "license": "SEE LICENSE IN LICENSE",
