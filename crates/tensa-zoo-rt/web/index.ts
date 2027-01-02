@@ -1,4 +1,17 @@
 export {
+  DEFAULT_HF_MODELS_BASE,
+  MODEL_CACHE_NAME,
+  clearModelCache,
+  extractModelFileName,
+  fetchModelBytes,
+  formatByteSize,
+  formatFetchProgress,
+  type FetchModelOptions,
+  type ModelFetchProgress,
+  type ModelFetchResult,
+  type ModelFetchSource,
+} from "./model-cache";
+export {
   detectCapabilities,
   isRelaxedSimdEnabled,
   isSimdEnabled,
@@ -15,6 +28,22 @@ export {
   type ParallelTaskResult,
   type WorkerPoolOptions,
 } from "./worker-pool";
+export {
+  DEFAULT_TILE_OVERLAP,
+  DEFAULT_TILE_SIZE,
+  computeShardRanges,
+  mergeImageTilesRgba,
+  runTiledRgba,
+  splitImageTilesRgba,
+  type ImageTile,
+  type ProcessedImageTile,
+  type ShardRange,
+  type TileProcessResult,
+  type TileProgress,
+  type TileSplitOptions,
+  type TiledRgbaResult,
+  type TiledRunOptions,
+} from "./tile-pool";
 export {
   ALL_WGSL_SHADERS,
   WGSL_BILINEAR_RESIZE,

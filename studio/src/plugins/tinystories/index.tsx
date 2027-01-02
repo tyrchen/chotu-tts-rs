@@ -43,6 +43,6 @@ export const tinystoriesPlugin: ZooModelPlugin = {
     },
   ],
   trainCommand:
-    "uv run --with torch --with transformers --with numpy python3 models/tinystories/tools/convert_tinystories.py --cache-dir /tmp/tinystories --out studio/public/models/tinystories_33m_q4.tllm",
+    "curl -fsSL https://huggingface.co/mlpupil/tensa-zoo-models/resolve/main/tinystories_33m_q4.tllm -o studio/public/models/tinystories_33m_q4.tllm",
   Component: TinyStoriesWorkspace,
 };

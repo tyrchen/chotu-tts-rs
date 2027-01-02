@@ -3,6 +3,7 @@ import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { selectWasmVariant } from "../../../../crates/tensa-zoo-rt/web/index";
 import { TelemetryChip } from "../../components/TelemetryCard";
 import { usePrefs } from "../../i18n";
+import { loadStudioModelBytes } from "../../lib/modelLoader";
 import type { PluginWorkspaceProps } from "../types";
 
 interface WasmTinyClipHandle {
@@ -249,9 +250,12 @@ export function TinyClipWorkspace(_props: PluginWorkspaceProps) {
     (async () => {
       try {
         const t0 = performance.now();
-        const res = await fetch("./models/tinyclip_vit8m_q4.tclip");
-        if (!res.ok) throw new Error(`HTTP ${res.status} loading tinyclip_vit8m_q4.tclip`);
-        const bytes = new Uint8Array(await res.arrayBuffer());
+        const { bytes } = await loadStudioModelBytes("./models/tinyclip_vit8m_q4.tclip", {
+          label: "TinyCLIP ViT-8M Q4",
+          onStatus: (msg) => {
+            if (!cancelled) setStatusMsg(msg);
+          },
+        });
         if (cancelled) return;
 
         const jsUrl = new URL("./vendor/tinyclip_core.js", window.location.href).href;

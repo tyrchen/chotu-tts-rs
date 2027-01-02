@@ -14,10 +14,11 @@
 use tensa_zoo_rt::{
     BinaryReader,
     conv::{
-        Conv1dParams, ConvTranspose1dParams, conv_transpose_1d_f32_with_scratch,
-        conv1d_f32_fused_with_scratch, depthwise_conv1d_f32,
+        Conv1dParams, ConvTranspose1dParams, conv_transpose_1d_packed_weight_len,
+        conv_transpose_1d_prepacked, conv1d_packed_weight_len, conv1d_prepacked_fused,
+        depthwise_conv1d_f32, prepack_conv_transpose_1d_weight, prepack_conv1d_weight,
     },
-    quant::{dequant_row_q8, vq_encode_nearest_l2_f32},
+    quant::vq_encode_nearest_l2_f32,
     simd::{
         EpilogueAct, add_slice_f32, l2_normalize_inplace, snake_1d_inplace, sum_sq, tanh_inplace,
     },
@@ -92,70 +93,94 @@ impl SnacConfig {
     }
 }
 
-/// Dense weight storage (either FP32 or compact per-channel symmetric INT8).
-#[derive(Debug, Clone)]
-enum DenseWeight {
-    Fp32 {
-        data: Vec<f32>,
-    },
-    Q8 {
-        rows: usize,
-        cols: usize,
-        scales: Vec<f32>,
-        data: Vec<i8>,
-    },
+fn read_dense_f32_into(
+    r: &mut BinaryReader<'_>,
+    rows: usize,
+    cols: usize,
+    precision: WeightPrecision,
+    scratch: &mut Vec<f32>,
+) -> Result<(), &'static str> {
+    let numel = rows.checked_mul(cols).ok_or("snac: weight size overflow")?;
+    match precision {
+        WeightPrecision::Fp32 => {
+            let byte_len = numel
+                .checked_mul(4)
+                .ok_or("snac: weight byte size overflow")?;
+            let raw = r.take(byte_len)?;
+            let (chunks, _) = raw.as_chunks::<4>();
+            scratch.resize(numel, 0.0);
+            for (dst, chunk) in scratch.iter_mut().zip(chunks.iter()) {
+                *dst = f32::from_le_bytes(*chunk);
+            }
+            Ok(())
+        }
+        WeightPrecision::MixedI8F16 => {
+            let scales = r.vec_f32(rows)?;
+            let raw = r.take(numel)?;
+            r.align4()?;
+            scratch.resize(numel, 0.0);
+            for (row, &scale) in scales.iter().enumerate() {
+                let off = row * cols;
+                let src = &raw[off..off + cols];
+                let dst = &mut scratch[off..off + cols];
+                for (d, &b) in dst.iter_mut().zip(src.iter()) {
+                    *d = f32::from(b as i8) * scale;
+                }
+            }
+            Ok(())
+        }
+    }
 }
 
-impl DenseWeight {
-    fn read(
-        r: &mut BinaryReader<'_>,
-        rows: usize,
-        cols: usize,
-        precision: WeightPrecision,
-    ) -> Result<Self, &'static str> {
-        let numel = rows.checked_mul(cols).ok_or("snac: weight size overflow")?;
-        match precision {
-            WeightPrecision::Fp32 => {
-                let data = r.vec_f32(numel)?;
-                Ok(Self::Fp32 { data })
-            }
-            WeightPrecision::MixedI8F16 => {
-                let scales = r.vec_f32(rows)?;
-                let raw = r.take(numel)?;
-                let mut data = Vec::with_capacity(numel);
-                for &b in raw {
-                    data.push(b as i8);
-                }
-                r.align4()?;
-                Ok(Self::Q8 {
-                    rows,
-                    cols,
-                    scales,
-                    data,
-                })
-            }
-        }
-    }
+fn read_prepacked_conv1d_dense(
+    r: &mut BinaryReader<'_>,
+    out_c: usize,
+    in_c: usize,
+    k: usize,
+    precision: WeightPrecision,
+    scratch: &mut Vec<f32>,
+) -> Result<Vec<f32>, &'static str> {
+    let cols = in_c.checked_mul(k).ok_or("snac: weight size overflow")?;
+    let numel = out_c
+        .checked_mul(cols)
+        .ok_or("snac: weight size overflow")?;
+    read_dense_f32_into(r, out_c, cols, precision, scratch)?;
+    let mut packed = vec![0.0f32; conv1d_packed_weight_len(out_c, in_c, k)];
+    prepack_conv1d_weight(&scratch[..numel], out_c, in_c, k, &mut packed);
+    Ok(packed)
+}
 
-    fn dequant_into<'a>(&'a self, scratch: &'a mut Vec<f32>) -> &'a [f32] {
-        match self {
-            Self::Fp32 { data, .. } => data,
-            Self::Q8 {
-                rows,
-                cols,
-                scales,
-                data,
-            } => {
-                let numel = rows * cols;
-                scratch.resize(numel, 0.0);
-                for (row, &scale) in scales.iter().enumerate().take(*rows) {
-                    let off = row * cols;
-                    dequant_row_q8(&data[off..off + cols], scale, &mut scratch[off..off + cols]);
-                }
-                &scratch[..numel]
-            }
-        }
-    }
+fn read_prepacked_conv1d_small(
+    r: &mut BinaryReader<'_>,
+    out_c: usize,
+    in_c: usize,
+    k: usize,
+    precision: WeightPrecision,
+) -> Result<Vec<f32>, &'static str> {
+    let numel = out_c
+        .checked_mul(in_c)
+        .and_then(|v| v.checked_mul(k))
+        .ok_or("snac: weight size overflow")?;
+    let raw = read_small_vec(r, numel, precision)?;
+    let mut packed = vec![0.0f32; conv1d_packed_weight_len(out_c, in_c, k)];
+    prepack_conv1d_weight(&raw, out_c, in_c, k, &mut packed);
+    Ok(packed)
+}
+
+fn read_prepacked_conv_transpose_1d_dense(
+    r: &mut BinaryReader<'_>,
+    in_c: usize,
+    out_c: usize,
+    k: usize,
+    precision: WeightPrecision,
+    scratch: &mut Vec<f32>,
+) -> Result<Vec<f32>, &'static str> {
+    let cols = out_c.checked_mul(k).ok_or("snac: weight size overflow")?;
+    let numel = in_c.checked_mul(cols).ok_or("snac: weight size overflow")?;
+    read_dense_f32_into(r, in_c, cols, precision, scratch)?;
+    let mut packed = vec![0.0f32; conv_transpose_1d_packed_weight_len(in_c, out_c, k)];
+    prepack_conv_transpose_1d_weight(&scratch[..numel], in_c, out_c, k, &mut packed);
+    Ok(packed)
 }
 
 #[derive(Debug, Clone)]
@@ -164,7 +189,7 @@ struct ResidualUnitWeights {
     dw_w: Vec<f32>,
     dw_b: Vec<f32>,
     alpha2: Vec<f32>,
-    pw_w: DenseWeight,
+    pw_w: Vec<f32>,
     pw_b: Vec<f32>,
 }
 
@@ -175,7 +200,7 @@ struct EncoderStageWeights {
     stride: usize,
     res_units: [ResidualUnitWeights; 3],
     down_alpha: Vec<f32>,
-    down_w: DenseWeight,
+    down_w: Vec<f32>,
     down_b: Vec<f32>,
 }
 
@@ -197,12 +222,12 @@ struct DecoderStageWeights {
     out_dim: usize,
     stride: usize,
     up_alpha: Vec<f32>,
-    up_w: DenseWeight,
+    up_w: Vec<f32>,
     up_b: Vec<f32>,
     res_units: [ResidualUnitWeights; 3],
 }
 
-/// Complete parsed SNAC 24kHz model weights.
+/// Complete parsed SNAC 24kHz model weights with load-time pre-packed convolution kernels.
 #[derive(Debug, Clone)]
 pub struct SnacWeights {
     /// Parsed model configuration.
@@ -215,7 +240,7 @@ pub struct SnacWeights {
     vq_levels: [VqLevelWeights; 3],
     dec_in_dw_w: Vec<f32>,
     dec_in_dw_b: Vec<f32>,
-    dec_in_pw_w: DenseWeight,
+    dec_in_pw_w: Vec<f32>,
     dec_in_pw_b: Vec<f32>,
     dec_stages: [DecoderStageWeights; 4],
     dec_out_alpha: Vec<f32>,
@@ -242,12 +267,13 @@ fn read_residual_unit(
     r: &mut BinaryReader<'_>,
     dim: usize,
     precision: WeightPrecision,
+    dequant_buf: &mut Vec<f32>,
 ) -> Result<ResidualUnitWeights, &'static str> {
     let alpha1 = read_small_vec(r, dim, precision)?;
     let dw_w = read_small_vec(r, dim * 7, precision)?;
     let dw_b = r.vec_f32(dim)?;
     let alpha2 = read_small_vec(r, dim, precision)?;
-    let pw_w = DenseWeight::read(r, dim, dim, precision)?;
+    let pw_w = read_prepacked_conv1d_dense(r, dim, dim, 1, precision, dequant_buf)?;
     let pw_b = r.vec_f32(dim)?;
     Ok(ResidualUnitWeights {
         alpha1,
@@ -337,19 +363,28 @@ impl SnacWeights {
             precision,
         };
 
+        let mut dequant_buf = Vec::new();
+
         // 1. Encoder
-        let enc_stem_w = read_small_vec(&mut r, encoder_dim * 7, precision)?;
+        let enc_stem_w = read_prepacked_conv1d_small(&mut r, encoder_dim, 1, 7, precision)?;
         let enc_stem_b = r.vec_f32(encoder_dim)?;
 
         let mut enc_stages_vec = Vec::with_capacity(4);
         let mut dim = encoder_dim;
         for &stride in &encoder_rates {
-            let res0 = read_residual_unit(&mut r, dim, precision)?;
-            let res1 = read_residual_unit(&mut r, dim, precision)?;
-            let res2 = read_residual_unit(&mut r, dim, precision)?;
+            let res0 = read_residual_unit(&mut r, dim, precision, &mut dequant_buf)?;
+            let res1 = read_residual_unit(&mut r, dim, precision, &mut dequant_buf)?;
+            let res2 = read_residual_unit(&mut r, dim, precision, &mut dequant_buf)?;
             let down_alpha = read_small_vec(&mut r, dim, precision)?;
             let out_dim = dim * 2;
-            let down_w = DenseWeight::read(&mut r, out_dim, dim * (2 * stride), precision)?;
+            let down_w = read_prepacked_conv1d_dense(
+                &mut r,
+                out_dim,
+                dim,
+                2 * stride,
+                precision,
+                &mut dequant_buf,
+            )?;
             let down_b = r.vec_f32(out_dim)?;
             enc_stages_vec.push(EncoderStageWeights {
                 in_dim: dim,
@@ -372,9 +407,11 @@ impl SnacWeights {
         // 2. Residual Vector Quantizer (3 levels)
         let mut vq_vec = Vec::with_capacity(3);
         for &stride in &vq_strides {
-            let in_proj_w = read_small_vec(&mut r, codebook_dim * latent_dim, precision)?;
+            let in_proj_w =
+                read_prepacked_conv1d_small(&mut r, codebook_dim, latent_dim, 1, precision)?;
             let in_proj_b = r.vec_f32(codebook_dim)?;
-            let out_proj_w = read_small_vec(&mut r, latent_dim * codebook_dim, precision)?;
+            let out_proj_w =
+                read_prepacked_conv1d_small(&mut r, latent_dim, codebook_dim, 1, precision)?;
             let out_proj_b = r.vec_f32(latent_dim)?;
             let codebook = read_small_vec(&mut r, codebook_size * codebook_dim, precision)?;
 
@@ -404,7 +441,14 @@ impl SnacWeights {
         // 3. Decoder
         let dec_in_dw_w = read_small_vec(&mut r, latent_dim * 7, precision)?;
         let dec_in_dw_b = r.vec_f32(latent_dim)?;
-        let dec_in_pw_w = DenseWeight::read(&mut r, decoder_dim, latent_dim, precision)?;
+        let dec_in_pw_w = read_prepacked_conv1d_dense(
+            &mut r,
+            decoder_dim,
+            latent_dim,
+            1,
+            precision,
+            &mut dequant_buf,
+        )?;
         let dec_in_pw_b = r.vec_f32(decoder_dim)?;
 
         let mut dec_stages_vec = Vec::with_capacity(4);
@@ -412,11 +456,18 @@ impl SnacWeights {
         for &stride in &decoder_rates {
             let out_c = dec_c / 2;
             let up_alpha = read_small_vec(&mut r, dec_c, precision)?;
-            let up_w = DenseWeight::read(&mut r, dec_c, out_c * (2 * stride), precision)?;
+            let up_w = read_prepacked_conv_transpose_1d_dense(
+                &mut r,
+                dec_c,
+                out_c,
+                2 * stride,
+                precision,
+                &mut dequant_buf,
+            )?;
             let up_b = r.vec_f32(out_c)?;
-            let res0 = read_residual_unit(&mut r, out_c, precision)?;
-            let res1 = read_residual_unit(&mut r, out_c, precision)?;
-            let res2 = read_residual_unit(&mut r, out_c, precision)?;
+            let res0 = read_residual_unit(&mut r, out_c, precision, &mut dequant_buf)?;
+            let res1 = read_residual_unit(&mut r, out_c, precision, &mut dequant_buf)?;
+            let res2 = read_residual_unit(&mut r, out_c, precision, &mut dequant_buf)?;
             dec_stages_vec.push(DecoderStageWeights {
                 in_dim: dec_c,
                 out_dim: out_c,
@@ -433,7 +484,7 @@ impl SnacWeights {
             .map_err(|_| "snac: decoder stage count mismatch")?;
 
         let dec_out_alpha = read_small_vec(&mut r, dec_c, precision)?;
-        let dec_head_w = read_small_vec(&mut r, dec_c * 7, precision)?;
+        let dec_head_w = read_prepacked_conv1d_small(&mut r, 1, dec_c, 7, precision)?;
         let dec_head_b = r.vec_f32(1)?;
 
         if r.remaining() != 0 {
@@ -495,7 +546,6 @@ pub fn unpack_codes(packed: &[u32]) -> Option<[&[u32]; 3]> {
 pub struct SnacEngine {
     weights: SnacWeights,
     conv_scratch: Vec<f32>,
-    w_dequant_buf: Vec<f32>,
 }
 
 impl SnacEngine {
@@ -505,7 +555,6 @@ impl SnacEngine {
         Self {
             weights,
             conv_scratch: Vec::new(),
-            w_dequant_buf: Vec::new(),
         }
     }
 
@@ -579,7 +628,7 @@ impl SnacEngine {
             dilation: 1,
             groups: 1,
         };
-        conv1d_f32_fused_with_scratch(
+        conv1d_prepacked_fused(
             &padded,
             &self.weights.enc_stem_w,
             Some(&self.weights.enc_stem_b),
@@ -600,22 +649,16 @@ impl SnacEngine {
             };
 
             for (res_idx, &dil) in RES_DILATIONS.iter().enumerate() {
-                // Borrow stage unit without cloning dense weights via temporary move/index split
-                let mut tmp = core::mem::take(&mut res_a);
-                let mut tmp2 = core::mem::take(&mut res_b);
                 run_residual_unit_indexed(
                     &self.weights.enc_stages[stage_idx].res_units[res_idx],
                     &mut cur,
                     in_dim,
                     cur_len,
                     dil,
-                    &mut tmp,
-                    &mut tmp2,
+                    &mut res_a,
+                    &mut res_b,
                     &mut self.conv_scratch,
-                    &mut self.w_dequant_buf,
                 );
-                res_a = tmp;
-                res_b = tmp2;
             }
 
             snake_1d_inplace(
@@ -637,12 +680,9 @@ impl SnacEngine {
             };
             let next_len = down_p.out_len();
             let mut next = vec![0.0f32; out_dim * next_len];
-            let w_slice = self.weights.enc_stages[stage_idx]
-                .down_w
-                .dequant_into(&mut self.w_dequant_buf);
-            conv1d_f32_fused_with_scratch(
+            conv1d_prepacked_fused(
                 &cur,
-                w_slice,
+                &self.weights.enc_stages[stage_idx].down_w,
                 Some(&self.weights.enc_stages[stage_idx].down_b),
                 down_p,
                 EpilogueAct::None,
@@ -722,7 +762,7 @@ impl SnacEngine {
                 dilation: 1,
                 groups: 1,
             };
-            conv1d_f32_fused_with_scratch(
+            conv1d_prepacked_fused(
                 in_buf,
                 &self.weights.vq_levels[q_idx].in_proj_w,
                 Some(&self.weights.vq_levels[q_idx].in_proj_b),
@@ -768,7 +808,7 @@ impl SnacEngine {
                     dilation: 1,
                     groups: 1,
                 };
-                conv1d_f32_fused_with_scratch(
+                conv1d_prepacked_fused(
                     &z_q_embed[..cb_dim * t_i],
                     &self.weights.vq_levels[q_idx].out_proj_w,
                     Some(&self.weights.vq_levels[q_idx].out_proj_b),
@@ -833,7 +873,7 @@ impl SnacEngine {
                 dilation: 1,
                 groups: 1,
             };
-            conv1d_f32_fused_with_scratch(
+            conv1d_prepacked_fused(
                 &z_embed[..cb_dim * t_i],
                 &self.weights.vq_levels[q_idx].out_proj_w,
                 Some(&self.weights.vq_levels[q_idx].out_proj_b),
@@ -888,7 +928,7 @@ impl SnacEngine {
 
         // decoder.model.1: pointwise Conv1d(768 -> 1024, k=1)
         let mut cur = vec![0.0f32; dec_dim * t_z];
-        run_pointwise_1x1_direct(
+        run_pointwise_1x1_prepacked(
             &h_dw,
             latent_dim,
             dec_dim,
@@ -897,7 +937,6 @@ impl SnacEngine {
             &self.weights.dec_in_pw_b,
             &mut cur,
             &mut self.conv_scratch,
-            &mut self.w_dequant_buf,
         );
         drop(h_dw);
 
@@ -931,12 +970,9 @@ impl SnacEngine {
             };
             let next_len = up_p.out_len();
             let mut next = vec![0.0f32; out_dim * next_len];
-            let w_slice = self.weights.dec_stages[stage_idx]
-                .up_w
-                .dequant_into(&mut self.w_dequant_buf);
-            conv_transpose_1d_f32_with_scratch(
+            conv_transpose_1d_prepacked(
                 &cur,
-                w_slice,
+                &self.weights.dec_stages[stage_idx].up_w,
                 Some(&self.weights.dec_stages[stage_idx].up_b),
                 up_p,
                 &mut next,
@@ -955,7 +991,6 @@ impl SnacEngine {
                     &mut res_a,
                     &mut res_b,
                     &mut self.conv_scratch,
-                    &mut self.w_dequant_buf,
                 );
             }
         }
@@ -974,7 +1009,7 @@ impl SnacEngine {
             dilation: 1,
             groups: 1,
         };
-        conv1d_f32_fused_with_scratch(
+        conv1d_prepacked_fused(
             &cur,
             &self.weights.dec_head_w,
             Some(&self.weights.dec_head_b),
@@ -989,24 +1024,19 @@ impl SnacEngine {
 }
 
 #[allow(clippy::too_many_arguments)]
-fn run_pointwise_1x1_direct(
+fn run_pointwise_1x1_prepacked(
     input: &[f32],
     in_c: usize,
     out_c: usize,
     len: usize,
-    weight: &DenseWeight,
+    packed_weight: &[f32],
     bias: &[f32],
     out: &mut [f32],
     conv_scratch: &mut Vec<f32>,
-    w_dequant_buf: &mut Vec<f32>,
 ) {
     if len == 0 || in_c == 0 || out_c == 0 {
         return;
     }
-    // Dequantize per-channel INT8 weight once into reusable scratch and execute packed 4×8
-    // FP32 SIMD/Relaxed-FMA GEMM. Preserves full FP32 precision across high-dynamic-range
-    // Snake1d activations (avoiding per-token INT8 activation saturation).
-    let w_slice = weight.dequant_into(w_dequant_buf);
     let p = Conv1dParams {
         in_channels: in_c,
         out_channels: out_c,
@@ -1017,9 +1047,9 @@ fn run_pointwise_1x1_direct(
         dilation: 1,
         groups: 1,
     };
-    conv1d_f32_fused_with_scratch(
+    conv1d_prepacked_fused(
         input,
-        w_slice,
+        packed_weight,
         Some(bias),
         p,
         EpilogueAct::None,
@@ -1038,7 +1068,6 @@ fn run_residual_unit_indexed(
     buf_a: &mut Vec<f32>,
     buf_b: &mut Vec<f32>,
     conv_scratch: &mut Vec<f32>,
-    w_dequant_buf: &mut Vec<f32>,
 ) {
     let total = dim * len;
     buf_a.resize(total, 0.0);
@@ -1066,7 +1095,7 @@ fn run_residual_unit_indexed(
     );
 
     snake_1d_inplace(&mut buf_b[..total], &unit.alpha2, dim, len);
-    run_pointwise_1x1_direct(
+    run_pointwise_1x1_prepacked(
         &buf_b[..total],
         dim,
         dim,
@@ -1075,7 +1104,6 @@ fn run_residual_unit_indexed(
         &unit.pw_b,
         &mut buf_a[..total],
         conv_scratch,
-        w_dequant_buf,
     );
     add_slice_f32(&mut x[..total], &buf_a[..total]);
 }

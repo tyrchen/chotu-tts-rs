@@ -12,6 +12,7 @@ import { type PointerEvent, useCallback, useEffect, useRef, useState } from "rea
 import { selectWasmVariant } from "../../../../crates/tensa-zoo-rt/web/index";
 import { TelemetryChip } from "../../components/TelemetryCard";
 import { usePrefs } from "../../i18n";
+import { loadStudioModelBytes } from "../../lib/modelLoader";
 import type { PluginWorkspaceProps } from "../types";
 
 interface WasmRealEsrganHandle {
@@ -363,9 +364,12 @@ export function RealEsrganWorkspace(_props: PluginWorkspaceProps) {
     (async () => {
       try {
         const t0 = performance.now();
-        const res = await fetch("./models/realesrgan_general_x4v3_i8.esr");
-        if (!res.ok) throw new Error(`HTTP ${res.status} loading realesrgan_general_x4v3_i8.esr`);
-        const bytes = new Uint8Array(await res.arrayBuffer());
+        const { bytes } = await loadStudioModelBytes("./models/realesrgan_general_x4v3_i8.esr", {
+          label: "Real-ESRGAN x4v3 INT8",
+          onStatus: (msg) => {
+            if (!cancelled) setStatusMsg(msg);
+          },
+        });
         if (cancelled) return;
 
         const jsUrl = new URL("./vendor/realesrgan_core.js", window.location.href).href;

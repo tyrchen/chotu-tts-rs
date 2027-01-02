@@ -43,6 +43,6 @@ export const ppOcrv5Plugin: ZooModelPlugin = {
     },
   ],
   trainCommand:
-    "uv run python3 models/pp-ocrv5/tools/convert_ppocr.py --det-dir det --rec-dir rec --out studio/public/models/pp_ocrv5_mobile_i8.pocr --precision i8",
+    "curl -fsSL https://huggingface.co/mlpupil/tensa-zoo-models/resolve/main/pp_ocrv5_mobile_i8.pocr -o studio/public/models/pp_ocrv5_mobile_i8.pocr",
   Component: PpOcrv5Workspace,
 };

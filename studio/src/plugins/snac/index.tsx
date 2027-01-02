@@ -43,6 +43,6 @@ export const snacPlugin: ZooModelPlugin = {
     },
   ],
   trainCommand:
-    "uv run --with torch --with numpy python3 models/snac/tools/convert_snac.py --model-dir /tmp/snac --out studio/public/models/snac_24khz_i8.snac --download",
+    "curl -fsSL https://huggingface.co/mlpupil/tensa-zoo-models/resolve/main/snac_24khz_i8.snac -o studio/public/models/snac_24khz_i8.snac",
   Component: SnacWorkspace,
 };

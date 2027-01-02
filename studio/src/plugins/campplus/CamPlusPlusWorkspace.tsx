@@ -15,6 +15,7 @@ import { selectWasmVariant } from "../../../../crates/tensa-zoo-rt/web/index";
 import { TelemetryChip, WaveformCanvas } from "../../components/TelemetryCard";
 import { usePrefs } from "../../i18n";
 import { concatFloat32, decodeAudioBlobTo16k, resampleTo16k } from "../../lib/audio";
+import { loadStudioModelBytes } from "../../lib/modelLoader";
 import type { PluginWorkspaceProps } from "../types";
 
 interface WasmCamPlusPlusHandle {
@@ -375,9 +376,12 @@ export function CamPlusPlusWorkspace(_props: PluginWorkspaceProps) {
         );
         const mod = (await import(/* @vite-ignore */ jsUrl)) as WasmCamPlusPlusModule;
         await mod.default({ module_or_path: wasmUrl });
-        const res = await fetch("./models/campplus_voxceleb_i8.camp");
-        if (!res.ok) throw new Error(`HTTP ${res.status} loading campplus_voxceleb_i8.camp`);
-        const bytes = new Uint8Array(await res.arrayBuffer());
+        const { bytes } = await loadStudioModelBytes("./models/campplus_voxceleb_i8.camp", {
+          label: "CAM++ INT8",
+          onStatus: (msg) => {
+            if (!cancelled) setStatusMsg(msg);
+          },
+        });
         if (cancelled) return;
 
         const handle = new mod.WasmCamPlusPlus(bytes);

@@ -18,6 +18,7 @@ import {
   resampleTo16k,
   trimSilence,
 } from "../../lib/audio";
+import { loadStudioModelBytes } from "../../lib/modelLoader";
 import type { PluginWorkspaceProps } from "../types";
 
 interface AsrModelPreset {
@@ -93,6 +94,7 @@ export function TinyAsrWorkspace(_props: PluginWorkspaceProps) {
 
   const workerRef = useRef<Worker | null>(null);
   const reqIdRef = useRef(0);
+  const loadGenRef = useRef(0);
   const pendingRef = useRef(
     new Map<number, { resolve: (v: Record<string, unknown>) => void; reject: (e: Error) => void }>(),
   );
@@ -141,26 +143,32 @@ export function TinyAsrWorkspace(_props: PluginWorkspaceProps) {
 
   const loadPreset = useCallback(
     async (preset: AsrModelPreset) => {
+      const gen = ++loadGenRef.current;
       setActivePresetId(preset.id);
       setModelStatus("loading");
       setModelInfoText(`Fetching ${preset.sizeLabel}...`);
       try {
-        const resp = await fetch(preset.url);
-        if (!resp.ok) {
-          setModelStatus("missing");
-          setModelInfoText(
-            t({
-              en: `Weight file ${preset.url} is not hosted on this static site. Drop any local .tzf / .tzf.gz file below to run offline.`,
-              zh: `当前静态站点未内置 ${preset.sizeLabel} 权重文件，可直接将本地 .tzf / .tzf.gz 权重拖入下方立即离线识别。`,
-            }),
-          );
-          return;
-        }
-        const buf = await resp.arrayBuffer();
+        const { bytes } = await loadStudioModelBytes(preset.url, {
+          label: `TinyASR (${preset.id})`,
+          onStatus: (msg) => {
+            if (gen === loadGenRef.current) setModelInfoText(msg);
+          },
+        });
+        if (gen !== loadGenRef.current) return;
+        const buf =
+          bytes.byteOffset === 0 && bytes.byteLength === bytes.buffer.byteLength
+            ? (bytes.buffer as ArrayBuffer)
+            : bytes.slice().buffer;
         await loadModelBuffer(buf, preset.id);
       } catch (err) {
+        if (gen !== loadGenRef.current) return;
         setModelStatus("error");
-        setModelInfoText(String(err instanceof Error ? err.message : err));
+        setModelInfoText(
+          `${String(err instanceof Error ? err.message : err)} — ${t({
+            en: "Drop any local .tzf / .tzf.gz file below to run offline.",
+            zh: "可将本地 .tzf / .tzf.gz 权重拖入下方立即离线识别。",
+          })}`,
+        );
       }
     },
     [loadModelBuffer, t],
@@ -199,6 +207,7 @@ export function TinyAsrWorkspace(_props: PluginWorkspaceProps) {
     })();
 
     return () => {
+      loadGenRef.current += 1;
       mediaStreamRef.current?.getTracks().forEach((tr) => tr.stop());
       void recCtxRef.current?.close();
       worker.terminate();

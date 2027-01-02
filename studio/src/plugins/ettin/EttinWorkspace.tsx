@@ -3,6 +3,7 @@ import { useCallback, useEffect, useRef, useState } from "react";
 import { selectWasmVariant } from "../../../../crates/tensa-zoo-rt/web/index";
 import { TelemetryChip } from "../../components/TelemetryCard";
 import { usePrefs } from "../../i18n";
+import { loadStudioModelBytes } from "../../lib/modelLoader";
 import type { PluginWorkspaceProps } from "../types";
 
 interface WasmEttinHandle {
@@ -111,11 +112,12 @@ export function EttinWorkspace(_props: PluginWorkspaceProps) {
         );
         const mod = (await import(/* @vite-ignore */ jsUrl)) as WasmEttinModule;
         await mod.default({ module_or_path: wasmUrl });
-        const res = await fetch("./models/ettin_encoder_17m_q4.ettin");
-        if (!res.ok) {
-          throw new Error(`HTTP ${res.status} loading ettin_encoder_17m_q4.ettin`);
-        }
-        const bytes = new Uint8Array(await res.arrayBuffer());
+        const { bytes } = await loadStudioModelBytes("./models/ettin_encoder_17m_q4.ettin", {
+          label: "Ettin-17M Q4",
+          onStatus: (msg) => {
+            if (!cancelled) setStatusMsg(msg);
+          },
+        });
         if (cancelled) return;
         const handle = new mod.WasmEttin(bytes);
         modRef.current = mod;

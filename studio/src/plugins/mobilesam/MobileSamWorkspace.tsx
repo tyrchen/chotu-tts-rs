@@ -14,6 +14,7 @@ import { type MouseEvent, useCallback, useEffect, useRef, useState } from "react
 import { selectWasmVariant } from "../../../../crates/tensa-zoo-rt/web/index";
 import { TelemetryChip } from "../../components/TelemetryCard";
 import { usePrefs } from "../../i18n";
+import { loadStudioModelBytes } from "../../lib/modelLoader";
 import type { PluginWorkspaceProps } from "../types";
 
 interface WasmMobileSamHandle {
@@ -276,9 +277,12 @@ export function MobileSamWorkspace(_props: PluginWorkspaceProps) {
     (async () => {
       try {
         const t0 = performance.now();
-        const res = await fetch("./models/mobilesam_q4.msam");
-        if (!res.ok) throw new Error(`HTTP ${res.status} loading mobilesam_q4.msam`);
-        const bytes = new Uint8Array(await res.arrayBuffer());
+        const { bytes } = await loadStudioModelBytes("./models/mobilesam_q4.msam", {
+          label: "MobileSAM Q4",
+          onStatus: (msg) => {
+            if (!cancelled) setStatusMsg(msg);
+          },
+        });
         if (cancelled) return;
 
         const jsUrl = new URL("./vendor/mobilesam_core.js", window.location.href).href;
