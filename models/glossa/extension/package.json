@@ -1,0 +1,20 @@
+{
+  "name": "glossa-chrome-extension",
+  "version": "0.1.0",
+  "private": true,
+  "description": "Zero-backend Manifest V3 Chrome Extension for offline EN→ZH bilingual web-page translation powered by Glossa V5 WebAssembly SIMD128",
+  "type": "module",
+  "scripts": {
+    "build": "bun run build.ts",
+    "typecheck": "tsc --noEmit",
+    "test": "bun test"
+  },
+  "dependencies": {
+    "tensa-zoo-rt-web": "file:../../../crates/tensa-zoo-rt/web"
+  },
+  "devDependencies": {
+    "@types/bun": "^1.2.0",
+    "happy-dom": "^21.0.4",
+    "typescript": "^5.8.0"
+  }
+}
