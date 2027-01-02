@@ -13,6 +13,7 @@ import { minilmRerankerPlugin } from "./minilm-reranker";
 import { mobilesamPlugin } from "./mobilesam";
 import { modnetPlugin } from "./modnet";
 import { moonshineTinyPlugin } from "./moonshine-tiny";
+import { openmedPiiPlugin } from "./openmed-pii";
 import { openWakeWordPlugin } from "./openwakeword";
 import { opusMtPlugin } from "./opus-mt";
 import { ppOcrv5Plugin } from "./pp-ocrv5";
@@ -50,6 +51,7 @@ export const ZOO_PLUGINS: readonly ZooModelPlugin[] = [
   snacPlugin,
   bgeZhPlugin,
   minilmRerankerPlugin,
+  openmedPiiPlugin,
   ettinPlugin,
   smollm2Plugin,
   glossaPlugin,

@@ -176,3 +176,10 @@ Third-Party & Upstream Acknowledgments:
     - models/moonshine-tiny provides a clean-room pure-Rust 3-layer Conv1d + GroupNorm
       raw-waveform frontend, 6+6 interleaved partial-RoPE Transformer encoder-decoder with
       SwiGLU FFN and KV-cache, and pure-TS `.mshn` (Q4 Group-32 + FP16 Conv) weight converter.
+
+28. OpenMed-PII ClinicalE5-Small-33M Pretrained Weights
+    - Project: OpenMed/OpenMed-PII-ClinicalE5-Small-33M-v1 (https://huggingface.co/OpenMed/OpenMed-PII-ClinicalE5-Small-33M-v1)
+    - License: Apache License 2.0 (http://www.apache.org/licenses/LICENSE-2.0)
+    - models/openmed-pii provides a clean-room pure-Rust 12-layer BERT 54-class PII token
+      classification and privacy redaction engine with offset-preserving WordPiece tokenization
+      and pure-TS `.pii` (`PII1` v1, Group-64 Q4 / INT8) weight converter.

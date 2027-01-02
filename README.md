@@ -24,6 +24,7 @@ All 27 models run 100% locally in pure Rust + WebAssembly (`+simd128` & `+relaxe
 | **`snac`** | 0.98 kbps Multi-Scale Neural Audio Codec (24 kHz) | **`18.84 MiB`** (`.snac` INT8) | `62 KB` / `~27 KB` | **`3.7× RT`** enc / **`2.0× RT`** dec | [`models/snac/`](./models/snac/) |
 | **`bge-zh`** | Chinese Text Embeddings (`512-d`, BGE-Small) | **`12.8 MiB`** (`.bge` Q4) | `84 KB` / `~35 KB` | **`37 ms`** / query (`34 ms` JSC) | [`models/bge-zh/`](./models/bge-zh/) |
 | **`minilm-reranker`** | Cross-Encoder Search Reranker (MiniLM-L6) | **`12.32 MiB`** (`.rerank` Q4) | `85 KB` / `~35 KB` | **`39 ms`** / pair (`38 ms` JSC) | [`models/minilm-reranker/`](./models/minilm-reranker/) |
+| **`openmed-pii`** | 54-Class PII Privacy Redaction & NER (OpenMed-PII 33M) | **`17.68 MiB`** (`.pii` Q4) | `135 KB` / `~55 KB` | **`~38 ms`** / note (12L BERT) | [`models/openmed-pii/`](./models/openmed-pii/) |
 | **`ettin`** | ModernBERT 17M Fill-Mask & Embeddings | **`11.46 MiB`** (`.ettin` Q4) | `119 KB` / `~49 KB` | **`5.1 ms`** / sentence | [`models/ettin/`](./models/ettin/) |
 | **`smollm2`** | Instruction-Following Chat LLM (SmolLM2-135M, 30L Llama GQA) | **`69.27 MiB`** (`.sllm` Q4) | `126 KB` / `~53 KB` | **`72–77 tok/s`** KV-cache | [`models/smollm2/`](./models/smollm2/) |
 | **`glossa`** | Offline Technical EN → ZH Translator (52.6M Pointer-SSRU + Pass-1 Glossary) | **`32.60 MiB`** (`.glm` Q4_Mixed) | `256 KB` / `~106 KB` | **`3.1–4.7×`** multi-worker | [`models/glossa/`](./models/glossa/) |
