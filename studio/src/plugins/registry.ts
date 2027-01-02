@@ -22,6 +22,7 @@ import { rtmposePlugin } from "./rtmpose";
 import { sileroVadPlugin } from "./silero-vad";
 import { smartTurnPlugin } from "./smart-turn";
 import { smollm2Plugin } from "./smollm2";
+import { smolvlmPlugin } from "./smolvlm";
 import { snacPlugin } from "./snac";
 import { tinyAsrPlugin } from "./tinyasr";
 import { tinyclipPlugin } from "./tinyclip";
@@ -54,6 +55,7 @@ export const ZOO_PLUGINS: readonly ZooModelPlugin[] = [
   openmedPiiPlugin,
   ettinPlugin,
   smollm2Plugin,
+  smolvlmPlugin,
   glossaPlugin,
   opusMtPlugin,
   tinystoriesPlugin,

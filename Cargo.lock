@@ -222,6 +222,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "smolvlm-core"
+version = "0.5.0"
+dependencies = [
+ "tensa-zoo-rt",
+ "wasm-bindgen",
+]
+
+[[package]]
 name = "snac-core"
 version = "0.5.0"
 dependencies = [

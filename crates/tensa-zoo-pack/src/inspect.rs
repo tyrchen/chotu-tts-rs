@@ -696,6 +696,70 @@ pub fn inspect_bytes(bytes: &[u8]) -> Result<CheckpointInfo, PackError> {
                 fields,
             })
         }
+        b"SVLM" => {
+            let version = u32::from(r.u16()?);
+            let prec = match r.u16()? {
+                3 => "Q4Group64",
+                other => {
+                    return Err(PackError::Format(format!(
+                        "svlm: unknown precision {other}"
+                    )));
+                }
+            };
+            let image_size = r.u16()?;
+            let patch_size = r.u16()?;
+            let vision_hidden = r.u16()?;
+            let vision_layers = r.u16()?;
+            let vision_heads = r.u16()?;
+            let vision_inter = r.u16()?;
+            let scale_factor = r.u16()?;
+            let vision_ln_eps = r.f32()?;
+            let vocab_size = r.u32()?;
+            let max_pos = r.u16()?;
+            let text_hidden = r.u16()?;
+            let text_layers = r.u16()?;
+            let text_heads = r.u16()?;
+            let text_kv_heads = r.u16()?;
+            let text_inter = r.u16()?;
+            let bos_token_id = r.u32()?;
+            let eos_token_id = r.u32()?;
+            let eot_token_id = r.u32()?;
+            let im_end_token_id = r.u32()?;
+            let image_token_id = r.u32()?;
+            let fake_image_token_id = r.u32()?;
+            let global_img_token_id = r.u32()?;
+            let rope_theta = r.f32()?;
+            let rms_norm_eps = r.f32()?;
+            fields.insert("image_size".into(), image_size.to_string());
+            fields.insert("patch_size".into(), patch_size.to_string());
+            fields.insert(
+                "vision".into(),
+                format!("d={vision_hidden} L={vision_layers} H={vision_heads} mlp={vision_inter} sf={scale_factor} eps={vision_ln_eps:e}"),
+            );
+            fields.insert("vocab_size".into(), vocab_size.to_string());
+            fields.insert("max_pos".into(), max_pos.to_string());
+            fields.insert(
+                "text".into(),
+                format!("d={text_hidden} L={text_layers} H={text_heads}/{text_kv_heads} mlp={text_inter}"),
+            );
+            fields.insert(
+                "special_tokens".into(),
+                format!(
+                    "bos={bos_token_id} eos={eos_token_id} eot={eot_token_id} im_end={im_end_token_id} img={image_token_id} fake={fake_image_token_id} global={global_img_token_id}"
+                ),
+            );
+            fields.insert("rope_theta".into(), format!("{rope_theta}"));
+            fields.insert("rms_norm_eps".into(), format!("{rms_norm_eps:e}"));
+            Ok(CheckpointInfo {
+                format: "SVLM".into(),
+                model: "smolvlm".into(),
+                version,
+                precision: prec.into(),
+                byte_len: bytes.len(),
+                sha256,
+                fields,
+            })
+        }
         b"MSHN" => {
             let version = u32::from(r.u16()?);
             let prec = match r.u16()? {
@@ -1578,6 +1642,37 @@ mod tests {
         assert_eq!(
             info.fields.get("num_kv_heads").map(String::as_str),
             Some("3")
+        );
+
+        // SVLM header
+        let mut svlm = Vec::new();
+        svlm.extend_from_slice(b"SVLM");
+        svlm.extend_from_slice(&1u16.to_le_bytes());
+        svlm.extend_from_slice(&3u16.to_le_bytes());
+        for v in [512u16, 16, 768, 12, 12, 3072, 4] {
+            svlm.extend_from_slice(&v.to_le_bytes());
+        }
+        svlm.extend_from_slice(&1e-6f32.to_le_bytes());
+        svlm.extend_from_slice(&49280u32.to_le_bytes());
+        for v in [8192u16, 576, 30, 9, 3, 1536] {
+            svlm.extend_from_slice(&v.to_le_bytes());
+        }
+        for v in [1u32, 49279, 0, 2, 49190, 49189, 49152] {
+            svlm.extend_from_slice(&v.to_le_bytes());
+        }
+        svlm.extend_from_slice(&100_000.0f32.to_le_bytes());
+        svlm.extend_from_slice(&1e-5f32.to_le_bytes());
+        let info = inspect_bytes(&svlm)?;
+        assert_eq!(info.format, "SVLM");
+        assert_eq!(info.model, "smolvlm");
+        assert_eq!(info.precision, "Q4Group64");
+        assert_eq!(
+            info.fields.get("image_size").map(String::as_str),
+            Some("512")
+        );
+        assert_eq!(
+            info.fields.get("vocab_size").map(String::as_str),
+            Some("49280")
         );
 
         // OMT1 header

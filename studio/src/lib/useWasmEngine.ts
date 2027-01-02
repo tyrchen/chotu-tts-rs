@@ -1,8 +1,17 @@
 /** Universal React hook & loader for Tensa-Zoo WebAssembly engines and model checkpoints. */
 
 import { useCallback, useEffect, useRef, useState, type RefObject } from "react";
-import { selectWasmVariant } from "../../../crates/tensa-zoo-rt/web/index";
-import { loadStudioModelBytes, type ModelFetchResult } from "./modelLoader";
+import {
+  loadChunkedWasmModel,
+  selectWasmVariant,
+  type ChunkedWasmLoader,
+} from "../../../crates/tensa-zoo-rt/web/index";
+import {
+  formatFetchProgress,
+  loadStudioModelBytes,
+  type ModelFetchProgress,
+  type ModelFetchResult,
+} from "./modelLoader";
 
 export type WasmEngineStatus = "loading" | "ready" | "error";
 
@@ -52,6 +61,13 @@ export interface UseWasmEngineOptions<TModule extends WasmModuleBase, TEngine ex
   tierLabels?: WasmTierLabels;
   /** Construct the WASM engine handle from the loaded module and model bytes. */
   createEngine: (mod: TModule, bytes: Uint8Array) => TEngine;
+  /**
+   * Optional chunked streaming loader factory (e.g. `WasmSmolVlmLoader`) to stream large
+   * checkpoints in 4 MiB chunks with zero single-call peak memory spikes.
+   */
+  createLoader?: (mod: TModule, totalBytes: number) => ChunkedWasmLoader<TEngine> | null | undefined;
+  /** Optional download progress callback (for rendering a live progress bar). */
+  onProgress?: (progress: ModelFetchProgress) => void;
   /** Optional extractor for capabilities JSON string or parsed object. */
   getCapabilities?: (mod: TModule, engine: TEngine) => string | WasmCapabilitiesInfo | null | undefined;
   /** Optional custom ready status formatter. */
@@ -195,19 +211,65 @@ export function useWasmEngine<TModule extends WasmModuleBase, TEngine extends Wa
         const mod = await loadWasmModule<TModule>(jsFile, wasmFile, relaxedWasmFile, cacheModule);
         if (isStale()) return;
 
-        const { bytes, source } = await loadStudioModelBytes(modelFile, {
-          label,
-          onStatus: (msg) => {
-            if (!isStale()) setStatusMsg(msg);
-          },
-        });
-        if (isStale()) return;
+        let engine: TEngine;
+        let bytes: Uint8Array = new Uint8Array(0);
+        let source: ModelFetchResult["source"] = "local";
 
-        engineRef.current?.free();
-        const engine = callbacksRef.current.createEngine(mod, bytes);
-        if (isStale()) {
-          engine.free();
-          return;
+        const reportProgress = (p: ModelFetchProgress) => {
+          if (isStale()) return;
+          callbacksRef.current.onProgress?.(p);
+          const prefix = label ? `Loading ${label}` : "Downloading weights";
+          setStatusMsg(`${prefix} · ${formatFetchProgress(p)}`);
+        };
+
+        const loaderFactory = callbacksRef.current.createLoader;
+        if (loaderFactory) {
+          let lastReport = 0;
+          const streamed = await loadChunkedWasmModel<TEngine>({
+            modelUrl: modelFile,
+            createLoader: (totalBytes) => {
+              const loader = loaderFactory(mod, totalBytes);
+              if (!loader) {
+                throw new Error("Chunked WASM loader unavailable");
+              }
+              return loader;
+            },
+            onProgress: (p) => {
+              if (isStale()) return;
+              callbacksRef.current.onProgress?.(p);
+              const now = performance.now();
+              if (
+                p.source !== "remote" ||
+                now - lastReport >= 120 ||
+                (p.total !== null && p.loaded >= p.total)
+              ) {
+                lastReport = now;
+                const prefix = label ? `Loading ${label}` : "Downloading weights";
+                setStatusMsg(`${prefix} · ${formatFetchProgress(p)}`);
+              }
+            },
+          });
+          if (isStale()) {
+            streamed.handle.free();
+            return;
+          }
+          engineRef.current?.free();
+          engine = streamed.handle;
+          source = streamed.source === "memory" ? "local" : streamed.source;
+        } else {
+          const loaded = await loadStudioModelBytes(modelFile, {
+            label,
+            onProgress: reportProgress,
+          });
+          if (isStale()) return;
+          bytes = loaded.bytes;
+          source = loaded.source;
+          engineRef.current?.free();
+          engine = callbacksRef.current.createEngine(mod, bytes);
+          if (isStale()) {
+            engine.free();
+            return;
+          }
         }
 
         modRef.current = mod;

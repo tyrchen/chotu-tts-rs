@@ -41,6 +41,7 @@ studio/public/models/*.rpose
 studio/public/models/*.svad
 studio/public/models/*.sturn
 studio/public/models/*.sllm
+studio/public/models/*.svlm
 studio/public/models/*.snac
 studio/public/models/*.tclip
 studio/public/models/*.tllm

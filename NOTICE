@@ -183,3 +183,11 @@ Third-Party & Upstream Acknowledgments:
     - models/openmed-pii provides a clean-room pure-Rust 12-layer BERT 54-class PII token
       classification and privacy redaction engine with offset-preserving WordPiece tokenization
       and pure-TS `.pii` (`PII1` v1, Group-64 Q4 / INT8) weight converter.
+
+29. SmolVLM-256M-Instruct Pretrained Weights
+    - Project: HuggingFaceTB/SmolVLM-256M-Instruct (https://huggingface.co/HuggingFaceTB/SmolVLM-256M-Instruct)
+    - License: Apache License 2.0 (http://www.apache.org/licenses/LICENSE-2.0)
+    - models/smolvlm provides a clean-room pure-Rust Idefics3 multimodal VQA engine
+      (12-layer SigLIP-512 ViT + 4x4 Pixel-Shuffle connector + 30-layer Llama-GQA decoder
+      with Group-64 Q4 4-row packed SDOT and chunked WASM streaming loader) and pure-TS
+      `.svlm` (`SVLM` v1, Group-64 Q4) weight converter.
