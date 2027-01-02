@@ -1,6 +1,5 @@
 import { Languages } from "lucide-react";
-import type { ZooModelPlugin } from "../types";
-import { OpusMtWorkspace } from "./OpusMtWorkspace";
+import { lazyWorkspace, type ZooModelPlugin } from "../types";
 
 export const opusMtPlugin: ZooModelPlugin = {
   id: "opus-mt",
@@ -44,5 +43,5 @@ export const opusMtPlugin: ZooModelPlugin = {
   ],
   trainCommand:
     "curl -fsSL https://huggingface.co/mlpupil/tensa-zoo-models/resolve/main/opus_mt_en_zh_q4.omt -o studio/public/models/opus_mt_en_zh_q4.omt",
-  Component: OpusMtWorkspace,
+  Component: lazyWorkspace(() => import("./OpusMtWorkspace"), "OpusMtWorkspace"),
 };

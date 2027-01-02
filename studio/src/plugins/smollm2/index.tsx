@@ -1,6 +1,5 @@
 import { MessageSquareText } from "lucide-react";
-import type { ZooModelPlugin } from "../types";
-import { SmolLm2Workspace } from "./SmolLm2Workspace";
+import { lazyWorkspace, type ZooModelPlugin } from "../types";
 
 export const smollm2Plugin: ZooModelPlugin = {
   id: "smollm2",
@@ -44,5 +43,5 @@ export const smollm2Plugin: ZooModelPlugin = {
   ],
   trainCommand:
     "curl -fsSL https://huggingface.co/mlpupil/tensa-zoo-models/resolve/main/smollm2_135m_instruct_q4.sllm -o studio/public/models/smollm2_135m_instruct_q4.sllm",
-  Component: SmolLm2Workspace,
+  Component: lazyWorkspace(() => import("./SmolLm2Workspace"), "SmolLm2Workspace"),
 };
