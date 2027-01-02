@@ -133,7 +133,7 @@ export class Glossa {
         modelBytes: options.glxBytes,
         modelUrl: options.glxUrl,
         assetBaseUrl: options.assetBaseUrl,
-        defaultModelFile: "glossa_en2zh_v5_5.glx",
+        defaultModelFile: "glossa_en2zh_v5_6.glx",
       }),
       options.vocabJson !== undefined
         ? Promise.resolve(options.vocabJson)

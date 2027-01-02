@@ -257,8 +257,8 @@ export function GlossaWorkspace(_props: PluginWorkspaceProps) {
               if (!cancelled) setStatusMsg(msg);
             },
           }),
-          loadStudioModelBytes("./models/glossa_en2zh_v5_5.glx", {
-            label: "Glossa V5.5 Lexicon (.glx)",
+          loadStudioModelBytes("./models/glossa_en2zh_v5_6.glx", {
+            label: "Glossa V5.6 Lexicon (.glx)",
           }),
           loadStudioModelBytes("./models/glossa_vocab_32k.json", {
             label: "Glossa 32K Vocab",

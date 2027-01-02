@@ -15,7 +15,7 @@ cargo build --release -p glossa-cli
 
 ## Model Auto-Discovery
 
-`glossa` automatically searches for `glossa_en2zh_v5_q4_mixed.glm`, `glossa_en2zh_v5_5.glx` (or `glossa_en2zh_v5_6.glx`), and `glossa_vocab_32k.json` in:
+`glossa` automatically searches for `glossa_en2zh_v5_q4_mixed.glm`, `glossa_en2zh_v5_6.glx` (or `glossa_en2zh_v5_5.glx`), and `glossa_vocab_32k.json` in:
 
 1. Explicit `--model`, `--lexicon`, `--vocab` flags
 2. `$GLOSSA_MODEL_DIR`

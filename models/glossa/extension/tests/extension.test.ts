@@ -72,7 +72,7 @@ describe("Manifest V3 validation", () => {
 
   it("aligns HF weight URLs with glossa-web golden artifacts", () => {
     expect(MODEL_URLS.glm).toBe(`${HF_MODELS_BASE}/glossa_en2zh_v5_q4_mixed.glm`);
-    expect(MODEL_URLS.glx).toBe(`${HF_MODELS_BASE}/glossa_en2zh_v5_5.glx`);
+    expect(MODEL_URLS.glx).toBe(`${HF_MODELS_BASE}/glossa_en2zh_v5_6.glx`);
     expect(MODEL_URLS.vocab).toBe(`${HF_MODELS_BASE}/glossa_vocab_32k.json`);
   });
 });

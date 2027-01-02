@@ -177,7 +177,7 @@ pack-lexicon:
 HF_MODELS_BASE ?= https://huggingface.co/mlpupil/tensa-zoo-models/resolve/main
 ALL_HF_MODEL_FILES := \
 	bge_small_zh_v15_q4.bge campplus_voxceleb_i8.camp ced_tiny_q4.ced chronos_bolt_tiny_q4.cbolt \
-	depth_anything_v2_small_q4.dpt ettin_encoder_17m_q4.ettin glossa_en2zh_v5_5.glx \
+	depth_anything_v2_small_q4.dpt ettin_encoder_17m_q4.ettin glossa_en2zh_v5_6.glx \
 	glossa_en2zh_v5_q4_mixed.glm glossa_vocab_32k.json gtcrn_fp16.gtcrn minilm_l6_reranker_q4.rerank \
 	mobilesam_q4.msam modnet_i8.mnet openwakeword_v01_i8.oww opus_mt_en_zh_q4.omt \
 	pp_ocrv5_mobile_i8.pocr realesrgan_general_x4v3_i8.esr rtmpose_t_i8.rpose \

@@ -14,9 +14,9 @@ use crate::glx::parse_domain_mask;
 /// Default `.glm` weights filename.
 pub const DEFAULT_MODEL_FILE: &str = "glossa_en2zh_v5_q4_mixed.glm";
 /// Default `.glx` lexicon filename.
-pub const DEFAULT_LEXICON_FILE: &str = "glossa_en2zh_v5_5.glx";
-/// Alternate `.glx` v5.6 lexicon filename checked if v5.5 is absent.
-pub const ALT_LEXICON_FILE: &str = "glossa_en2zh_v5_6.glx";
+pub const DEFAULT_LEXICON_FILE: &str = "glossa_en2zh_v5_6.glx";
+/// Alternate `.glx` v5.5 lexicon filename checked if v5.6 is absent.
+pub const ALT_LEXICON_FILE: &str = "glossa_en2zh_v5_5.glx";
 /// Default Unigram vocabulary filename.
 pub const DEFAULT_VOCAB_FILE: &str = "glossa_vocab_32k.json";
 
