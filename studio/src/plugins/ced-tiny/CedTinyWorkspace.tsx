@@ -14,6 +14,7 @@ import { selectWasmVariant } from "../../../../crates/tensa-zoo-rt/web/index";
 import { TelemetryChip, WaveformCanvas } from "../../components/TelemetryCard";
 import { usePrefs } from "../../i18n";
 import { computeRms, decodeAudioBlobTo16k, resampleTo16k } from "../../lib/audio";
+import { loadStudioModelBytes } from "../../lib/modelLoader";
 import type { PluginWorkspaceProps } from "../types";
 
 interface AudioEventPrediction {
@@ -270,9 +271,12 @@ export function CedTinyWorkspace(_props: PluginWorkspaceProps) {
         );
         const mod = (await import(/* @vite-ignore */ jsUrl)) as WasmCedTinyModule;
         await mod.default({ module_or_path: wasmUrl });
-        const res = await fetch("./models/ced_tiny_q4.ced");
-        if (!res.ok) throw new Error(`HTTP ${res.status} loading ced_tiny_q4.ced`);
-        const bytes = new Uint8Array(await res.arrayBuffer());
+        const { bytes } = await loadStudioModelBytes("./models/ced_tiny_q4.ced", {
+          label: "CED-Tiny Q4",
+          onStatus: (msg) => {
+            if (!cancelled) setStatusMsg(msg);
+          },
+        });
         if (cancelled) return;
 
         const handle = new mod.WasmCedTiny(bytes);

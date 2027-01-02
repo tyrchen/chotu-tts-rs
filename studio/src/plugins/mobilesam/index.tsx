@@ -43,6 +43,6 @@ export const mobilesamPlugin: ZooModelPlugin = {
     },
   ],
   trainCommand:
-    "uv run --with numpy --with safetensors models/mobilesam/tools/convert_mobilesam.py model.safetensors studio/public/models/mobilesam_q4.msam --input-size 448 --linear q4 --conv i8",
+    "curl -fsSL https://huggingface.co/mlpupil/tensa-zoo-models/resolve/main/mobilesam_q4.msam -o studio/public/models/mobilesam_q4.msam",
   Component: MobileSamWorkspace,
 };

@@ -13,6 +13,7 @@ import { useCallback, useEffect, useRef, useState } from "react";
 import { selectWasmVariant } from "../../../../crates/tensa-zoo-rt/web/index";
 import { TelemetryChip } from "../../components/TelemetryCard";
 import { usePrefs } from "../../i18n";
+import { loadStudioModelBytes } from "../../lib/modelLoader";
 import type { PluginWorkspaceProps } from "../types";
 
 interface WasmMiniLmRerankerHandle {
@@ -123,11 +124,12 @@ export function MiniLmRerankerWorkspace(_props: PluginWorkspaceProps) {
         );
         const mod = (await import(/* @vite-ignore */ jsUrl)) as WasmMiniLmModule;
         await mod.default({ module_or_path: wasmUrl });
-        const res = await fetch("./models/minilm_l6_reranker_q4.rerank");
-        if (!res.ok) {
-          throw new Error(`HTTP ${res.status} loading minilm_l6_reranker_q4.rerank`);
-        }
-        const bytes = new Uint8Array(await res.arrayBuffer());
+        const { bytes } = await loadStudioModelBytes("./models/minilm_l6_reranker_q4.rerank", {
+          label: "MiniLM-L6 Reranker Q4",
+          onStatus: (msg) => {
+            if (!cancelled) setStatusMsg(msg);
+          },
+        });
         if (cancelled) return;
         const handle = new mod.WasmMiniLmReranker(bytes);
         modRef.current = mod;

@@ -3,6 +3,7 @@ import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { selectWasmVariant } from "../../../../crates/tensa-zoo-rt/web/index";
 import { TelemetryChip } from "../../components/TelemetryCard";
 import { usePrefs } from "../../i18n";
+import { loadStudioModelBytes } from "../../lib/modelLoader";
 import type { PluginWorkspaceProps } from "../types";
 
 interface WasmRtmPoseHandle {
@@ -146,9 +147,12 @@ export function RtmPoseWorkspace(_props: PluginWorkspaceProps) {
     (async () => {
       try {
         const t0 = performance.now();
-        const res = await fetch("./models/rtmpose_t_i8.rpose");
-        if (!res.ok) throw new Error(`HTTP ${res.status} loading rtmpose_t_i8.rpose`);
-        const bytes = new Uint8Array(await res.arrayBuffer());
+        const { bytes } = await loadStudioModelBytes("./models/rtmpose_t_i8.rpose", {
+          label: "RTMPose-Tiny INT8",
+          onStatus: (msg) => {
+            if (!cancelled) setStatusMsg(msg);
+          },
+        });
         if (cancelled) return;
 
         const jsUrl = new URL("./vendor/rtmpose_core.js", window.location.href).href;

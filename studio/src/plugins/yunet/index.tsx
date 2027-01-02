@@ -38,6 +38,6 @@ export const yunetPlugin: ZooModelPlugin = {
     },
   ],
   trainCommand:
-    "uv run --with onnx --with numpy python3 models/yunet/tools/convert_yunet.py --onnx face_detection_yunet_2023mar.onnx --out studio/public/models/yunet_2023mar_fp16.ynet",
+    "curl -fsSL https://huggingface.co/mlpupil/tensa-zoo-models/resolve/main/yunet_2023mar_fp16.ynet -o studio/public/models/yunet_2023mar_fp16.ynet",
   Component: YuNetWorkspace,
 };
