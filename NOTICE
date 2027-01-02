@@ -147,3 +147,17 @@ Third-Party & Upstream Acknowledgments:
     - models/openwakeword provides a clean-room pure-Rust streaming 32-band Mel frontend,
       20-layer Conv2d Google Speech Embedding backbone, multi-wake-word MLP classifier engine
       (`hey_jarvis`, `alexa`, `hey_mycroft`), and compact `.oww` (INT8/FP16/FP32) converter.
+
+24. SmolLM2-135M-Instruct Pretrained Weights
+    - Project: HuggingFaceTB/SmolLM2-135M-Instruct (https://huggingface.co/HuggingFaceTB/SmolLM2-135M-Instruct)
+    - License: Apache License 2.0 (http://www.apache.org/licenses/LICENSE-2.0)
+    - models/smollm2 provides a clean-room pure-Rust 30-layer Llama GQA causal instruction
+      LLM engine (RoPE, RMSNorm, SwiGLU, persistent KV-cache, ChatML ByteBPE) and pure-TS
+      `.sllm` (Group-64 Q4) weight converter.
+
+25. OPUS-MT EN→ZH Pretrained Weights
+    - Project: Helsinki-NLP/opus-mt-en-zh (https://huggingface.co/Helsinki-NLP/opus-mt-en-zh)
+    - License: Apache License 2.0 (http://www.apache.org/licenses/LICENSE-2.0)
+    - models/opus-mt provides a clean-room pure-Rust 6+6 Post-LN MarianMT encoder-decoder
+      translator with embedded Viterbi Unigram SentencePiece tokenizer, precomputed cross-KV
+      cache, greedy/beam search, and pure-TS `.omt` (Group-64 Q4) weight converter.

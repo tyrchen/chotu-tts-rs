@@ -6,9 +6,9 @@
 
 ---
 
-## Models in the Zoo (23 Cross-Modality Edge Models)
+## Models in the Zoo (25 Cross-Modality Edge Models)
 
-All 23 models run 100% locally in pure Rust + WebAssembly (`+simd128` & `+relaxed-simd` dual-binary auto-selection) on top of [`tensa-cpu-kernels`](https://github.com/tyrchen/tensa) with `#![forbid(unsafe_code)]`, zero runtime crates, and zero Python.
+All 25 models run 100% locally in pure Rust + WebAssembly (`+simd128` & `+relaxed-simd` dual-binary auto-selection) on top of [`tensa-cpu-kernels`](https://github.com/tyrchen/tensa) with `#![forbid(unsafe_code)]`, zero runtime crates, and zero Python.
 
 | Model | Domain / Task | Compact Weights | WASM Engine (raw / gz) | Browser Speed (V8 `relaxed-simd`) | Directory |
 | :--- | :--- | :---: | :---: | :---: | :--- |
@@ -24,6 +24,8 @@ All 23 models run 100% locally in pure Rust + WebAssembly (`+simd128` & `+relaxe
 | **`bge-zh`** | Chinese Text Embeddings (`512-d`, BGE-Small) | **`12.8 MiB`** (`.bge` Q4) | `84 KB` / `~35 KB` | **`37 ms`** / query (`34 ms` JSC) | [`models/bge-zh/`](./models/bge-zh/) |
 | **`minilm-reranker`** | Cross-Encoder Search Reranker (MiniLM-L6) | **`12.32 MiB`** (`.rerank` Q4) | `85 KB` / `~35 KB` | **`39 ms`** / pair (`38 ms` JSC) | [`models/minilm-reranker/`](./models/minilm-reranker/) |
 | **`ettin`** | ModernBERT 17M Fill-Mask & Embeddings | **`11.46 MiB`** (`.ettin` Q4) | `119 KB` / `~49 KB` | **`5.1 ms`** / sentence | [`models/ettin/`](./models/ettin/) |
+| **`smollm2`** | Instruction-Following Chat LLM (SmolLM2-135M, 30L Llama GQA) | **`69.27 MiB`** (`.sllm` Q4) | `126 KB` / `~53 KB` | **`72–77 tok/s`** KV-cache | [`models/smollm2/`](./models/smollm2/) |
+| **`opus-mt`** | Offline English → Chinese Translator (MarianMT 6+6) | **`41.41 MiB`** (`.omt` Q4) | `110 KB` / `~47 KB` | **`22–50 ms`** / sentence | [`models/opus-mt/`](./models/opus-mt/) |
 | **`tinystories`** | Autoregressive Causal LLM (GPT-Neo 33M) | **`38.03 MiB`** (`.tllm` Q4) | `105 KB` / `~45 KB` | **`130–139 tok/s`** KV-cache | [`models/tinystories/`](./models/tinystories/) |
 | **`tinyclip`** | Vision-Language Zero-Shot Retrieval (ViT-8M) | **`16.20 MiB`** (`.tclip` Q4) | `131 KB` / `~56 KB` | **`81 ms`** img / **`1.8 ms`** txt | [`models/tinyclip/`](./models/tinyclip/) |
 | **`chronos-bolt`** | Zero-Shot Probabilistic Time-Series Forecast | **`5.88 MiB`** (`.cbolt` Q4) | `81 KB` / `~32 KB` | **`~2.2 ms`** / forecast | [`models/chronos-bolt/`](./models/chronos-bolt/) |

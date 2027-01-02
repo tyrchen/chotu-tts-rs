@@ -154,6 +154,27 @@ interface WasmTinyStoriesModule {
   };
 }
 
+interface WasmSmolLm2Handle {
+  readonly vocab_size: number;
+  readonly max_pos: number;
+  readonly bos_token_id: number;
+  readonly eos_token_id: number;
+  readonly cached_len: number;
+  reset(): void;
+  chat_start(system: string, user: string): Uint32Array;
+  generate_next_token(temp: number, topK: number, topP: number, u01: number): number;
+  decode_ids(ids: Uint32Array): string;
+  free(): void;
+}
+
+interface WasmSmolLm2Module {
+  default: (input?: unknown) => Promise<unknown>;
+  WasmSmolLm2: {
+    new (bytes: Uint8Array): WasmSmolLm2Handle;
+    capabilities_json(): string;
+  };
+}
+
 interface WasmChotuHandle {
   reset(): void;
   step(win: Uint32Array, voiceVec: Float32Array, commit: number): Float32Array;
@@ -461,7 +482,7 @@ export function VoiceAgentWorkspace(_props: PluginWorkspaceProps) {
   const [wakeWordNames, setWakeWordNames] = useState<string[]>([...DEFAULT_WAKE_WORDS]);
   const [injectNoise, setInjectNoise] = useState(true);
   const [denoiseEnabled, setDenoiseEnabled] = useState(true);
-  const [useFullLlm, setUseFullLlm] = useState(false); // Default Lite <10 MB; one-click toggle to 38 MB TinyStories Q4
+  const [llmMode, setLlmMode] = useState<"lite" | "tinystories" | "smollm2">("lite"); // Lite <10 MB, TinyStories-33M Q4 (38 MB), or SmolLM2-135M-Instruct Q4 (69 MB)
   const [useTinyAsr, setUseTinyAsr] = useState(false); // Opt-in 18.5 MB TinyASR or instant demo/prompt
   const [voiceId, setVoiceId] = useState("af_heart");
 
@@ -508,6 +529,7 @@ export function VoiceAgentWorkspace(_props: PluginWorkspaceProps) {
   const turnRef = useRef<WasmSmartTurnHandle | null>(null);
   const asrRef = useRef<WasmTinyAsrHandle | null>(null);
   const llmRef = useRef<WasmTinyStoriesHandle | null>(null);
+  const smollm2Ref = useRef<WasmSmolLm2Handle | null>(null);
   const chotuRef = useRef<WasmChotuHandle | null>(null);
   const g2pRef = useRef<BilingualG2PInstance | null>(null);
   const voiceCacheRef = useRef<Map<string, Float32Array>>(new Map());
@@ -840,6 +862,37 @@ export function VoiceAgentWorkspace(_props: PluginWorkspaceProps) {
     }
   }, [setStage]);
 
+  const ensureSmolLm2Loaded = useCallback(async (): Promise<WasmSmolLm2Handle | null> => {
+    if (smollm2Ref.current) return smollm2Ref.current;
+    setStage(6, { state: "loading", detail: "Fetching SmolLM2-135M (69 MB)..." });
+    try {
+      const jsUrl = new URL("./vendor/smollm2_core.js", window.location.href).href;
+      const { target: wasmUrl } = selectWasmVariant(
+        new URL("./vendor/smollm2_core_bg.wasm", window.location.href).href,
+        new URL("./vendor/smollm2_core_relaxed_bg.wasm", window.location.href).href,
+      );
+      const mod = (await import(/* @vite-ignore */ jsUrl)) as WasmSmolLm2Module;
+      await mod.default({ module_or_path: wasmUrl });
+      const { bytes } = await fetchModelBytes(
+        "smollm2_135m_instruct_q4.sllm",
+        (loaded, total) =>
+          setDownloadProgress({ file: "smollm2_135m_instruct_q4.sllm", loaded, total }),
+      );
+      const handle = new mod.WasmSmolLm2(bytes);
+      smollm2Ref.current = handle;
+      setDownloadProgress(null);
+      setStage(6, { state: "ready", detail: "Ready · SmolLM2 69 MB Q4" });
+      return handle;
+    } catch (err) {
+      setDownloadProgress(null);
+      setStage(6, {
+        state: "standby",
+        detail: err instanceof Error ? "Lite Fallback" : "Lite Fallback",
+      });
+      return null;
+    }
+  }, [setStage]);
+
   useEffect(() => {
     let cancelled = false;
     mountedRef.current = true;
@@ -864,6 +917,8 @@ export function VoiceAgentWorkspace(_props: PluginWorkspaceProps) {
       asrRef.current = null;
       llmRef.current?.free();
       llmRef.current = null;
+      smollm2Ref.current?.free();
+      smollm2Ref.current = null;
       chotuRef.current?.free();
       chotuRef.current = null;
     };
@@ -880,15 +935,27 @@ export function VoiceAgentWorkspace(_props: PluginWorkspaceProps) {
     }
   }, [ensureTinyAsrLoaded, setStage, useTinyAsr]);
 
-  const handleToggleFullLlm = useCallback(async () => {
-    const next = !useFullLlm;
-    setUseFullLlm(next);
-    if (next && !llmRef.current) {
-      await ensureTinyStoriesLoaded();
-    } else if (!next) {
-      setStage(6, { state: "standby", detail: "Lite Mode (<10 MB)" });
-    }
-  }, [ensureTinyStoriesLoaded, setStage, useFullLlm]);
+  const handleSelectLlmMode = useCallback(
+    async (next: "lite" | "tinystories" | "smollm2") => {
+      setLlmMode(next);
+      if (next === "tinystories") {
+        if (!llmRef.current) {
+          await ensureTinyStoriesLoaded();
+        } else {
+          setStage(6, { state: "ready", detail: "Ready · TinyStories 38 MB" });
+        }
+      } else if (next === "smollm2") {
+        if (!smollm2Ref.current) {
+          await ensureSmolLm2Loaded();
+        } else {
+          setStage(6, { state: "ready", detail: "Ready · SmolLM2 69 MB Q4" });
+        }
+      } else {
+        setStage(6, { state: "standby", detail: "Lite Mode (<10 MB)" });
+      }
+    },
+    [ensureSmolLm2Loaded, ensureTinyStoriesLoaded, setStage],
+  );
 
   // -------------------------------------------------------------------------
   // Stage 6 (LLM) + Stage 7 (Chotu-TTS) Runner
@@ -911,7 +978,12 @@ export function VoiceAgentWorkspace(_props: PluginWorkspaceProps) {
           id: assistantMsgId,
           role: "assistant",
           text: "",
-          sourceBadge: useFullLlm && turnLang === "en" ? "TinyStories-33M Q4" : "On-Device Lite",
+          sourceBadge:
+            llmMode === "smollm2"
+              ? "SmolLM2-135M Q4"
+              : llmMode === "tinystories" && turnLang === "en"
+                ? "TinyStories-33M Q4"
+                : "On-Device Lite",
           lang: turnLang,
         },
       ]);
@@ -922,7 +994,50 @@ export function VoiceAgentWorkspace(_props: PluginWorkspaceProps) {
       let replyText = "";
       let generatedTokens = 0;
 
-      if (useFullLlm && turnLang === "en") {
+      if (llmMode === "smollm2") {
+        const smol = await ensureSmolLm2Loaded();
+        if (smol) {
+          abortLlmRef.current = false;
+          smol.chat_start(
+            "You are a concise, helpful offline voice assistant. Reply in 1-2 short clear sentences.",
+            userText,
+          );
+          const eosId = smol.eos_token_id;
+          const genIds: number[] = [];
+          const maxTokens = 64;
+
+          await new Promise<void>((r) => setTimeout(r, 0));
+          const tDec0 = performance.now();
+          for (let step = 0; step < maxTokens; step++) {
+            if (abortLlmRef.current || smol.cached_len >= smol.max_pos) break;
+            const nextId = smol.generate_next_token(0.35, 40, 0.9, Math.random());
+            if (nextId === eosId || nextId === 0) break;
+            genIds.push(nextId);
+            generatedTokens = genIds.length;
+
+            const decoded = smol.decode_ids(Uint32Array.from(genIds));
+            const elapsed = Math.max(0.5, performance.now() - tDec0);
+            const tps = (genIds.length * 1000) / elapsed;
+            replyText = decoded.replace(/\s+/g, " ").trim();
+            setLlmTps(`${tps.toFixed(1)} tok/s`);
+            setLlmTokenCount(generatedTokens);
+            setMessages((prev) =>
+              prev.map((m) => (m.id === assistantMsgId ? { ...m, text: replyText } : m)),
+            );
+            if (step % 2 === 1) {
+              await new Promise<void>((r) => setTimeout(r, 0));
+            }
+          }
+          const llmMs = performance.now() - tLlm0;
+          const finalTps = generatedTokens > 0 ? (generatedTokens * 1000) / Math.max(1, llmMs) : 0;
+          setLlmTps(`${finalTps.toFixed(1)} tok/s`);
+          setStage(6, {
+            state: "done",
+            latencyMs: llmMs,
+            detail: `SmolLM2 · ${generatedTokens} tok · ${finalTps.toFixed(1)} tok/s`,
+          });
+        }
+      } else if (llmMode === "tinystories" && turnLang === "en") {
         const llm = await ensureTinyStoriesLoaded();
         if (llm) {
           abortLlmRef.current = false;
@@ -1066,7 +1181,15 @@ export function VoiceAgentWorkspace(_props: PluginWorkspaceProps) {
         setE2eMs(performance.now() - pipelineStartMs);
       }
     },
-    [ensureTinyStoriesLoaded, loadVoiceEmbedding, playPcm, setStage, useFullLlm, voiceId],
+    [
+      ensureSmolLm2Loaded,
+      ensureTinyStoriesLoaded,
+      llmMode,
+      loadVoiceEmbedding,
+      playPcm,
+      setStage,
+      voiceId,
+    ],
   );
 
   // -------------------------------------------------------------------------
@@ -1577,6 +1700,7 @@ export function VoiceAgentWorkspace(_props: PluginWorkspaceProps) {
     vadRef.current?.reset();
     gtcrnRef.current?.reset();
     llmRef.current?.reset();
+    smollm2Ref.current?.reset();
     setWakeProb(0);
     setWakeTriggered(false);
     setVadProb(0);
@@ -1670,8 +1794,8 @@ export function VoiceAgentWorkspace(_props: PluginWorkspaceProps) {
               </h2>
               <p className="text-xs text-ink-muted">
                 {t({
-                  en: "Wake Word → Silero VAD → GTCRN Denoise → Smart Turn → TinyASR → TinyStories-33M Q4 → Chotu-TTS",
-                  zh: "唤醒词 → Silero VAD → GTCRN 降噪 → Smart Turn 话轮 → TinyASR 识别 → TinyStories-33M → Chotu-TTS 语音合成",
+                  en: "Wake Word → Silero VAD → GTCRN Denoise → Smart Turn → TinyASR → Local LLM (Lite / TinyStories / SmolLM2) → Chotu-TTS",
+                  zh: "唤醒词 → Silero VAD → GTCRN 降噪 → Smart Turn 话轮 → TinyASR 识别 → 本地大模型（Lite / TinyStories / SmolLM2）→ Chotu-TTS 语音合成",
                 })}
               </p>
             </div>
@@ -1821,19 +1945,29 @@ export function VoiceAgentWorkspace(_props: PluginWorkspaceProps) {
             TinyASR (18.5 MB): {useTinyAsr ? "ON" : "OFF"}
           </button>
 
-          <button
-            type="button"
-            onClick={() => void handleToggleFullLlm()}
-            className={`rounded-lg border px-2.5 py-1 font-medium transition ${
-              useFullLlm
-                ? "border-metal-brand/40 bg-metal-brand/10 text-metal-brand"
-                : "border-hairline bg-surface-soft text-ink-muted hover:text-ink"
-            }`}
-          >
-            {useFullLlm
-              ? t({ en: "LLM: TinyStories-33M Q4 (38 MB)", zh: "大模型：TinyStories-33M Q4 (38 MB)" })
-              : t({ en: "LLM: Instant Lite (<10 MB Total)", zh: "大模型：轻量即时回复（<10 MB）" })}
-          </button>
+          <div className="inline-flex items-center gap-1 rounded-lg border border-hairline bg-surface-soft p-0.5">
+            <span className="px-1.5 text-[11px] text-ink-faint">LLM:</span>
+            {(
+              [
+                { id: "lite", label: { en: "Lite (<10 MB)", zh: "轻量" } },
+                { id: "tinystories", label: { en: "TinyStories 33M", zh: "TinyStories 33M" } },
+                { id: "smollm2", label: { en: "SmolLM2 135M", zh: "SmolLM2 135M" } },
+              ] as const
+            ).map((opt) => (
+              <button
+                key={opt.id}
+                type="button"
+                onClick={() => void handleSelectLlmMode(opt.id)}
+                className={`rounded-md px-2 py-0.5 text-[11px] font-medium transition ${
+                  llmMode === opt.id
+                    ? "bg-accent text-white"
+                    : "text-ink-muted hover:text-ink"
+                }`}
+              >
+                {t(opt.label)}
+              </button>
+            ))}
+          </div>
 
           <div className="ml-auto flex items-center gap-1.5">
             <span className="text-ink-faint">{t({ en: "Voice:", zh: "音色：" })}</span>
@@ -2028,7 +2162,13 @@ export function VoiceAgentWorkspace(_props: PluginWorkspaceProps) {
               {llmTps}
             </div>
             <div className="mt-1 text-[10px] text-ink-muted">
-              {llmTokenCount > 0 ? `${llmTokenCount} tokens` : useFullLlm ? "TinyStories 33M Q4" : "Lite Mode"}
+              {llmTokenCount > 0
+                ? `${llmTokenCount} tokens`
+                : llmMode === "smollm2"
+                  ? "SmolLM2 135M Q4"
+                  : llmMode === "tinystories"
+                    ? "TinyStories 33M Q4"
+                    : "Lite Mode"}
             </div>
             <div className="mt-1 truncate font-mono text-[10px] text-ink-faint">
               {stages[6]?.detail}

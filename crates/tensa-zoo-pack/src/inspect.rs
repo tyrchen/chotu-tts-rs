@@ -1,4 +1,4 @@
-//! Binary checkpoint inspector for all 22 Tensa-Zoo model formats and manifest verifier for
+//! Binary checkpoint inspector for all 25 Tensa-Zoo model formats and manifest verifier for
 //! `mlpupil/tensa-zoo-models` `manifest.json`.
 
 use std::collections::BTreeMap;
@@ -95,7 +95,7 @@ impl ManifestReport {
     }
 }
 
-/// Inspects a Tensa-Zoo binary checkpoint buffer by its magic header across all 22 supported
+/// Inspects a Tensa-Zoo binary checkpoint buffer by its magic header across all 25 supported
 /// model formats (plus RFC 1952 gzipped `.tzf.gz` archives).
 pub fn inspect_bytes(bytes: &[u8]) -> Result<CheckpointInfo, PackError> {
     if bytes.len() < 4 {
@@ -603,6 +603,100 @@ pub fn inspect_bytes(bytes: &[u8]) -> Result<CheckpointInfo, PackError> {
             Ok(CheckpointInfo {
                 format: "TLLM".into(),
                 model: "tinystories".into(),
+                version,
+                precision: prec.into(),
+                byte_len: bytes.len(),
+                sha256,
+                fields,
+            })
+        }
+        b"SLLM" => {
+            let version = u32::from(r.u16()?);
+            let prec = match r.u16()? {
+                2 => "INT8",
+                3 => "Q4Group64",
+                other => {
+                    return Err(PackError::Format(format!(
+                        "sllm: unknown precision {other}"
+                    )));
+                }
+            };
+            let vocab_size = r.u32()?;
+            let max_pos = r.u16()?;
+            let hidden = r.u16()?;
+            let num_layers = r.u16()?;
+            let num_heads = r.u16()?;
+            let num_kv_heads = r.u16()?;
+            let intermediate = r.u16()?;
+            let bos_token_id = r.u32()?;
+            let eos_token_id = r.u32()?;
+            let eot_token_id = r.u32()?;
+            let rope_theta = r.f32()?;
+            let rms_norm_eps = r.f32()?;
+            fields.insert("vocab_size".into(), vocab_size.to_string());
+            fields.insert("max_pos".into(), max_pos.to_string());
+            fields.insert("hidden".into(), hidden.to_string());
+            fields.insert("num_layers".into(), num_layers.to_string());
+            fields.insert("num_heads".into(), num_heads.to_string());
+            fields.insert("num_kv_heads".into(), num_kv_heads.to_string());
+            fields.insert("intermediate".into(), intermediate.to_string());
+            fields.insert(
+                "special_tokens".into(),
+                format!("bos={bos_token_id} eos={eos_token_id} eot={eot_token_id}"),
+            );
+            fields.insert("rope_theta".into(), format!("{rope_theta}"));
+            fields.insert("rms_norm_eps".into(), format!("{rms_norm_eps:e}"));
+            Ok(CheckpointInfo {
+                format: "SLLM".into(),
+                model: "smollm2".into(),
+                version,
+                precision: prec.into(),
+                byte_len: bytes.len(),
+                sha256,
+                fields,
+            })
+        }
+        b"OMT1" => {
+            let version = u32::from(r.u16()?);
+            let prec = match r.u16()? {
+                2 => "INT8",
+                3 => "Q4Group64",
+                other => {
+                    return Err(PackError::Format(format!(
+                        "omt1: unknown precision {other}"
+                    )));
+                }
+            };
+            let vocab_size = r.u32()?;
+            let max_pos = r.u16()?;
+            let d_model = r.u16()?;
+            let enc_layers = r.u16()?;
+            let dec_layers = r.u16()?;
+            let num_heads = r.u16()?;
+            let ffn_dim = r.u16()?;
+            let eos_token_id = r.u32()?;
+            let unk_token_id = r.u32()?;
+            let pad_token_id = r.u32()?;
+            let dec_start_id = r.u32()?;
+            let flags = r.u16()?;
+            let _reserved = r.u16()?;
+            let ln_eps = r.f32()?;
+            fields.insert("vocab_size".into(), vocab_size.to_string());
+            fields.insert("max_pos".into(), max_pos.to_string());
+            fields.insert("d_model".into(), d_model.to_string());
+            fields.insert("enc_layers".into(), enc_layers.to_string());
+            fields.insert("dec_layers".into(), dec_layers.to_string());
+            fields.insert("num_heads".into(), num_heads.to_string());
+            fields.insert("ffn_dim".into(), ffn_dim.to_string());
+            fields.insert(
+                "special_tokens".into(),
+                format!("eos={eos_token_id} unk={unk_token_id} pad={pad_token_id} dec_start={dec_start_id}"),
+            );
+            fields.insert("flags".into(), format!("0x{flags:04x}"));
+            fields.insert("ln_eps".into(), format!("{ln_eps:e}"));
+            Ok(CheckpointInfo {
+                format: "OMT1".into(),
+                model: "opus-mt".into(),
                 version,
                 precision: prec.into(),
                 byte_len: bytes.len(),
@@ -1249,6 +1343,48 @@ mod tests {
         assert_eq!(info.format, "TLLM");
         assert_eq!(info.model, "tinystories");
         assert_eq!(info.fields.get("hidden").map(String::as_str), Some("768"));
+
+        // SLLM header
+        let mut sllm = Vec::new();
+        sllm.extend_from_slice(b"SLLM");
+        sllm.extend_from_slice(&1u16.to_le_bytes());
+        sllm.extend_from_slice(&3u16.to_le_bytes());
+        sllm.extend_from_slice(&49152u32.to_le_bytes());
+        for v in [8192u16, 576, 30, 9, 3, 1536] {
+            sllm.extend_from_slice(&v.to_le_bytes());
+        }
+        for v in [1u32, 2, 0] {
+            sllm.extend_from_slice(&v.to_le_bytes());
+        }
+        sllm.extend_from_slice(&100_000.0f32.to_le_bytes());
+        sllm.extend_from_slice(&1e-5f32.to_le_bytes());
+        let info = inspect_bytes(&sllm)?;
+        assert_eq!(info.format, "SLLM");
+        assert_eq!(info.model, "smollm2");
+        assert_eq!(
+            info.fields.get("num_kv_heads").map(String::as_str),
+            Some("3")
+        );
+
+        // OMT1 header
+        let mut omt1 = Vec::new();
+        omt1.extend_from_slice(b"OMT1");
+        omt1.extend_from_slice(&1u16.to_le_bytes());
+        omt1.extend_from_slice(&3u16.to_le_bytes());
+        omt1.extend_from_slice(&65001u32.to_le_bytes());
+        for v in [512u16, 512, 6, 6, 8, 2048] {
+            omt1.extend_from_slice(&v.to_le_bytes());
+        }
+        for v in [0u32, 1, 65000, 65000] {
+            omt1.extend_from_slice(&v.to_le_bytes());
+        }
+        omt1.extend_from_slice(&3u16.to_le_bytes());
+        omt1.extend_from_slice(&0u16.to_le_bytes());
+        omt1.extend_from_slice(&1e-5f32.to_le_bytes());
+        let info = inspect_bytes(&omt1)?;
+        assert_eq!(info.format, "OMT1");
+        assert_eq!(info.model, "opus-mt");
+        assert_eq!(info.fields.get("d_model").map(String::as_str), Some("512"));
 
         // Minimal GZIP envelope with FNAME
         let mut gz = vec![0x1f, 0x8b, 0x08, 0x08, 0, 0, 0, 0, 0, 0xff];

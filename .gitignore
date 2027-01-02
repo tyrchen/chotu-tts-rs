@@ -27,11 +27,13 @@ studio/public/models/*.rerank
 studio/public/models/*.msam
 studio/public/models/*.mnet
 studio/public/models/*.oww
+studio/public/models/*.omt
 studio/public/models/*.pocr
 studio/public/models/*.esr
 studio/public/models/*.rpose
 studio/public/models/*.svad
 studio/public/models/*.sturn
+studio/public/models/*.sllm
 studio/public/models/*.snac
 studio/public/models/*.tclip
 studio/public/models/*.tllm

@@ -4,7 +4,7 @@
 	build-tinyclip-wasm build-chronos-wasm build-mobilesam-wasm build-ppocr-wasm \
 	build-tinystories-wasm build-realesrgan-wasm build-campplus-wasm build-yunet-wasm \
 	build-rtmpose-wasm build-ced-wasm build-snac-wasm build-minilm-wasm build-ettin-wasm \
-	build-openwakeword-wasm \
+	build-openwakeword-wasm build-smollm2-wasm build-opus-mt-wasm \
 	build-all-wasm build-rt-web build-all-web build-studio studio studio-dev demo demo-tinyasr \
 	pack-lexicon fetch-weights fetch-all-weights publish-crate
 
@@ -16,7 +16,7 @@ TARGET_DIR := $(shell cargo metadata --format-version 1 --no-deps | bun -e 'cons
 ALL_MODEL_DIRS := \
 	chotu-tts tinyasr silero-vad bge-zh modnet gtcrn smart-turn yolox-nano depth-anything \
 	tinyclip chronos-bolt mobilesam pp-ocrv5 tinystories realesrgan campplus yunet \
-	rtmpose ced-tiny snac minilm-reranker ettin openwakeword
+	rtmpose ced-tiny snac minilm-reranker ettin openwakeword smollm2 opus-mt
 
 ALL_WASM_CRATES := \
 	tensa-zoo-rt chotu-tts-core tinyasr-core silero-vad-core bge-zh-core modnet-core \
@@ -24,7 +24,7 @@ ALL_WASM_CRATES := \
 	tinyclip-core chronos-bolt-core mobilesam-core pp-ocrv5-core \
 	tinystories-core realesrgan-core campplus-core yunet-core \
 	rtmpose-core ced-tiny-core snac-core minilm-reranker-core ettin-core \
-	openwakeword-core
+	openwakeword-core smollm2-core opus-mt-core
 
 define build_wasm_single
 	RUSTFLAGS="-C target-feature=+simd128 -C panic=abort -C opt-level=$(4)" \
@@ -149,13 +149,19 @@ build-ettin-wasm:
 build-openwakeword-wasm:
 	$(call build_wasm_dual,openwakeword-core,openwakeword,openwakeword_core)
 
+build-smollm2-wasm:
+	$(call build_wasm_dual,smollm2-core,smollm2,smollm2_core)
+
+build-opus-mt-wasm:
+	$(call build_wasm_dual,opus-mt-core,opus-mt,opus_mt_core)
+
 build-all-wasm: \
 	build-wasm build-asr-wasm build-vad-wasm build-bge-wasm build-modnet-wasm \
 	build-gtcrn-wasm build-smart-turn-wasm build-yolox-wasm build-depth-wasm \
 	build-tinyclip-wasm build-chronos-wasm build-mobilesam-wasm build-ppocr-wasm \
 	build-tinystories-wasm build-realesrgan-wasm build-campplus-wasm build-yunet-wasm \
 	build-rtmpose-wasm build-ced-wasm build-snac-wasm build-minilm-wasm build-ettin-wasm \
-	build-openwakeword-wasm
+	build-openwakeword-wasm build-smollm2-wasm build-opus-mt-wasm
 
 build-rt-web:
 	cd crates/tensa-zoo-rt/web && bun install
@@ -211,12 +217,14 @@ ALL_HF_MODEL_FILES := \
 	mobilesam_q4.msam \
 	modnet_i8.mnet \
 	openwakeword_v01_i8.oww \
+	opus_mt_en_zh_q4.omt \
 	pp_ocrv5_mobile_i8.pocr \
 	realesrgan_general_x4v3_i8.esr \
 	rtmpose_t_i8.rpose \
 	silero_vad_v5_fp16.svad \
 	silero_vad_v5_i8.svad \
 	smart_turn_v3_q4.sturn \
+	smollm2_135m_instruct_q4.sllm \
 	snac_24khz_i8.snac \
 	tinyasr_zh_rvq3b.tzf.gz \
 	tinyasr_zh_mixed23b.tzf.gz \

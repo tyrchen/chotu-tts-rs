@@ -1,0 +1,27 @@
+[package]
+name = "opus-mt-core"
+description = "Zero-bloat, zero-libm pure-Rust wasm32+simd128 Helsinki-NLP/opus-mt-en-zh MarianMT encoder-decoder translation engine built on tensa-cpu-kernels"
+version.workspace = true
+authors.workspace = true
+edition.workspace = true
+license-file.workspace = true
+readme = "../../../README.md"
+repository.workspace = true
+homepage.workspace = true
+rust-version.workspace = true
+keywords = ["opus-mt", "marian", "translation", "wasm", "simd"]
+categories.workspace = true
+
+[lib]
+crate-type = ["cdylib", "rlib"]
+
+[features]
+default = []
+wasm = ["dep:wasm-bindgen", "tensa-zoo-rt/wasm"]
+
+[dependencies]
+tensa-zoo-rt = { path = "../../../crates/tensa-zoo-rt" }
+wasm-bindgen = { version = "0.2.130", optional = true }
+
+[lints]
+workspace = true

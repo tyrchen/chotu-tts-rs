@@ -111,6 +111,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "opus-mt-core"
+version = "0.2.0"
+dependencies = [
+ "tensa-zoo-rt",
+ "wasm-bindgen",
+]
+
+[[package]]
 name = "pp-ocrv5-core"
 version = "0.2.0"
 dependencies = [
@@ -168,6 +176,14 @@ dependencies = [
 
 [[package]]
 name = "smart-turn-core"
+version = "0.2.0"
+dependencies = [
+ "tensa-zoo-rt",
+ "wasm-bindgen",
+]
+
+[[package]]
+name = "smollm2-core"
 version = "0.2.0"
 dependencies = [
  "tensa-zoo-rt",
