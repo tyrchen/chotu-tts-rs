@@ -5,7 +5,10 @@
 
 pub mod engine;
 
-pub use engine::{DEFAULT_TILE_PAD, DEFAULT_TILE_SIZE, RealEsrganEngine, RealEsrganPrecision};
+pub use engine::{
+    DEFAULT_TILE_PAD, DEFAULT_TILE_SIZE, RealEsrganEngine, RealEsrganPrecision,
+    compute_winograd_shard_ranges, conv2d_3x3_prepacked_sharded,
+};
 
 #[cfg(feature = "wasm")]
 mod wasm_api {
@@ -73,6 +76,21 @@ mod wasm_api {
         ) -> Result<Vec<u8>, JsValue> {
             self.inner
                 .upscale_rgba_tiled(rgba, width, height, tile_size, tile_pad)
+                .map_err(tensa_zoo_rt::wasm::to_js_err)
+        }
+
+        /// Upscales an RGBA8 image using lock-free Winograd tile-range partitioning across
+        /// `num_shards` disjoint slices (bit-identical to `upscale_rgba`).
+        #[wasm_bindgen]
+        pub fn upscale_rgba_sharded(
+            &self,
+            rgba: &[u8],
+            width: usize,
+            height: usize,
+            num_shards: usize,
+        ) -> Result<Vec<u8>, JsValue> {
+            self.inner
+                .upscale_rgba_sharded(rgba, width, height, num_shards)
                 .map_err(tensa_zoo_rt::wasm::to_js_err)
         }
     }

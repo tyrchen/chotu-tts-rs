@@ -51,6 +51,7 @@ const MIME_TYPES: Record<string, string> = {
   ".snac": "application/octet-stream",
   ".rerank": "application/octet-stream",
   ".ettin": "application/octet-stream",
+  ".oww": "application/octet-stream",
   ".gz": "application/gzip",
 };
 

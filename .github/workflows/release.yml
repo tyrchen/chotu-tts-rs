@@ -4,6 +4,25 @@ on:
   push:
     tags:
       - "v*"
+  workflow_dispatch:
+    inputs:
+      package:
+        description: "Standalone npm package(s) to build and pack/publish"
+        type: choice
+        default: all-top-6
+        options:
+          - all-top-6
+          - silero-vad
+          - gtcrn
+          - openwakeword
+          - yunet
+          - bge-zh
+          - pp-ocrv5
+          - chotu-tts
+      dry_run:
+        description: "Run npm pack --dry-run only (skip npm publish)"
+        type: boolean
+        default: true
 
 permissions:
   contents: write
@@ -11,7 +30,8 @@ permissions:
 
 jobs:
   release:
-    name: Build 22 WASM Engines, Verify Crates & Publish Release
+    if: github.event_name == 'push'
+    name: Build 23 WASM Engines, Verify Crates & Publish Release
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
@@ -56,10 +76,10 @@ jobs:
           wasm-bindgen --version
           wasm-opt --version
 
-      - name: Run Rust tests & verify tensa-zoo-rt crates.io package
+      - name: Run Rust tests & verify tensa-zoo-rt + tensa-zoo-pack crates.io packages
         run: |
           cargo test --workspace
-          cargo package --locked -p tensa-zoo-rt
+          cargo package --locked -p tensa-zoo-rt -p tensa-zoo-pack
 
       - name: Build all 23 pure-Rust wasm32+simd128 (+ relaxed-simd) engines
         run: make build-all-wasm
@@ -122,3 +142,98 @@ jobs:
             models/chotu-tts/web/wasm/chotu_tts_core.js \
             --title "tensa-zoo ${GITHUB_REF_NAME}" \
             --generate-notes
+
+  publish-standalone-npm:
+    if: github.event_name == 'workflow_dispatch'
+    name: Standalone npm (${{ matrix.model }})
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - model: silero-vad
+            wasm_target: build-vad-wasm
+          - model: gtcrn
+            wasm_target: build-gtcrn-wasm
+          - model: openwakeword
+            wasm_target: build-openwakeword-wasm
+          - model: yunet
+            wasm_target: build-yunet-wasm
+          - model: bge-zh
+            wasm_target: build-bge-wasm
+          - model: pp-ocrv5
+            wasm_target: build-ppocr-wasm
+          - model: chotu-tts
+            wasm_target: build-wasm
+    steps:
+      - name: Check package filter
+        id: filter
+        run: |
+          SELECTED="${{ inputs.package }}"
+          MODEL="${{ matrix.model }}"
+          if [ "${SELECTED}" = "${MODEL}" ] || { [ "${SELECTED}" = "all-top-6" ] && [ "${MODEL}" != "chotu-tts" ]; }; then
+            echo "run=true" >> "${GITHUB_OUTPUT}"
+          else
+            echo "run=false" >> "${GITHUB_OUTPUT}"
+          fi
+
+      - uses: actions/checkout@v4
+        if: steps.filter.outputs.run == 'true'
+
+      - uses: dtolnay/rust-toolchain@stable
+        if: steps.filter.outputs.run == 'true'
+        with:
+          targets: wasm32-unknown-unknown
+
+      - uses: Swatinem/rust-cache@v2
+        if: steps.filter.outputs.run == 'true'
+
+      - uses: actions/setup-node@v4
+        if: steps.filter.outputs.run == 'true'
+        with:
+          node-version: "22"
+          registry-url: "https://registry.npmjs.org"
+
+      - uses: oven-sh/setup-bun@v2
+        if: steps.filter.outputs.run == 'true'
+
+      - name: Upgrade npm & install wasm-bindgen-cli + binaryen
+        if: steps.filter.outputs.run == 'true'
+        run: |
+          npm install -g npm@latest && npm --version
+          sudo apt-get update -qq && sudo apt-get install -y -qq binaryen jq
+          WB_VER=$(cargo metadata --format-version 1 --all-features | jq -r '.packages[] | select(.name == "wasm-bindgen") | .version')
+          if curl -fsSL "https://github.com/wasm-bindgen/wasm-bindgen/releases/download/${WB_VER}/wasm-bindgen-${WB_VER}-x86_64-unknown-linux-musl.tar.gz" | tar -xz -C /tmp; then
+            sudo mv "/tmp/wasm-bindgen-${WB_VER}-x86_64-unknown-linux-musl/wasm-bindgen" /usr/local/bin/wasm-bindgen
+          else
+            cargo install --locked wasm-bindgen-cli --version "${WB_VER}"
+          fi
+
+      - name: Build WASM engine & runtime SDK
+        if: steps.filter.outputs.run == 'true'
+        run: make build-rt-web ${{ matrix.wasm_target }}
+
+      - name: Build, test, and inspect npm tarball
+        if: steps.filter.outputs.run == 'true'
+        working-directory: models/${{ matrix.model }}/web
+        run: |
+          cp ../../../LICENSE ./LICENSE
+          cp ../../../NOTICE ./NOTICE
+          bun install --frozen-lockfile || bun install
+          bun run typecheck
+          bun test
+          bun run build
+          npm pack --dry-run
+
+      - name: Publish to npm (OIDC Trusted Publishing or NPM_TOKEN)
+        if: steps.filter.outputs.run == 'true' && inputs.dry_run == false
+        working-directory: models/${{ matrix.model }}/web
+        env:
+          NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}
+        run: |
+          if [ -n "${NODE_AUTH_TOKEN}" ]; then
+            npm publish --access public --provenance
+          else
+            unset NODE_AUTH_TOKEN
+            npm publish --access public --provenance
+          fi

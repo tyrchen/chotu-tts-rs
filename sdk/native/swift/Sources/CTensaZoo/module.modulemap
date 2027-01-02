@@ -1,0 +1,5 @@
+module CTensaZoo {
+    header "shim.h"
+    link "tensa_zoo_ffi"
+    export *
+}

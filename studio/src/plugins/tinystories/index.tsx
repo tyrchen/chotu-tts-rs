@@ -1,6 +1,5 @@
 import { BookOpen } from "lucide-react";
-import type { ZooModelPlugin } from "../types";
-import { TinyStoriesWorkspace } from "./TinyStoriesWorkspace";
+import { lazyWorkspace, type ZooModelPlugin } from "../types";
 
 export const tinystoriesPlugin: ZooModelPlugin = {
   id: "tinystories",
@@ -44,5 +43,5 @@ export const tinystoriesPlugin: ZooModelPlugin = {
   ],
   trainCommand:
     "curl -fsSL https://huggingface.co/mlpupil/tensa-zoo-models/resolve/main/tinystories_33m_q4.tllm -o studio/public/models/tinystories_33m_q4.tllm",
-  Component: TinyStoriesWorkspace,
+  Component: lazyWorkspace(() => import("./TinyStoriesWorkspace"), "TinyStoriesWorkspace"),
 };

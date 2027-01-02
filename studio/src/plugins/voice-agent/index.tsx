@@ -1,6 +1,5 @@
 import { Bot } from "lucide-react";
-import type { ZooModelPlugin } from "../types";
-import { VoiceAgentWorkspace } from "./VoiceAgentWorkspace";
+import { lazyWorkspace, type ZooModelPlugin } from "../types";
 
 export const voiceAgentPlugin: ZooModelPlugin = {
   id: "voice-agent",
@@ -94,5 +93,5 @@ export const voiceAgentPlugin: ZooModelPlugin = {
     },
   ],
   trainCommand: "make build-all-wasm && make build-studio",
-  Component: VoiceAgentWorkspace,
+  Component: lazyWorkspace(() => import("./VoiceAgentWorkspace"), "VoiceAgentWorkspace"),
 };

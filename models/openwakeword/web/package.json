@@ -36,10 +36,14 @@
     "./wasm/openwakeword_core_relaxed_bg.wasm": "./wasm/openwakeword_core_relaxed_bg.wasm"
   },
   "main": "./dist/index.js",
+  "module": "./dist/index.js",
   "types": "./dist/index.d.ts",
   "files": [
     "dist",
-    "wasm"
+    "wasm",
+    "README.md",
+    "LICENSE",
+    "NOTICE"
   ],
   "scripts": {
     "build": "bun build src/index.ts --outdir dist --target browser --format esm --external ../wasm/openwakeword_core.js && tsc --emitDeclarationOnly",

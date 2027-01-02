@@ -1,6 +1,5 @@
 import { Sparkles } from "lucide-react";
-import type { ZooModelPlugin } from "../types";
-import { RealEsrganWorkspace } from "./RealEsrganWorkspace";
+import { lazyWorkspace, type ZooModelPlugin } from "../types";
 
 export const realesrganPlugin: ZooModelPlugin = {
   id: "realesrgan",
@@ -44,5 +43,5 @@ export const realesrganPlugin: ZooModelPlugin = {
   ],
   trainCommand:
     "curl -fsSL https://huggingface.co/mlpupil/tensa-zoo-models/resolve/main/realesrgan_general_x4v3_i8.esr -o studio/public/models/realesrgan_general_x4v3_i8.esr",
-  Component: RealEsrganWorkspace,
+  Component: lazyWorkspace(() => import("./RealEsrganWorkspace"), "RealEsrganWorkspace"),
 };

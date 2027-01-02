@@ -1,4 +1,4 @@
-.PHONY: check check-chotu check-tinyasr check-vad check-train check-release pack-inspect test clippy fmt \
+.PHONY: check check-chotu check-tinyasr check-vad check-train check-native-ffi check-release pack-inspect test clippy fmt \
 	build-wasm build-asr-wasm build-vad-wasm build-bge-wasm build-modnet-wasm \
 	build-gtcrn-wasm build-smart-turn-wasm build-yolox-wasm build-depth-wasm \
 	build-tinyclip-wasm build-chronos-wasm build-mobilesam-wasm build-ppocr-wasm \
@@ -6,7 +6,7 @@
 	build-rtmpose-wasm build-ced-wasm build-snac-wasm build-minilm-wasm build-ettin-wasm \
 	build-openwakeword-wasm build-smollm2-wasm build-opus-mt-wasm \
 	build-all-wasm build-rt-web build-all-web build-studio studio studio-dev demo demo-tinyasr \
-	pack-lexicon fetch-weights fetch-all-weights publish-crate
+	pack-lexicon fetch-weights fetch-all-weights publish-crate pack-npm-dry-run
 
 WASM_BINDGEN ?= wasm-bindgen
 STUDIO_VENDOR := studio/public/vendor
@@ -64,6 +64,7 @@ fmt:
 	cargo fmt --all -- --check
 	cargo fmt --manifest-path models/chotu-tts/train/Cargo.toml -- --check
 	cargo fmt --manifest-path models/tinyasr/train/Cargo.toml -- --check
+	cargo fmt --manifest-path sdk/native/Cargo.toml -- --check
 
 clippy:
 	cargo clippy --workspace --all-targets -- -D warnings
@@ -201,6 +202,24 @@ check-train:
 	cargo clippy --manifest-path models/tinyasr/train/Cargo.toml --all-targets -- -D warnings
 	cargo test --release --manifest-path models/tinyasr/train/Cargo.toml
 
+check-native-ffi:
+	cargo clippy --manifest-path sdk/native/Cargo.toml --all-targets -- -D warnings
+	cargo test --release --manifest-path sdk/native/Cargo.toml
+	cargo build --release --manifest-path sdk/native/Cargo.toml
+	@set -e; \
+		FFI_TARGET=$$(cargo metadata --manifest-path sdk/native/Cargo.toml --format-version 1 --no-deps | bun -e 'const m = JSON.parse(await Bun.stdin.text()); console.log(m.target_directory);'); \
+		SMOKE_BIN="$$FFI_TARGET/release/c_api_smoke"; \
+		cc -std=c99 -Wall -Wextra -Werror -I sdk/native/include \
+			sdk/native/tests/c_api_smoke.c \
+			"$$FFI_TARGET/release/libtensa_zoo_ffi.a" \
+			-lpthread -ldl -lm -o "$$SMOKE_BIN"; \
+		"$$SMOKE_BIN" "$(STUDIO_MODELS)"; \
+		if command -v swiftc >/dev/null 2>&1; then \
+			swiftc -typecheck sdk/native/swift/Sources/TensaZoo/TensaZoo.swift \
+				-I sdk/native/swift/Sources/CTensaZoo -warnings-as-errors; \
+			echo "[Swift] swiftc -typecheck: PASS"; \
+		fi
+
 pack-lexicon:
 	bun models/chotu-tts/web/scripts/pack-lexicon.ts
 
@@ -261,11 +280,21 @@ check: fmt clippy build-all-web build-studio test
 
 publish-crate:
 	cargo publish -p tensa-zoo-rt
+	cargo publish -p tensa-zoo-pack
 	cargo publish -p chotu-tts-core
 
 check-release:
-	cargo package --allow-dirty -p tensa-zoo-rt
+	cargo package --allow-dirty -p tensa-zoo-rt -p tensa-zoo-pack
 	cargo test -p tensa-zoo-pack
+
+TOP_NPM_MODEL_DIRS := silero-vad gtcrn openwakeword yunet bge-zh pp-ocrv5
+
+pack-npm-dry-run: build-rt-web build-vad-wasm build-gtcrn-wasm build-openwakeword-wasm build-yunet-wasm build-bge-wasm build-ppocr-wasm
+	@set -e; for m in $(TOP_NPM_MODEL_DIRS); do \
+		echo "=== npm pack --dry-run: models/$$m/web ==="; \
+		cp LICENSE NOTICE "models/$$m/web/"; \
+		(cd "models/$$m/web" && (bun install --frozen-lockfile || bun install) && bun run typecheck && bun test && bun run build && npm pack --dry-run); \
+	done
 
 pack-inspect:
 	@if [ -z "$(FILE)" ]; then \

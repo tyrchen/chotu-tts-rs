@@ -5,13 +5,163 @@
 
 use tensa_zoo_rt::BinaryReader;
 use tensa_zoo_rt::conv::{
-    Conv2dParams, conv2d_f32, conv2d_winograd_3x3_prepacked, prepack_winograd_3x3_filter,
-    winograd_3x3_packed_filter_len,
+    Conv2dParams, conv2d_f32, conv2d_winograd_3x3_prepacked_tile_range,
+    prepack_winograd_3x3_filter, winograd_3x3_packed_filter_len,
 };
 use tensa_zoo_rt::simd::{EpilogueAct, add_slice_f32, clamp_inplace, prelu_per_channel_2d_inplace};
 use tensa_zoo_rt::vision::{
     ResizeMode, bilinear_resize_2d_f32, nearest_resize_2d_f32, pixel_shuffle_2d_f32,
 };
+
+/// Computes deterministic, load-balanced half-open `[start, end)` Winograd 2×2 tile shard
+/// ranges over `h.div_ceil(2) * w.div_ceil(2)` tiles across up to `num_shards` lanes.
+#[must_use]
+pub fn compute_winograd_shard_ranges(h: usize, w: usize, num_shards: usize) -> Vec<(usize, usize)> {
+    let total_tiles = h.div_ceil(2).saturating_mul(w.div_ceil(2));
+    if total_tiles == 0 || num_shards == 0 {
+        return Vec::new();
+    }
+    let shards = num_shards.min(total_tiles);
+    let base = total_tiles / shards;
+    let rem = total_tiles % shards;
+    let mut ranges = Vec::with_capacity(shards);
+    let mut cursor = 0usize;
+    for idx in 0..shards {
+        let len = base + usize::from(idx < rem);
+        let end = cursor + len;
+        ranges.push((cursor, end));
+        cursor = end;
+    }
+    ranges
+}
+
+/// Lock-free tile-sharded Winograd `F(2×2, 3×3)` convolution over `num_shards` disjoint 2×2
+/// tile slices using [`conv2d_winograd_3x3_prepacked_tile_range`].
+///
+/// On native targets with `num_shards > 1`, executes every shard concurrently in
+/// `std::thread::scope` with zero shared mutable state and zero `unsafe` code, scattering each
+/// shard's disjoint 2×2 output tiles into `out`. On `wasm32` (or `num_shards <= 1`), runs all
+/// shard ranges directly into `out` without allocating per-shard output buffers.
+#[allow(clippy::too_many_arguments)]
+pub fn conv2d_3x3_prepacked_sharded(
+    input: &[f32],
+    packed_filter: &[f32],
+    bias: Option<&[f32]>,
+    in_channels: usize,
+    out_channels: usize,
+    h: usize,
+    w: usize,
+    num_shards: usize,
+    act: EpilogueAct,
+    out: &mut [f32],
+    scratch: &mut Vec<f32>,
+) {
+    let ranges = compute_winograd_shard_ranges(h, w, num_shards.max(1));
+    if in_channels == 0 || out_channels == 0 || ranges.is_empty() {
+        return;
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    if ranges.len() > 1 {
+        let hw = h * w;
+        let tw = w.div_ceil(2);
+        let out_len = out_channels * hw;
+        let shard_results: Vec<(usize, usize, Option<Vec<f32>>)> = std::thread::scope(|scope| {
+            let handles: Vec<_> = ranges
+                .iter()
+                .copied()
+                .map(|(t_start, t_end)| {
+                    scope.spawn(move || {
+                        let mut local_out = vec![0.0f32; out_len];
+                        let mut local_scratch = Vec::new();
+                        conv2d_winograd_3x3_prepacked_tile_range(
+                            input,
+                            packed_filter,
+                            bias,
+                            in_channels,
+                            out_channels,
+                            h,
+                            w,
+                            t_start,
+                            t_end,
+                            act,
+                            &mut local_out,
+                            &mut local_scratch,
+                        );
+                        (t_start, t_end, local_out)
+                    })
+                })
+                .collect();
+
+            handles
+                .into_iter()
+                .zip(ranges.iter().copied())
+                .map(|(handle, (t_start, t_end))| match handle.join() {
+                    Ok((s, e, buf)) => (s, e, Some(buf)),
+                    Err(_) => (t_start, t_end, None),
+                })
+                .collect()
+        });
+
+        for (t_start, t_end, maybe_buf) in shard_results {
+            if let Some(local_out) = maybe_buf {
+                for oc in 0..out_channels {
+                    let src_c = &local_out[oc * hw..(oc + 1) * hw];
+                    let dst_c = &mut out[oc * hw..(oc + 1) * hw];
+                    for tile_idx in t_start..t_end {
+                        let ty = tile_idx / tw;
+                        let tx = tile_idx % tw;
+                        let oy = ty * 2;
+                        let ox = tx * 2;
+                        dst_c[oy * w + ox] = src_c[oy * w + ox];
+                        if ox + 1 < w {
+                            dst_c[oy * w + ox + 1] = src_c[oy * w + ox + 1];
+                        }
+                        if oy + 1 < h {
+                            dst_c[(oy + 1) * w + ox] = src_c[(oy + 1) * w + ox];
+                            if ox + 1 < w {
+                                dst_c[(oy + 1) * w + ox + 1] = src_c[(oy + 1) * w + ox + 1];
+                            }
+                        }
+                    }
+                }
+            } else {
+                conv2d_winograd_3x3_prepacked_tile_range(
+                    input,
+                    packed_filter,
+                    bias,
+                    in_channels,
+                    out_channels,
+                    h,
+                    w,
+                    t_start,
+                    t_end,
+                    act,
+                    out,
+                    scratch,
+                );
+            }
+        }
+        return;
+    }
+
+    for (t_start, t_end) in ranges {
+        conv2d_winograd_3x3_prepacked_tile_range(
+            input,
+            packed_filter,
+            bias,
+            in_channels,
+            out_channels,
+            h,
+            w,
+            t_start,
+            t_end,
+            act,
+            out,
+            scratch,
+        );
+    }
+}
 
 const MAGIC: &[u8; 4] = b"ESRG";
 const FORMAT_VERSION: u16 = 1;
@@ -68,11 +218,12 @@ impl Conv3x3Layer {
         })
     }
 
-    fn forward_into(
+    fn forward_into_sharded(
         &self,
         input: &[f32],
         h: usize,
         w: usize,
+        num_shards: usize,
         out: &mut [f32],
         scratch: &mut Vec<f32>,
     ) {
@@ -80,7 +231,7 @@ impl Conv3x3Layer {
             && w >= 4
             && let Some(packed) = &self.packed_winograd
         {
-            conv2d_winograd_3x3_prepacked(
+            conv2d_3x3_prepacked_sharded(
                 input,
                 packed,
                 Some(&self.bias),
@@ -88,6 +239,7 @@ impl Conv3x3Layer {
                 self.out_c,
                 h,
                 w,
+                num_shards,
                 EpilogueAct::None,
                 out,
                 scratch,
@@ -244,8 +396,16 @@ impl RealEsrganEngine {
     }
 
     /// Runs `SRVGGNetCompact` on one contiguous RGB CHW patch `[3, h, w]` in `[0.0, 1.0]`,
-    /// writing the clamped `[3, h * upscale, w * upscale]` result into `arena.tile_out`.
-    fn run_patch(&self, input_chw: &[f32], h: usize, w: usize, arena: &mut PingPongArena) {
+    /// writing the clamped `[3, h * upscale, w * upscale]` result into `arena.tile_out`,
+    /// partitioning Winograd `F(2×2, 3×3)` layers across `num_shards` disjoint tile slices.
+    fn run_patch_sharded(
+        &self,
+        input_chw: &[f32],
+        h: usize,
+        w: usize,
+        num_shards: usize,
+        arena: &mut PingPongArena,
+    ) {
         let hw = h * w;
         let feat_len = self.num_feat * hw;
         let last_out_c = 3 * self.upscale * self.upscale;
@@ -255,10 +415,11 @@ impl RealEsrganEngine {
         let out_rgb_len = 3 * out_h * out_w;
 
         // First conv: 3 -> num_feat + PReLU into buf_a
-        self.first_conv.forward_into(
+        self.first_conv.forward_into_sharded(
             input_chw,
             h,
             w,
+            num_shards,
             &mut arena.buf_a[..feat_len],
             &mut arena.scratch,
         );
@@ -272,10 +433,11 @@ impl RealEsrganEngine {
         // 32 middle 64->64 3x3 convs using 2-buffer ping-pong (zero allocations!)
         // Every layer automatically hits Winograd F(2x2, 3x3) when h >= 4 && w >= 4.
         for (conv, prelu) in self.body_convs.iter().zip(self.body_prelus.iter()) {
-            conv.forward_into(
+            conv.forward_into_sharded(
                 &arena.buf_a[..feat_len],
                 h,
                 w,
+                num_shards,
                 &mut arena.buf_b[..feat_len],
                 &mut arena.scratch,
             );
@@ -284,10 +446,11 @@ impl RealEsrganEngine {
         }
 
         // Final conv: num_feat -> 3 * r^2 (48 <= 64, fits directly inside buf_b!)
-        self.last_conv.forward_into(
+        self.last_conv.forward_into_sharded(
             &arena.buf_a[..feat_len],
             h,
             w,
+            num_shards,
             &mut arena.buf_b[..last_len],
             &mut arena.scratch,
         );
@@ -330,6 +493,23 @@ impl RealEsrganEngine {
         tile_size: usize,
         tile_pad: usize,
     ) -> Result<Vec<f32>, &'static str> {
+        self.upscale_chw_sharded(rgb_chw, width, height, tile_size, tile_pad, 1)
+    }
+
+    /// Upscales an RGB CHW `[3, height, width]` tensor with lock-free Winograd tile-range
+    /// sharding across `num_shards` disjoint slices (bit-identical to `num_shards == 1`).
+    pub fn upscale_chw_sharded(
+        &self,
+        rgb_chw: &[f32],
+        width: usize,
+        height: usize,
+        tile_size: usize,
+        tile_pad: usize,
+        num_shards: usize,
+    ) -> Result<Vec<f32>, &'static str> {
+        if num_shards == 0 {
+            return Err("esrg: num_shards must be positive");
+        }
         if width == 0 || height == 0 {
             return Err("esrg: width and height must be positive");
         }
@@ -359,7 +539,7 @@ impl RealEsrganEngine {
         // Fast single-tile path when tiling is disabled or image fits in one tile
         if tile_size == 0 || (width <= tile_size && height <= tile_size) {
             let mut arena = PingPongArena::new(max_c, hw, r);
-            self.run_patch(&rgb_chw[..in_len], height, width, &mut arena);
+            self.run_patch_sharded(&rgb_chw[..in_len], height, width, num_shards, &mut arena);
             return Ok(arena.tile_out);
         }
 
@@ -400,7 +580,7 @@ impl RealEsrganEngine {
                 }
 
                 // Run SRVGGNetCompact on padded tile
-                self.run_patch(&tile_in[..3 * tile_hw], th, tw, &mut arena);
+                self.run_patch_sharded(&tile_in[..3 * tile_hw], th, tw, num_shards, &mut arena);
 
                 // Scatter valid interior crop back into full_out
                 let crop_y0 = (y0 - py0) * r;
@@ -441,7 +621,27 @@ impl RealEsrganEngine {
         width: usize,
         height: usize,
     ) -> Result<Vec<u8>, &'static str> {
-        self.upscale_rgba_tiled(rgba, width, height, DEFAULT_TILE_SIZE, DEFAULT_TILE_PAD)
+        self.upscale_rgba_tiled_sharded(rgba, width, height, DEFAULT_TILE_SIZE, DEFAULT_TILE_PAD, 1)
+    }
+
+    /// Upscales an RGBA8 image (`width × height × 4`) by `upscale_factor()` (`4×`) using
+    /// lock-free Winograd tile-range sharding across `num_shards` disjoint slices
+    /// (bit-identical to `upscale_rgba`).
+    pub fn upscale_rgba_sharded(
+        &self,
+        rgba: &[u8],
+        width: usize,
+        height: usize,
+        num_shards: usize,
+    ) -> Result<Vec<u8>, &'static str> {
+        self.upscale_rgba_tiled_sharded(
+            rgba,
+            width,
+            height,
+            DEFAULT_TILE_SIZE,
+            DEFAULT_TILE_PAD,
+            num_shards,
+        )
     }
 
     /// Upscales an RGBA8 image (`width × height × 4`) with explicit `tile_size` and `tile_pad`.
@@ -455,6 +655,22 @@ impl RealEsrganEngine {
         tile_size: usize,
         tile_pad: usize,
     ) -> Result<Vec<u8>, &'static str> {
+        self.upscale_rgba_tiled_sharded(rgba, width, height, tile_size, tile_pad, 1)
+    }
+
+    /// Upscales an RGBA8 image with explicit `tile_size`, `tile_pad`, and Winograd `num_shards`.
+    pub fn upscale_rgba_tiled_sharded(
+        &self,
+        rgba: &[u8],
+        width: usize,
+        height: usize,
+        tile_size: usize,
+        tile_pad: usize,
+        num_shards: usize,
+    ) -> Result<Vec<u8>, &'static str> {
+        if num_shards == 0 {
+            return Err("esrg: num_shards must be positive");
+        }
         if width == 0 || height == 0 {
             return Err("esrg: width and height must be positive");
         }
@@ -479,7 +695,8 @@ impl RealEsrganEngine {
             }
         }
 
-        let out_chw = self.upscale_chw(&rgb_chw, width, height, tile_size, tile_pad)?;
+        let out_chw =
+            self.upscale_chw_sharded(&rgb_chw, width, height, tile_size, tile_pad, num_shards)?;
         let out_w = width * self.upscale;
         let out_h = height * self.upscale;
         let out_hw = out_w * out_h;
@@ -725,6 +942,133 @@ mod tests {
             10.0 * (1.0 / mse).log10()
         };
         assert!(psnr > 38.0, "tiled vs untiled PSNR too low: {psnr:.2} dB");
+
+        // Verify 4-shard == 1-shard bit-exact parity on the real 34-layer checkpoint
+        let one_shard = eng.upscale_rgba_sharded(&rgba, w, h, 1)?;
+        let four_shard = eng.upscale_rgba_sharded(&rgba, w, h, 4)?;
+        assert_eq!(one_shard, four_shard);
+        Ok(())
+    }
+
+    #[test]
+    fn conv2d_winograd_sharded_4_equals_1_bit_exact() {
+        for &(h, w) in &[(16usize, 16usize), (13usize, 11usize), (8usize, 10usize)] {
+            let in_c = 16usize;
+            let out_c = 24usize;
+            let input: Vec<f32> = (0..(in_c * h * w))
+                .map(|i| ((i as f32 * 0.137).sin()) * 0.5)
+                .collect();
+            let weight: Vec<f32> = (0..(out_c * in_c * 9))
+                .map(|i| ((i as f32 * 0.271).cos()) * 0.15)
+                .collect();
+            let bias: Vec<f32> = (0..out_c).map(|i| (i as f32 - 12.0) * 0.02).collect();
+            let mut packed = vec![0.0f32; winograd_3x3_packed_filter_len(out_c, in_c)];
+            prepack_winograd_3x3_filter(&weight, out_c, in_c, &mut packed);
+
+            let mut out_1 = vec![0.0f32; out_c * h * w];
+            let mut out_4 = vec![0.0f32; out_c * h * w];
+            let mut scratch_1 = Vec::new();
+            let mut scratch_4 = Vec::new();
+
+            conv2d_3x3_prepacked_sharded(
+                &input,
+                &packed,
+                Some(&bias),
+                in_c,
+                out_c,
+                h,
+                w,
+                1,
+                EpilogueAct::None,
+                &mut out_1,
+                &mut scratch_1,
+            );
+            conv2d_3x3_prepacked_sharded(
+                &input,
+                &packed,
+                Some(&bias),
+                in_c,
+                out_c,
+                h,
+                w,
+                4,
+                EpilogueAct::None,
+                &mut out_4,
+                &mut scratch_4,
+            );
+
+            let max_abs_diff = out_1
+                .iter()
+                .zip(out_4.iter())
+                .map(|(a, b)| (a - b).abs())
+                .fold(0.0f32, f32::max);
+            assert_eq!(
+                max_abs_diff, 0.0,
+                "4-shard vs 1-shard Winograd mismatch on {h}x{w}: max_abs_diff={max_abs_diff}"
+            );
+        }
+    }
+
+    #[test]
+    fn upscale_sharded_4_equals_1_bit_exact_on_nonzero_network() -> Result<(), &'static str> {
+        let num_feat = 16usize;
+        let num_conv = 2usize;
+        let upscale = 4usize;
+        let mut buf = Vec::new();
+        buf.extend_from_slice(MAGIC);
+        buf.extend_from_slice(&FORMAT_VERSION.to_le_bytes());
+        buf.extend_from_slice(&(RealEsrganPrecision::Fp16 as u16).to_le_bytes());
+        buf.extend_from_slice(&(upscale as u16).to_le_bytes());
+        buf.extend_from_slice(&(num_feat as u16).to_le_bytes());
+        buf.extend_from_slice(&(num_conv as u16).to_le_bytes());
+        buf.extend_from_slice(&0u16.to_le_bytes());
+
+        let mut seed = 1usize;
+        let mut write_layer = |out_c: usize, in_c: usize, has_prelu: bool| {
+            let total = out_c * in_c * 9;
+            for _ in 0..total {
+                seed = seed.wrapping_mul(1_103_515_245).wrapping_add(12_345);
+                let val = (((seed >> 16) & 0xff) as f32 / 255.0 - 0.5) * 0.08;
+                buf.extend_from_slice(&f32_to_f16(val).to_le_bytes());
+            }
+            for oc in 0..out_c {
+                let b = ((oc as f32) * 0.01) - 0.05;
+                buf.extend_from_slice(&b.to_le_bytes());
+            }
+            if has_prelu {
+                for oc in 0..out_c {
+                    let slope = 0.1 + (oc as f32) * 0.015;
+                    buf.extend_from_slice(&slope.to_le_bytes());
+                }
+            }
+        };
+
+        write_layer(num_feat, 3, true);
+        for _ in 0..num_conv {
+            write_layer(num_feat, num_feat, true);
+        }
+        write_layer(3 * upscale * upscale, num_feat, false);
+
+        let eng = RealEsrganEngine::from_bytes(&buf)?;
+        let w = 16usize;
+        let h = 14usize;
+        let rgb_chw: Vec<f32> = (0..(3 * w * h))
+            .map(|i| ((i * 37) % 256) as f32 / 255.0)
+            .collect();
+        let chw_1 = eng.upscale_chw_sharded(&rgb_chw, w, h, 0, 0, 1)?;
+        let chw_4 = eng.upscale_chw_sharded(&rgb_chw, w, h, 0, 0, 4)?;
+        let max_abs_diff = chw_1
+            .iter()
+            .zip(chw_4.iter())
+            .map(|(a, b)| (a - b).abs())
+            .fold(0.0f32, f32::max);
+        assert_eq!(max_abs_diff, 0.0);
+
+        let rgba: Vec<u8> = (0..(w * h * 4)).map(|i| ((i * 53) % 256) as u8).collect();
+        let rgba_1 = eng.upscale_rgba_sharded(&rgba, w, h, 1)?;
+        let rgba_4 = eng.upscale_rgba_sharded(&rgba, w, h, 4)?;
+        assert_eq!(rgba_1, rgba_4);
+        assert!(eng.upscale_rgba_sharded(&rgba, w, h, 0).is_err());
         Ok(())
     }
 }

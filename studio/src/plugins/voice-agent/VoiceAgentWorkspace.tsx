@@ -36,6 +36,7 @@ import {
   resampleTo16k,
   trimSilence,
 } from "../../lib/audio";
+import { loadStudioModelBytes } from "../../lib/modelLoader";
 import type { PluginWorkspaceProps } from "../types";
 
 // ---------------------------------------------------------------------------
@@ -203,130 +204,16 @@ interface G2PModule {
 }
 
 // ---------------------------------------------------------------------------
-// Resilient Model Fetcher (Local -> Hugging Face + Cache API + HTML Guard)
+// Resilient Model Fetcher (delegated to shared ../../lib/modelLoader)
 // ---------------------------------------------------------------------------
-
-const HF_MODEL_BASE = "https://huggingface.co/mlpupil/tensa-zoo-models/resolve/main/";
-const MODEL_CACHE_NAME = "tensa-zoo-models-v1";
-
-function looksLikeHtml(bytes: Uint8Array): boolean {
-  let i = 0;
-  while (
-    i < bytes.length &&
-    i < 64 &&
-    (bytes[i] === 0x20 || bytes[i] === 0x09 || bytes[i] === 0x0a || bytes[i] === 0x0d)
-  ) {
-    i++;
-  }
-  if (i >= bytes.length || bytes[i] !== 0x3c) return false; // '<'
-  const head = new TextDecoder("ascii", { fatal: false })
-    .decode(bytes.subarray(i, Math.min(bytes.length, i + 32)))
-    .toLowerCase();
-  return head.startsWith("<!doctype") || head.startsWith("<html") || head.startsWith("<head");
-}
-
-async function readResponseWithProgress(
-  res: Response,
-  onProgress?: (loaded: number, total: number | null) => void,
-): Promise<Uint8Array> {
-  const lenHeader = res.headers.get("content-length");
-  const total = lenHeader ? Number.parseInt(lenHeader, 10) || null : null;
-  if (!res.body) {
-    const buf = new Uint8Array(await res.arrayBuffer());
-    onProgress?.(buf.byteLength, total ?? buf.byteLength);
-    return buf;
-  }
-  const reader = res.body.getReader();
-  const chunks: Uint8Array[] = [];
-  let loaded = 0;
-  while (true) {
-    const { done, value } = await reader.read();
-    if (done) break;
-    if (value) {
-      chunks.push(value);
-      loaded += value.byteLength;
-      onProgress?.(loaded, total);
-    }
-  }
-  const out = new Uint8Array(loaded);
-  let off = 0;
-  for (const chunk of chunks) {
-    out.set(chunk, off);
-    off += chunk.byteLength;
-  }
-  return out;
-}
 
 async function fetchModelBytes(
   file: string,
   onProgress?: (loaded: number, total: number | null) => void,
-): Promise<{ bytes: Uint8Array; source: "cache" | "local" | "hf" }> {
-  const cacheKey = new URL(`./models/${file}`, window.location.href).href;
-
-  // 1. Check Cache API first
-  if (typeof caches !== "undefined") {
-    try {
-      const cache = await caches.open(MODEL_CACHE_NAME);
-      const cached = await cache.match(cacheKey);
-      if (cached && cached.ok) {
-        const bytes = new Uint8Array(await cached.arrayBuffer());
-        if (bytes.byteLength > 0 && !looksLikeHtml(bytes)) {
-          onProgress?.(bytes.byteLength, bytes.byteLength);
-          return { bytes, source: "cache" };
-        }
-      }
-    } catch {
-      // Cache API unavailable or blocked in private context
-    }
-  }
-
-  // 2. Try local ./models/<file>, then Hugging Face mirror
-  const candidates: readonly { url: string; source: "local" | "hf" }[] = [
-    { url: cacheKey, source: "local" },
-    { url: `${HF_MODEL_BASE}${file}`, source: "hf" },
-  ];
-
-  let lastErr: unknown = new Error(`Failed to fetch ${file}`);
-  for (const candidate of candidates) {
-    try {
-      const res = await fetch(candidate.url);
-      if (!res.ok) {
-        lastErr = new Error(`HTTP ${res.status} (${candidate.source}) for ${file}`);
-        continue;
-      }
-      const ctype = (res.headers.get("content-type") ?? "").toLowerCase();
-      if (ctype.includes("text/html")) {
-        lastErr = new Error(`Rejected HTML fallback (${candidate.source}) for ${file}`);
-        continue;
-      }
-      const bytes = await readResponseWithProgress(res, onProgress);
-      if (bytes.byteLength === 0 || looksLikeHtml(bytes)) {
-        lastErr = new Error(`Invalid binary payload (${candidate.source}) for ${file}`);
-        continue;
-      }
-      // Persist to Cache API (copy to fresh ArrayBuffer for strict BlobPart compatibility)
-      if (typeof caches !== "undefined") {
-        try {
-          const cache = await caches.open(MODEL_CACHE_NAME);
-          const copy = new Uint8Array(bytes.byteLength);
-          copy.set(bytes);
-          await cache.put(
-            cacheKey,
-            new Response(copy.buffer, {
-              headers: { "content-type": "application/octet-stream" },
-            }),
-          );
-        } catch {
-          // Quota exceeded or restricted storage
-        }
-      }
-      return { bytes, source: candidate.source };
-    } catch (err) {
-      lastErr = err;
-    }
-  }
-
-  throw lastErr instanceof Error ? lastErr : new Error(String(lastErr));
+): Promise<{ bytes: Uint8Array }> {
+  return loadStudioModelBytes(file, {
+    onProgress: onProgress ? (p) => onProgress(p.loaded, p.total) : undefined,
+  });
 }
 
 async function maybeGunzip(bytes: Uint8Array): Promise<Uint8Array> {

@@ -1,6 +1,5 @@
 import { Activity } from "lucide-react";
-import type { ZooModelPlugin } from "../types";
-import { SileroVadWorkspace } from "./SileroVadWorkspace";
+import { lazyWorkspace, type ZooModelPlugin } from "../types";
 
 export const sileroVadPlugin: ZooModelPlugin = {
   id: "silero-vad",
@@ -39,5 +38,5 @@ export const sileroVadPlugin: ZooModelPlugin = {
   ],
   trainCommand:
     "bun models/silero-vad/web/scripts/convert-onnx.ts silero_vad.onnx studio/public/models/silero_vad_v5_fp16.svad fp16",
-  Component: SileroVadWorkspace,
+  Component: lazyWorkspace(() => import("./SileroVadWorkspace"), "SileroVadWorkspace"),
 };

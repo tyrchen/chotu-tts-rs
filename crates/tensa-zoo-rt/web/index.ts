@@ -57,3 +57,31 @@ export {
   type ParsedConvLayer,
   type ParsedModnetWeights,
 } from "./webgpu";
+export {
+  REALESRGAN_WGSL_SHADERS,
+  WGSL_CONV2D_3X3_PRELU,
+  WGSL_PIXEL_SHUFFLE_4X_RESIDUAL_RGBA,
+  WGSL_RGBA_TO_CHW_F32,
+  WebGpuRealEsrganEngine,
+  parseEsrgBinary,
+  type EsrgPrecision,
+  type ParsedEsrgConvLayer,
+  type ParsedEsrgWeights,
+  type WebGpuBufferLike,
+  type WebGpuDeviceLike,
+} from "./webgpu-realesrgan";
+export {
+  ShardedWasmExecutor,
+  isCrossOriginIsolated,
+  registerCoiServiceWorker,
+  type CoiRegisterOptions,
+  type CoiRegistrationResult,
+  type ShardDescriptor,
+  type ShardRunnerFn,
+  type ShardedExecutionResult,
+  type ShardedExecutorOptions,
+  type ShardedRunOptions,
+  type ShardedTransportMode,
+  type ShardedWorkerRequest,
+  type ShardedWorkerResponse,
+} from "./sharded-pool";

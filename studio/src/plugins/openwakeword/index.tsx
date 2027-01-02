@@ -1,6 +1,5 @@
 import { Ear } from "lucide-react";
-import type { ZooModelPlugin } from "../types";
-import { OpenWakeWordWorkspace } from "./OpenWakeWordWorkspace";
+import { lazyWorkspace, type ZooModelPlugin } from "../types";
 
 export const openWakeWordPlugin: ZooModelPlugin = {
   id: "openwakeword",
@@ -44,5 +43,5 @@ export const openWakeWordPlugin: ZooModelPlugin = {
   ],
   trainCommand:
     "bun models/openwakeword/web/scripts/convert-onnx.ts <onnx_dir> studio/public/models/openwakeword_v01_i8.oww i8",
-  Component: OpenWakeWordWorkspace,
+  Component: lazyWorkspace(() => import("./OpenWakeWordWorkspace"), "OpenWakeWordWorkspace"),
 };

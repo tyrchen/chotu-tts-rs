@@ -1,6 +1,5 @@
 import { Scissors } from "lucide-react";
-import type { ZooModelPlugin } from "../types";
-import { MobileSamWorkspace } from "./MobileSamWorkspace";
+import { lazyWorkspace, type ZooModelPlugin } from "../types";
 
 export const mobilesamPlugin: ZooModelPlugin = {
   id: "mobilesam",
@@ -44,5 +43,5 @@ export const mobilesamPlugin: ZooModelPlugin = {
   ],
   trainCommand:
     "curl -fsSL https://huggingface.co/mlpupil/tensa-zoo-models/resolve/main/mobilesam_q4.msam -o studio/public/models/mobilesam_q4.msam",
-  Component: MobileSamWorkspace,
+  Component: lazyWorkspace(() => import("./MobileSamWorkspace"), "MobileSamWorkspace"),
 };
