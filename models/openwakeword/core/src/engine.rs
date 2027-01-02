@@ -14,8 +14,9 @@ use tensa_zoo_rt::audio::{Fft512, N_BINS, N_FFT};
 use tensa_zoo_rt::binary::BinaryReader;
 use tensa_zoo_rt::conv::{Conv2dParams, conv2d_f32};
 use tensa_zoo_rt::math::{log10_fast, sigmoid};
+use tensa_zoo_rt::nn::Q8Linear;
 use tensa_zoo_rt::norm::layer_norm_inplace;
-use tensa_zoo_rt::quant::{dequant_row_q8, linear_q8_per_channel_vec};
+use tensa_zoo_rt::quant::dequant_row_q8;
 use tensa_zoo_rt::simd::{dot_f32, linear_vec};
 
 /// Expected input audio sample rate (`16_000` Hz mono PCM).
@@ -63,7 +64,7 @@ impl WeightPrecision {
     }
 }
 
-/// Matrix stored either as FP32 or per-channel symmetric INT8.
+/// Matrix stored either as FP32 or per-channel symmetric INT8 ([`Q8Linear`]).
 #[derive(Debug, Clone)]
 enum LinearWeight {
     F32 {
@@ -71,12 +72,7 @@ enum LinearWeight {
         out_dim: usize,
         in_dim: usize,
     },
-    Q8 {
-        w_i8: Vec<i8>,
-        scales: Vec<f32>,
-        out_dim: usize,
-        in_dim: usize,
-    },
+    Q8(Q8Linear),
 }
 
 impl LinearWeight {
@@ -100,20 +96,9 @@ impl LinearWeight {
                 out_dim,
                 in_dim,
             }),
-            WeightPrecision::Int8 => {
-                let scales = r.vec_f16_as_f32(out_dim)?;
-                let raw = r.take(total)?;
-                let mut w_i8 = Vec::with_capacity(total);
-                for &b in raw {
-                    w_i8.push(b as i8);
-                }
-                Ok(Self::Q8 {
-                    w_i8,
-                    scales,
-                    out_dim,
-                    in_dim,
-                })
-            }
+            WeightPrecision::Int8 => Ok(Self::Q8(Q8Linear::from_reader_f16_scales(
+                r, out_dim, in_dim,
+            )?)),
         }
     }
 
@@ -126,13 +111,8 @@ impl LinearWeight {
             } => {
                 linear_vec(x, *in_dim, data, *out_dim, bias, out);
             }
-            Self::Q8 {
-                w_i8,
-                scales,
-                out_dim,
-                in_dim,
-            } => {
-                linear_q8_per_channel_vec(x, *in_dim, w_i8, scales, *out_dim, Some(bias), out);
+            Self::Q8(q8) => {
+                q8.linear_vec(x, Some(bias), out);
             }
         }
     }

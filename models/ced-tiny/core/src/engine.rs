@@ -8,8 +8,8 @@ use tensa_zoo_rt::BinaryReader;
 use tensa_zoo_rt::attn::{MhaSdpaParams, sdpa_mha_strided_f32};
 use tensa_zoo_rt::audio::{LogMel512, LogMel512Config};
 use tensa_zoo_rt::conv::{Conv2dParams, conv2d_f32};
-use tensa_zoo_rt::nn::{Q4Linear, prepare_q4_batch_activations_i8, push_json_escaped};
-use tensa_zoo_rt::quant::{QuantizedActivationsI8, linear_q8_per_channel_batch_with_scratch};
+use tensa_zoo_rt::nn::{QuantLinear, push_json_escaped};
+use tensa_zoo_rt::quant::QuantizedActivationsI8;
 use tensa_zoo_rt::simd::{
     add_slice_f32, gelu_exact_inplace, layer_norm_inplace, linear_vec, scale_slice_f32,
     sigmoid_inplace,
@@ -51,93 +51,20 @@ pub struct CedPrediction {
     pub score: f32,
 }
 
-#[derive(Debug, Clone)]
-enum QuantMatrix {
-    Int8 {
-        rows: usize,
-        cols: usize,
-        scales: Vec<f32>,
-        data: Vec<i8>,
-    },
-    Q4(Q4Linear),
-}
-
-impl QuantMatrix {
-    fn from_reader(
-        r: &mut BinaryReader<'_>,
-        precision: CedPrecision,
-        rows: usize,
-        cols: usize,
-        group_size: usize,
-    ) -> Result<Self, &'static str> {
-        match precision {
-            CedPrecision::Int8 => {
-                let scales = r.vec_f16_as_f32(rows)?;
-                let raw = r.take(rows.checked_mul(cols).ok_or("ced: matrix overflow")?)?;
-                let data: Vec<i8> = raw.iter().map(|&b| b as i8).collect();
-                Ok(Self::Int8 {
-                    rows,
-                    cols,
-                    scales,
-                    data,
-                })
+fn read_quant_matrix(
+    r: &mut BinaryReader<'_>,
+    precision: CedPrecision,
+    rows: usize,
+    cols: usize,
+    group_size: usize,
+) -> Result<QuantLinear, &'static str> {
+    match precision {
+        CedPrecision::Int8 => QuantLinear::from_reader_q8_f16(r, rows, cols),
+        CedPrecision::Q4Group64 => {
+            if group_size == 0 || !cols.is_multiple_of(group_size) {
+                return Err("ced: q4 cols not divisible by group size");
             }
-            CedPrecision::Q4Group64 => {
-                if group_size == 0 || !cols.is_multiple_of(group_size) {
-                    return Err("ced: q4 cols not divisible by group size");
-                }
-                Ok(Self::Q4(Q4Linear::from_reader(
-                    r, rows, cols, group_size, false,
-                )?))
-            }
-        }
-    }
-
-    fn linear_batch(
-        &self,
-        x: &[f32],
-        seq_len: usize,
-        bias: Option<&[f32]>,
-        out: &mut [f32],
-        xq_scratch: &mut QuantizedActivationsI8,
-        scratch: &mut Vec<f32>,
-    ) {
-        match self {
-            Self::Int8 {
-                rows,
-                cols,
-                scales,
-                data,
-            } => {
-                linear_q8_per_channel_batch_with_scratch(
-                    x, *cols, seq_len, *cols, data, scales, *rows, bias, out, false, scratch,
-                );
-            }
-            Self::Q4(q4) => q4.linear_batch_with_xq(x, seq_len, bias, out, xq_scratch, scratch),
-        }
-    }
-
-    fn linear_batch_prequant(
-        &self,
-        x: &[f32],
-        xq: &QuantizedActivationsI8,
-        seq_len: usize,
-        bias: Option<&[f32]>,
-        out: &mut [f32],
-        scratch: &mut Vec<f32>,
-    ) {
-        match self {
-            Self::Int8 {
-                rows,
-                cols,
-                scales,
-                data,
-            } => {
-                linear_q8_per_channel_batch_with_scratch(
-                    x, *cols, seq_len, *cols, data, scales, *rows, bias, out, false, scratch,
-                );
-            }
-            Self::Q4(q4) => q4.linear_batch_prequant(x, xq, bias, out, scratch),
+            QuantLinear::from_reader_q4(r, rows, cols, group_size, false)
         }
     }
 }
@@ -146,19 +73,19 @@ impl QuantMatrix {
 struct VitBlock {
     norm1_w: Vec<f32>,
     norm1_b: Vec<f32>,
-    q_w: QuantMatrix,
+    q_w: QuantLinear,
     q_b: Vec<f32>,
-    k_w: QuantMatrix,
+    k_w: QuantLinear,
     k_b: Vec<f32>,
-    v_w: QuantMatrix,
+    v_w: QuantLinear,
     v_b: Vec<f32>,
-    proj_w: QuantMatrix,
+    proj_w: QuantLinear,
     proj_b: Vec<f32>,
     norm2_w: Vec<f32>,
     norm2_b: Vec<f32>,
-    fc1_w: QuantMatrix,
+    fc1_w: QuantLinear,
     fc1_b: Vec<f32>,
-    fc2_w: QuantMatrix,
+    fc2_w: QuantLinear,
     fc2_b: Vec<f32>,
 }
 
@@ -176,7 +103,6 @@ pub struct CedTinyEngine {
     max_frames: usize,
     max_time_patches: usize,
     freq_patches: usize,
-    q4_group_size: usize,
     labels: Vec<String>,
     mel_extractor: LogMel512,
     bn_scale: Vec<f32>,
@@ -271,25 +197,19 @@ impl CedTinyEngine {
         for _ in 0..num_layers {
             let norm1_w = r.vec_f32(embed_dim)?;
             let norm1_b = r.vec_f32(embed_dim)?;
-            let q_w =
-                QuantMatrix::from_reader(&mut r, precision, embed_dim, embed_dim, q4_group_size)?;
+            let q_w = read_quant_matrix(&mut r, precision, embed_dim, embed_dim, q4_group_size)?;
             let q_b = r.vec_f32(embed_dim)?;
-            let k_w =
-                QuantMatrix::from_reader(&mut r, precision, embed_dim, embed_dim, q4_group_size)?;
+            let k_w = read_quant_matrix(&mut r, precision, embed_dim, embed_dim, q4_group_size)?;
             let k_b = r.vec_f32(embed_dim)?;
-            let v_w =
-                QuantMatrix::from_reader(&mut r, precision, embed_dim, embed_dim, q4_group_size)?;
+            let v_w = read_quant_matrix(&mut r, precision, embed_dim, embed_dim, q4_group_size)?;
             let v_b = r.vec_f32(embed_dim)?;
-            let proj_w =
-                QuantMatrix::from_reader(&mut r, precision, embed_dim, embed_dim, q4_group_size)?;
+            let proj_w = read_quant_matrix(&mut r, precision, embed_dim, embed_dim, q4_group_size)?;
             let proj_b = r.vec_f32(embed_dim)?;
             let norm2_w = r.vec_f32(embed_dim)?;
             let norm2_b = r.vec_f32(embed_dim)?;
-            let fc1_w =
-                QuantMatrix::from_reader(&mut r, precision, mlp_dim, embed_dim, q4_group_size)?;
+            let fc1_w = read_quant_matrix(&mut r, precision, mlp_dim, embed_dim, q4_group_size)?;
             let fc1_b = r.vec_f32(mlp_dim)?;
-            let fc2_w =
-                QuantMatrix::from_reader(&mut r, precision, embed_dim, mlp_dim, q4_group_size)?;
+            let fc2_w = read_quant_matrix(&mut r, precision, embed_dim, mlp_dim, q4_group_size)?;
             let fc2_b = r.vec_f32(embed_dim)?;
             blocks.push(VitBlock {
                 norm1_w,
@@ -344,7 +264,6 @@ impl CedTinyEngine {
             max_frames,
             max_time_patches,
             freq_patches,
-            q4_group_size,
             labels,
             mel_extractor: LogMel512::new(mel_cfg),
             bn_scale,
@@ -618,31 +537,18 @@ impl CedTinyEngine {
                 );
             }
 
-            prepare_q4_batch_activations_i8(&norm_buf, d, n_tokens, d, self.q4_group_size, xq_buf);
-            block.q_w.linear_batch_prequant(
-                &norm_buf,
-                xq_buf,
-                n_tokens,
-                Some(&block.q_b),
-                &mut q,
-                scratch,
-            );
-            block.k_w.linear_batch_prequant(
-                &norm_buf,
-                xq_buf,
-                n_tokens,
-                Some(&block.k_b),
-                &mut k,
-                scratch,
-            );
-            block.v_w.linear_batch_prequant(
-                &norm_buf,
-                xq_buf,
-                n_tokens,
-                Some(&block.v_b),
-                &mut v,
-                scratch,
-            );
+            block
+                .q_w
+                .prepare_batch_activations_i8(&norm_buf, n_tokens, xq_buf);
+            block
+                .q_w
+                .linear_batch_prequant(&norm_buf, xq_buf, Some(&block.q_b), &mut q, scratch);
+            block
+                .k_w
+                .linear_batch_prequant(&norm_buf, xq_buf, Some(&block.k_b), &mut k, scratch);
+            block
+                .v_w
+                .linear_batch_prequant(&norm_buf, xq_buf, Some(&block.v_b), &mut v, scratch);
 
             sdpa_mha_strided_f32(
                 &q,
@@ -664,7 +570,7 @@ impl CedTinyEngine {
             );
 
             // Output projection into dead norm_buf, then SIMD residual add into h
-            block.proj_w.linear_batch(
+            block.proj_w.linear_batch_with_xq(
                 &ctx,
                 n_tokens,
                 Some(&block.proj_b),
@@ -684,7 +590,7 @@ impl CedTinyEngine {
                     ENCODER_LN_EPS,
                 );
             }
-            block.fc1_w.linear_batch(
+            block.fc1_w.linear_batch_with_xq(
                 &norm_buf,
                 n_tokens,
                 Some(&block.fc1_b),
@@ -693,7 +599,7 @@ impl CedTinyEngine {
                 scratch,
             );
             gelu_exact_inplace(&mut mid);
-            block.fc2_w.linear_batch(
+            block.fc2_w.linear_batch_with_xq(
                 &mid,
                 n_tokens,
                 Some(&block.fc2_b),

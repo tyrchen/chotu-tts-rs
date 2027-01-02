@@ -3,6 +3,10 @@
 //!
 //! - [`Q4Linear`] — Group-quantized signed 4-bit linear projection backed by zero-duplicate
 //!   4-row pre-packed RHS ([`PackedQ4Rhs`]) for both single-token decode and batched GEMM.
+//! - [`Q8Linear`] — Symmetric per-channel signed 8-bit linear projection backed by W8A8
+//!   `i8 × i8 -> i32` SDOT/SIMD128 microkernels with automatic per-channel FP32×INT8 fallback.
+//! - [`QuantLinear`] — Unified [`Q4Linear`] / [`Q8Linear`] projection enum with shared
+//!   pre-quantized activation reuse across `Q/K/V` and `Gate/Up` linear projections.
 //! - [`Conv2dLayer`] — 2D convolution layer with automatic load-time `1×1` pointwise and
 //!   Winograd `F(2×2, 3×3)` filter prepacking.
 //! - [`SplitMix64`], [`SampleParams`], and [`sample_logits`] — Deterministic Top-K / Top-P
@@ -16,12 +20,13 @@ use crate::conv::{
 };
 use crate::quant::{
     PackedQ4Rhs, QuantizedActivationsI8, dequant_row_q4_group, dequant_row_q4_packed,
-    linear_q4_group_batch, linear_q4_group_batch_prequant, linear_q4_group_vec,
+    dequant_row_q8, linear_q4_group_batch, linear_q4_group_batch_prequant, linear_q4_group_vec,
     linear_q4_group_vec_prequant, linear_q4_packed_batch, linear_q4_packed_batch_prequant,
-    linear_q4_packed_vec, linear_q4_packed_vec_prequant, pack_q4_rhs_4row,
-    quantize_activations_group_i8,
+    linear_q4_packed_vec, linear_q4_packed_vec_prequant, linear_q8_i8_batch_prequant,
+    linear_q8_i8_vec, linear_q8_i8_vec_prequant, linear_q8_per_channel_batch_with_scratch,
+    linear_q8_per_channel_vec, pack_q4_rhs_4row, quantize_activations_group_i8, quantize_vec_i8,
 };
-use crate::simd::{EpilogueAct, packed_rhs_len, sample_top_k_top_p};
+use crate::simd::{EpilogueAct, add_slice_f32, packed_rhs_len, sample_top_k_top_p};
 
 // --------------------------------------------------------------------------- Q4Linear
 
@@ -316,6 +321,594 @@ impl Q4Linear {
                     x, self.cols, xq, packed, scales, self.rows, bias, out, false, scratch,
                 );
             }
+        }
+    }
+}
+
+// --------------------------------------------------------------------------- Q8Linear & QuantLinear
+
+/// Maximum column width quantized on the stack during [`Q8Linear::linear_vec`] before falling
+/// back to a temporary heap vector (avoids heap allocations for all standard edge layers).
+const Q8_STACK_BUF: usize = 4096;
+
+/// Prepares per-token symmetric INT8 activations in [`QuantizedActivationsI8`] for shared
+/// batched W8A8 [`Q8Linear::linear_batch_prequant`] projections (`Q`/`K`/`V`, `Gate`/`Up`).
+///
+/// Stores `group_size = in_dim`, `data` (`[seq_len, in_dim]`), and `scales` (`[seq_len]`) when
+/// `in_dim >= 16 && in_dim % 16 == 0`, otherwise records shape metadata and clears quantized
+/// buffers for the FP32×INT8 fallback path.
+#[inline]
+pub fn prepare_q8_batch_activations_i8(
+    x: &[f32],
+    seq_len: usize,
+    in_dim: usize,
+    dst: &mut QuantizedActivationsI8,
+) {
+    dst.t_len = seq_len;
+    dst.in_dim = in_dim;
+    dst.group_size = in_dim;
+    dst.sums8.clear();
+    if seq_len >= 1 && in_dim >= 16 && in_dim.is_multiple_of(16) {
+        dst.data.resize(seq_len * in_dim, 0);
+        dst.scales.resize(seq_len, 0.0);
+        for t in 0..seq_len {
+            let x_row = &x[t * in_dim..(t + 1) * in_dim];
+            let q_row = &mut dst.data[t * in_dim..(t + 1) * in_dim];
+            dst.scales[t] = quantize_vec_i8(x_row, q_row);
+        }
+    } else {
+        dst.data.clear();
+        dst.scales.clear();
+    }
+}
+
+/// Symmetric per-channel signed 8-bit linear weight matrix (`val = q * scale`).
+///
+/// Automatically dispatches to W8A8 dynamic `i8 × i8 -> i32` microkernels
+/// ([`linear_q8_i8_vec`] / [`linear_q8_i8_batch_prequant`]) whenever `cols >= 16` and
+/// `cols % 16 == 0`, accelerating both native CPUs (ARM64 SDOT / x86 AVX2) and baseline
+/// `wasm32+simd128` (`i16x8_extmul`), and falls back cleanly to per-channel FP32×INT8
+/// ([`linear_q8_per_channel_vec`] / [`linear_q8_per_channel_batch_with_scratch`]) otherwise.
+#[derive(Debug, Clone)]
+pub struct Q8Linear {
+    rows: usize,
+    cols: usize,
+    scales: Vec<f32>,
+    data: Vec<i8>,
+}
+
+impl Q8Linear {
+    /// Reads a symmetric per-channel INT8 matrix with `f16` scales (`[rows]`) followed by
+    /// row-major signed `i8` weights (`[rows, cols]`) from `r`.
+    pub fn from_reader_f16_scales(
+        r: &mut BinaryReader<'_>,
+        rows: usize,
+        cols: usize,
+    ) -> Result<Self, &'static str> {
+        let len = rows.checked_mul(cols).ok_or("q8: matrix length overflow")?;
+        let scales = r.vec_f16_as_f32(rows)?;
+        let raw = r.take(len)?;
+        let data: Vec<i8> = raw.iter().map(|&b| b as i8).collect();
+        Ok(Self {
+            rows,
+            cols,
+            scales,
+            data,
+        })
+    }
+
+    /// Reads a symmetric per-channel INT8 matrix with `f32` scales (`[rows]`) followed by
+    /// row-major signed `i8` weights (`[rows, cols]`) from `r`.
+    pub fn from_reader_f32_scales(
+        r: &mut BinaryReader<'_>,
+        rows: usize,
+        cols: usize,
+    ) -> Result<Self, &'static str> {
+        let len = rows.checked_mul(cols).ok_or("q8: matrix length overflow")?;
+        let scales = r.vec_f32(rows)?;
+        let raw = r.take(len)?;
+        let data: Vec<i8> = raw.iter().map(|&b| b as i8).collect();
+        Ok(Self {
+            rows,
+            cols,
+            scales,
+            data,
+        })
+    }
+
+    /// Constructs a [`Q8Linear`] from validated in-memory per-channel `scales` and `data`.
+    pub fn from_parts(
+        rows: usize,
+        cols: usize,
+        scales: Vec<f32>,
+        data: Vec<i8>,
+    ) -> Result<Self, &'static str> {
+        let expected = rows.checked_mul(cols).ok_or("q8: matrix length overflow")?;
+        if scales.len() != rows || data.len() != expected {
+            return Err("q8: weight or scale length mismatch");
+        }
+        Ok(Self {
+            rows,
+            cols,
+            scales,
+            data,
+        })
+    }
+
+    /// Output dimension (number of weight rows).
+    #[inline]
+    #[must_use]
+    pub const fn rows(&self) -> usize {
+        self.rows
+    }
+
+    /// Input dimension (number of weight columns).
+    #[inline]
+    #[must_use]
+    pub const fn cols(&self) -> usize {
+        self.cols
+    }
+
+    /// Returns `true` when this matrix uses the W8A8 dynamic INT8×INT8 kernel
+    /// (`cols >= 16 && cols % 16 == 0`).
+    #[inline]
+    #[must_use]
+    pub const fn uses_w8a8(&self) -> bool {
+        self.cols >= 16 && self.cols.is_multiple_of(16)
+    }
+
+    /// Per-row dequantization scales (`[rows]`).
+    #[inline]
+    #[must_use]
+    pub fn scales(&self) -> &[f32] {
+        &self.scales
+    }
+
+    /// Row-major quantized INT8 weights (`[rows, cols]`).
+    #[inline]
+    #[must_use]
+    pub fn data(&self) -> &[i8] {
+        &self.data
+    }
+
+    /// Dequantizes a single row `row` into `dst[..self.cols()]`.
+    #[inline]
+    pub fn dequant_row(&self, row: usize, dst: &mut [f32]) {
+        dequant_row_q8(
+            &self.data[row * self.cols..(row + 1) * self.cols],
+            self.scales[row],
+            dst,
+        );
+    }
+
+    /// Pre-quantizes `x[seq_len, cols]` into `dst` for reuse across multiple W8A8 projections.
+    #[inline]
+    pub fn prepare_batch_activations_i8(
+        &self,
+        x: &[f32],
+        seq_len: usize,
+        dst: &mut QuantizedActivationsI8,
+    ) {
+        prepare_q8_batch_activations_i8(x, seq_len, self.cols, dst);
+    }
+
+    /// Single-vector linear projection: `out[r] = dot(x, W[r]) + bias[r]`.
+    #[inline]
+    pub fn linear_vec(&self, x: &[f32], bias: Option<&[f32]>, out: &mut [f32]) {
+        if self.rows == 0 || self.cols == 0 {
+            return;
+        }
+        if self.uses_w8a8() {
+            if self.cols <= Q8_STACK_BUF {
+                let mut x_q = [0i8; Q8_STACK_BUF];
+                linear_q8_i8_vec(
+                    &self.data,
+                    &self.scales,
+                    x,
+                    &mut x_q[..self.cols],
+                    bias,
+                    self.rows,
+                    self.cols,
+                    out,
+                );
+            } else {
+                let mut x_q = vec![0i8; self.cols];
+                linear_q8_i8_vec(
+                    &self.data,
+                    &self.scales,
+                    x,
+                    &mut x_q,
+                    bias,
+                    self.rows,
+                    self.cols,
+                    out,
+                );
+            }
+        } else {
+            linear_q8_per_channel_vec(x, self.cols, &self.data, &self.scales, self.rows, bias, out);
+        }
+    }
+
+    /// Single-vector linear projection reusing pre-quantized per-token activations `xq`.
+    #[inline]
+    pub fn linear_vec_prequant(
+        &self,
+        x: &[f32],
+        xq: &QuantizedActivationsI8,
+        bias: Option<&[f32]>,
+        out: &mut [f32],
+    ) {
+        if self.rows == 0 || self.cols == 0 {
+            return;
+        }
+        if self.uses_w8a8()
+            && xq.t_len >= 1
+            && xq.in_dim == self.cols
+            && xq.group_size == self.cols
+            && xq.data.len() >= self.cols
+            && !xq.scales.is_empty()
+        {
+            linear_q8_i8_vec_prequant(
+                &self.data,
+                &self.scales,
+                &xq.data[..self.cols],
+                xq.scales[0],
+                bias,
+                self.rows,
+                self.cols,
+                out,
+            );
+        } else {
+            self.linear_vec(x, bias, out);
+        }
+    }
+
+    /// Batched linear projection over `seq_len` rows with caller-reused `scratch`.
+    #[inline]
+    pub fn linear_batch(
+        &self,
+        x: &[f32],
+        seq_len: usize,
+        bias: Option<&[f32]>,
+        out: &mut [f32],
+        scratch: &mut Vec<f32>,
+    ) {
+        if seq_len == 0 || self.rows == 0 || self.cols == 0 {
+            return;
+        }
+        if seq_len == 1 {
+            self.linear_vec(x, bias, out);
+            return;
+        }
+        if self.uses_w8a8() {
+            let mut xq = QuantizedActivationsI8::default();
+            self.linear_batch_with_xq(x, seq_len, bias, out, &mut xq, scratch);
+        } else {
+            linear_q8_per_channel_batch_with_scratch(
+                x,
+                self.cols,
+                seq_len,
+                self.cols,
+                &self.data,
+                &self.scales,
+                self.rows,
+                bias,
+                out,
+                false,
+                scratch,
+            );
+        }
+    }
+
+    /// Batched linear projection over `seq_len` rows reusing caller-owned `xq_scratch`
+    /// (zero per-call activation buffer allocation on W8A8 weights) and `scratch`.
+    #[inline]
+    pub fn linear_batch_with_xq(
+        &self,
+        x: &[f32],
+        seq_len: usize,
+        bias: Option<&[f32]>,
+        out: &mut [f32],
+        xq_scratch: &mut QuantizedActivationsI8,
+        scratch: &mut Vec<f32>,
+    ) {
+        if seq_len == 0 || self.rows == 0 || self.cols == 0 {
+            return;
+        }
+        if seq_len == 1 {
+            self.linear_vec(x, bias, out);
+            return;
+        }
+        if self.uses_w8a8() {
+            prepare_q8_batch_activations_i8(x, seq_len, self.cols, xq_scratch);
+            linear_q8_i8_batch_prequant(
+                &self.data,
+                &self.scales,
+                &xq_scratch.data[..seq_len * self.cols],
+                &xq_scratch.scales[..seq_len],
+                seq_len,
+                self.rows,
+                self.cols,
+                out,
+            );
+            if let Some(b) = bias {
+                let b_row = &b[..self.rows];
+                for t in 0..seq_len {
+                    add_slice_f32(&mut out[t * self.rows..(t + 1) * self.rows], b_row);
+                }
+            }
+        } else {
+            linear_q8_per_channel_batch_with_scratch(
+                x,
+                self.cols,
+                seq_len,
+                self.cols,
+                &self.data,
+                &self.scales,
+                self.rows,
+                bias,
+                out,
+                false,
+                scratch,
+            );
+        }
+    }
+
+    /// Batched linear projection reusing pre-quantized activations `xq` (populated by
+    /// [`prepare_q8_batch_activations_i8`] / [`QuantLinear::prepare_batch_activations_i8`])
+    /// and caller-reused `scratch`.
+    #[inline]
+    pub fn linear_batch_prequant(
+        &self,
+        x: &[f32],
+        xq: &QuantizedActivationsI8,
+        bias: Option<&[f32]>,
+        out: &mut [f32],
+        scratch: &mut Vec<f32>,
+    ) {
+        let seq_len = xq.t_len;
+        if seq_len == 0 || self.rows == 0 || self.cols == 0 {
+            return;
+        }
+        if self.uses_w8a8() {
+            if xq.in_dim == self.cols
+                && xq.group_size == self.cols
+                && xq.data.len() >= seq_len * self.cols
+                && xq.scales.len() >= seq_len
+            {
+                if seq_len == 1 {
+                    linear_q8_i8_vec_prequant(
+                        &self.data,
+                        &self.scales,
+                        &xq.data[..self.cols],
+                        xq.scales[0],
+                        bias,
+                        self.rows,
+                        self.cols,
+                        out,
+                    );
+                } else {
+                    linear_q8_i8_batch_prequant(
+                        &self.data,
+                        &self.scales,
+                        &xq.data[..seq_len * self.cols],
+                        &xq.scales[..seq_len],
+                        seq_len,
+                        self.rows,
+                        self.cols,
+                        out,
+                    );
+                    if let Some(b) = bias {
+                        let b_row = &b[..self.rows];
+                        for t in 0..seq_len {
+                            add_slice_f32(&mut out[t * self.rows..(t + 1) * self.rows], b_row);
+                        }
+                    }
+                }
+            } else {
+                let mut xq_tmp = QuantizedActivationsI8::default();
+                self.linear_batch_with_xq(x, seq_len, bias, out, &mut xq_tmp, scratch);
+            }
+        } else {
+            linear_q8_per_channel_batch_with_scratch(
+                x,
+                self.cols,
+                seq_len,
+                self.cols,
+                &self.data,
+                &self.scales,
+                self.rows,
+                bias,
+                out,
+                false,
+                scratch,
+            );
+        }
+    }
+}
+
+/// Unified quantized linear weight matrix supporting both group-quantized 4-bit
+/// ([`Q4Linear`]) and symmetric per-channel 8-bit ([`Q8Linear`]) storage.
+#[derive(Debug, Clone)]
+pub enum QuantLinear {
+    /// Group-quantized signed 4-bit linear weights.
+    Q4(Q4Linear),
+    /// Symmetric per-channel signed 8-bit linear weights.
+    Q8(Q8Linear),
+}
+
+impl QuantLinear {
+    /// Reads a group-quantized Q4 linear weight matrix from `r`.
+    #[inline]
+    pub fn from_reader_q4(
+        r: &mut BinaryReader<'_>,
+        rows: usize,
+        cols: usize,
+        group_size: usize,
+        pack_decode: bool,
+    ) -> Result<Self, &'static str> {
+        Ok(Self::Q4(Q4Linear::from_reader(
+            r,
+            rows,
+            cols,
+            group_size,
+            pack_decode,
+        )?))
+    }
+
+    /// Reads a symmetric per-channel Q8 linear weight matrix (`f16` scales) from `r`.
+    #[inline]
+    pub fn from_reader_q8_f16(
+        r: &mut BinaryReader<'_>,
+        rows: usize,
+        cols: usize,
+    ) -> Result<Self, &'static str> {
+        Ok(Self::Q8(Q8Linear::from_reader_f16_scales(r, rows, cols)?))
+    }
+
+    /// Reads a symmetric per-channel Q8 linear weight matrix (`f32` scales) from `r`.
+    #[inline]
+    pub fn from_reader_q8_f32(
+        r: &mut BinaryReader<'_>,
+        rows: usize,
+        cols: usize,
+    ) -> Result<Self, &'static str> {
+        Ok(Self::Q8(Q8Linear::from_reader_f32_scales(r, rows, cols)?))
+    }
+
+    /// Output dimension (number of weight rows).
+    #[inline]
+    #[must_use]
+    pub const fn rows(&self) -> usize {
+        match self {
+            Self::Q4(m) => m.rows(),
+            Self::Q8(m) => m.rows(),
+        }
+    }
+
+    /// Input dimension (number of weight columns).
+    #[inline]
+    #[must_use]
+    pub const fn cols(&self) -> usize {
+        match self {
+            Self::Q4(m) => m.cols(),
+            Self::Q8(m) => m.cols(),
+        }
+    }
+
+    /// Returns `true` if backed by [`Q4Linear`].
+    #[inline]
+    #[must_use]
+    pub const fn is_q4(&self) -> bool {
+        matches!(self, Self::Q4(_))
+    }
+
+    /// Returns `true` if backed by [`Q8Linear`].
+    #[inline]
+    #[must_use]
+    pub const fn is_q8(&self) -> bool {
+        matches!(self, Self::Q8(_))
+    }
+
+    /// Dequantizes a single row `row` into `dst[..self.cols()]`.
+    #[inline]
+    pub fn dequant_row(&self, row: usize, dst: &mut [f32]) {
+        match self {
+            Self::Q4(m) => m.dequant_row(row, dst),
+            Self::Q8(m) => m.dequant_row(row, dst),
+        }
+    }
+
+    /// Pre-quantizes batched activations `x[seq_len, cols]` into `dst` matching this matrix's
+    /// quantization scheme (group-quantized for Q4, per-token symmetric INT8 for W8A8 Q8) so
+    /// shared projections (`Q`/`K`/`V`, `Gate`/`Up`) quantize `x` only once.
+    #[inline]
+    pub fn prepare_batch_activations_i8(
+        &self,
+        x: &[f32],
+        seq_len: usize,
+        dst: &mut QuantizedActivationsI8,
+    ) {
+        match self {
+            Self::Q4(m) => {
+                prepare_q4_batch_activations_i8(x, m.cols(), seq_len, m.cols(), m.group_size(), dst)
+            }
+            Self::Q8(m) => m.prepare_batch_activations_i8(x, seq_len, dst),
+        }
+    }
+
+    /// Single-vector linear projection: `out[r] = dot(x, W[r]) + bias[r]`.
+    #[inline]
+    pub fn linear_vec(&self, x: &[f32], bias: Option<&[f32]>, out: &mut [f32]) {
+        match self {
+            Self::Q4(m) => m.linear_vec(x, bias, out),
+            Self::Q8(m) => m.linear_vec(x, bias, out),
+        }
+    }
+
+    /// Single-vector linear projection reusing pre-quantized activations `xq`.
+    #[inline]
+    pub fn linear_vec_prequant(
+        &self,
+        x: &[f32],
+        xq: &QuantizedActivationsI8,
+        bias: Option<&[f32]>,
+        out: &mut [f32],
+    ) {
+        match self {
+            Self::Q4(m) => m.linear_vec_prequant(x, xq, bias, out),
+            Self::Q8(m) => m.linear_vec_prequant(x, xq, bias, out),
+        }
+    }
+
+    /// Batched linear projection over `seq_len` rows with caller-reused `scratch`.
+    #[inline]
+    pub fn linear_batch(
+        &self,
+        x: &[f32],
+        seq_len: usize,
+        bias: Option<&[f32]>,
+        out: &mut [f32],
+        scratch: &mut Vec<f32>,
+    ) {
+        match self {
+            Self::Q4(m) => m.linear_batch(x, seq_len, bias, out, scratch),
+            Self::Q8(m) => m.linear_batch(x, seq_len, bias, out, scratch),
+        }
+    }
+
+    /// Batched linear projection over `seq_len` rows reusing caller-owned `xq_scratch`
+    /// and `scratch`.
+    #[inline]
+    pub fn linear_batch_with_xq(
+        &self,
+        x: &[f32],
+        seq_len: usize,
+        bias: Option<&[f32]>,
+        out: &mut [f32],
+        xq_scratch: &mut QuantizedActivationsI8,
+        scratch: &mut Vec<f32>,
+    ) {
+        match self {
+            Self::Q4(m) => m.linear_batch_with_xq(x, seq_len, bias, out, xq_scratch, scratch),
+            Self::Q8(m) => m.linear_batch_with_xq(x, seq_len, bias, out, xq_scratch, scratch),
+        }
+    }
+
+    /// Batched linear projection reusing pre-quantized activations `xq` and caller-reused
+    /// `scratch`.
+    #[inline]
+    pub fn linear_batch_prequant(
+        &self,
+        x: &[f32],
+        xq: &QuantizedActivationsI8,
+        bias: Option<&[f32]>,
+        out: &mut [f32],
+        scratch: &mut Vec<f32>,
+    ) {
+        match self {
+            Self::Q4(m) => m.linear_batch_prequant(x, xq, bias, out, scratch),
+            Self::Q8(m) => m.linear_batch_prequant(x, xq, bias, out, scratch),
         }
     }
 }
@@ -803,5 +1396,146 @@ mod tests {
         let mut s = String::new();
         push_json_escaped(&mut s, "a\"b\\c\n\r\t\x01");
         assert_eq!(s, "a\\\"b\\\\c\\n\\r\\t\\u0001");
+    }
+
+    #[test]
+    fn q8_and_quant_linear_w8a8_sdot_and_fallback_parity() -> Result<(), &'static str> {
+        let rows = 13usize;
+        let cols = 64usize;
+        let seq_len = 7usize;
+
+        // Build binary buffer with f16 scales + i8 payload
+        let mut buf_f16 = Vec::new();
+        let mut buf_f32 = Vec::new();
+        for r in 0..rows {
+            let sc = 0.02 * (r as f32 + 1.0);
+            buf_f16.extend_from_slice(&f32_to_f16(sc).to_le_bytes());
+            buf_f32.extend_from_slice(&sc.to_le_bytes());
+        }
+        let mut raw_i8 = Vec::with_capacity(rows * cols);
+        for r in 0..rows {
+            for c in 0..cols {
+                let q = (((r * 17 + c * 11) % 241) as i32 - 120) as i8;
+                raw_i8.push(q);
+                buf_f16.push(q as u8);
+                buf_f32.push(q as u8);
+            }
+        }
+
+        let mut r16 = BinaryReader::new(&buf_f16);
+        let q8 = Q8Linear::from_reader_f16_scales(&mut r16, rows, cols)?;
+        assert!(q8.uses_w8a8());
+        assert_eq!(q8.rows(), rows);
+        assert_eq!(q8.cols(), cols);
+
+        let mut r32 = BinaryReader::new(&buf_f32);
+        let q8_f32 = Q8Linear::from_reader_f32_scales(&mut r32, rows, cols)?;
+        assert_eq!(q8_f32.data(), &raw_i8);
+
+        let bias: Vec<f32> = (0..rows).map(|r| r as f32 * 0.15 - 0.5).collect();
+        let x_batch: Vec<f32> = (0..seq_len * cols)
+            .map(|i| (((i * 13 + 5) % 29) as f32 - 14.0) * 0.13)
+            .collect();
+        let x0 = &x_batch[..cols];
+
+        let mut scratch = Vec::new();
+        let mut ref_batch = vec![0.0f32; seq_len * rows];
+        linear_q8_per_channel_batch_with_scratch(
+            &x_batch,
+            cols,
+            seq_len,
+            cols,
+            q8.data(),
+            q8.scales(),
+            rows,
+            Some(&bias),
+            &mut ref_batch,
+            false,
+            &mut scratch,
+        );
+
+        let ql = QuantLinear::Q8(q8);
+        assert!(ql.is_q8());
+        assert!(!ql.is_q4());
+
+        let mut out_vec = vec![0.0f32; rows];
+        let mut out_vec_pre = vec![0.0f32; rows];
+        let mut out_b = vec![0.0f32; seq_len * rows];
+        let mut out_bxq = vec![0.0f32; seq_len * rows];
+        let mut out_bp = vec![0.0f32; seq_len * rows];
+        let mut xq_scratch = QuantizedActivationsI8::default();
+        let mut xq_pre = QuantizedActivationsI8::default();
+
+        ql.prepare_batch_activations_i8(&x_batch, seq_len, &mut xq_pre);
+        ql.linear_vec(x0, Some(&bias), &mut out_vec);
+        ql.linear_vec_prequant(x0, &xq_pre, Some(&bias), &mut out_vec_pre);
+        ql.linear_batch(&x_batch, seq_len, Some(&bias), &mut out_b, &mut scratch);
+        ql.linear_batch_with_xq(
+            &x_batch,
+            seq_len,
+            Some(&bias),
+            &mut out_bxq,
+            &mut xq_scratch,
+            &mut scratch,
+        );
+        ql.linear_batch_prequant(&x_batch, &xq_pre, Some(&bias), &mut out_bp, &mut scratch);
+
+        assert_eq!(out_vec, out_vec_pre);
+        assert_eq!(out_b, out_bxq);
+        assert_eq!(out_b, out_bp);
+        for r in 0..rows {
+            assert!((out_vec[r] - out_b[r]).abs() < 1e-5);
+        }
+
+        // Verify W8A8 SDOT cosine > 0.999 vs FP32xINT8 reference
+        let (mut dot, mut na, mut nb) = (0.0f64, 0.0f64, 0.0f64);
+        for (&a, &b) in out_bp.iter().zip(&ref_batch) {
+            dot += f64::from(a) * f64::from(b);
+            na += f64::from(a) * f64::from(a);
+            nb += f64::from(b) * f64::from(b);
+        }
+        let cos = dot / (na.sqrt() * nb.sqrt()).max(1e-12);
+        assert!(
+            cos > 0.999,
+            "W8A8 SDOT Q8Linear batch cosine too low: {cos}"
+        );
+
+        // dequant_row parity
+        let mut row_f32 = vec![0.0f32; cols];
+        ql.dequant_row(3, &mut row_f32);
+        let dot_ref: f32 = row_f32.iter().zip(x0).map(|(w, xv)| w * xv).sum::<f32>() + bias[3];
+        assert!((dot_ref - ref_batch[3]).abs() < 1e-4);
+
+        // Fallback path when cols % 16 != 0
+        let (r_fb, c_fb) = (5usize, 12usize);
+        let mut fb_buf = Vec::new();
+        for r in 0..r_fb {
+            fb_buf.extend_from_slice(&(0.05 * (r as f32 + 1.0)).to_le_bytes());
+        }
+        for i in 0..r_fb * c_fb {
+            fb_buf.push((((i * 7) % 200) as i32 - 100) as i8 as u8);
+        }
+        let mut r_fb_rdr = BinaryReader::new(&fb_buf);
+        let q8_fb = Q8Linear::from_reader_f32_scales(&mut r_fb_rdr, r_fb, c_fb)?;
+        assert!(!q8_fb.uses_w8a8());
+        let x_fb: Vec<f32> = (0..4 * c_fb).map(|i| (i as f32 - 10.0) * 0.1).collect();
+        let mut out_fb = vec![0.0f32; 4 * r_fb];
+        let mut ref_fb = vec![0.0f32; 4 * r_fb];
+        q8_fb.linear_batch(&x_fb, 4, None, &mut out_fb, &mut scratch);
+        linear_q8_per_channel_batch_with_scratch(
+            &x_fb,
+            c_fb,
+            4,
+            c_fb,
+            q8_fb.data(),
+            q8_fb.scales(),
+            r_fb,
+            None,
+            &mut ref_fb,
+            false,
+            &mut scratch,
+        );
+        assert_eq!(out_fb, ref_fb);
+        Ok(())
     }
 }

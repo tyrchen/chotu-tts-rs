@@ -7,14 +7,14 @@
 use tensa_zoo_rt::BinaryReader;
 use tensa_zoo_rt::attn::{MhaSdpaParams, sdpa_mha_strided_f32};
 use tensa_zoo_rt::conv::{Conv2dParams, conv2d_f32};
-use tensa_zoo_rt::nn::{Q4Linear, prepare_q4_batch_activations_i8};
-use tensa_zoo_rt::quant::{QuantizedActivationsI8, linear_q8_per_channel_batch_with_scratch};
+use tensa_zoo_rt::nn::{Q4Linear, QuantLinear, prepare_q4_batch_activations_i8};
+use tensa_zoo_rt::quant::QuantizedActivationsI8;
 use tensa_zoo_rt::simd::{
     add_slice_f32, dot_f32, gelu_exact_inplace, l2_normalize_inplace, layer_norm_inplace,
     quick_gelu_inplace, softmax_inplace,
 };
 use tensa_zoo_rt::tokenizer::ClipBpeTokenizer;
-use tensa_zoo_rt::vision::{ResizeMode, bilinear_resize_2d_f32};
+use tensa_zoo_rt::vision_io::{RgbaNorm, rgba_to_chw_bilinear_norm};
 
 const MAGIC: &[u8; 4] = b"TCLP";
 const FORMAT_VERSION: u16 = 1;
@@ -22,9 +22,6 @@ const PRECISION_Q4_GROUP64: u16 = 3;
 const PRECISION_Q4_HYBRID: u16 = 4;
 const Q4_GROUP_SIZE: usize = 64;
 const LN_EPS: f32 = 1e-5;
-
-const CLIP_MEAN: [f32; 3] = [0.481_454_66, 0.457_827_5, 0.408_210_73];
-const CLIP_INV_STD: [f32; 3] = [1.0 / 0.268_629_54, 1.0 / 0.261_302_6, 1.0 / 0.275_777_1];
 
 /// Feed-forward activation function used inside CLIP Transformer blocks.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -46,82 +43,6 @@ pub enum ClipPrecision {
 }
 
 #[derive(Debug, Clone)]
-enum LinearMatrix {
-    Q4(Q4Linear),
-    Int8 {
-        rows: usize,
-        cols: usize,
-        scales: Vec<f32>,
-        data: Vec<i8>,
-    },
-}
-
-impl LinearMatrix {
-    fn from_reader_q4(
-        r: &mut BinaryReader<'_>,
-        rows: usize,
-        cols: usize,
-    ) -> Result<Self, &'static str> {
-        Ok(Self::Q4(Q4Linear::from_reader(
-            r,
-            rows,
-            cols,
-            Q4_GROUP_SIZE,
-            false,
-        )?))
-    }
-
-    fn from_reader_i8(
-        r: &mut BinaryReader<'_>,
-        rows: usize,
-        cols: usize,
-    ) -> Result<Self, &'static str> {
-        let scales = r.vec_f16_as_f32(rows)?;
-        let len = rows.checked_mul(cols).ok_or("tclip: i8 matrix overflow")?;
-        let data: Vec<i8> = r.take(len)?.iter().map(|&b| b as i8).collect();
-        Ok(Self::Int8 {
-            rows,
-            cols,
-            scales,
-            data,
-        })
-    }
-
-    fn linear_batch(
-        &self,
-        x: &[f32],
-        seq_len: usize,
-        bias: &[f32],
-        out: &mut [f32],
-        scratch: &mut Vec<f32>,
-    ) {
-        match self {
-            Self::Q4(m) => m.linear_batch(x, seq_len, Some(bias), out, scratch),
-            Self::Int8 {
-                rows,
-                cols,
-                scales,
-                data,
-            } => {
-                linear_q8_per_channel_batch_with_scratch(
-                    x,
-                    *cols,
-                    seq_len,
-                    *cols,
-                    data,
-                    scales,
-                    *rows,
-                    Some(bias),
-                    out,
-                    false,
-                    scratch,
-                );
-            }
-        }
-    }
-}
-
-#[derive(Debug, Clone)]
 struct ClipEncoderLayer {
     ln1_w: Vec<f32>,
     ln1_b: Vec<f32>,
@@ -135,9 +56,9 @@ struct ClipEncoderLayer {
     o_b: Vec<f32>,
     ln2_w: Vec<f32>,
     ln2_b: Vec<f32>,
-    fc1_w: LinearMatrix,
+    fc1_w: QuantLinear,
     fc1_b: Vec<f32>,
-    fc2_w: LinearMatrix,
+    fc2_w: QuantLinear,
     fc2_b: Vec<f32>,
 }
 
@@ -161,15 +82,15 @@ impl ClipEncoderLayer {
         let ln2_w = r.vec_f32(hidden)?;
         let ln2_b = r.vec_f32(hidden)?;
         let fc1_w = if mlp_i8 {
-            LinearMatrix::from_reader_i8(r, intermediate, hidden)?
+            QuantLinear::from_reader_q8_f16(r, intermediate, hidden)?
         } else {
-            LinearMatrix::from_reader_q4(r, intermediate, hidden)?
+            QuantLinear::from_reader_q4(r, intermediate, hidden, Q4_GROUP_SIZE, false)?
         };
         let fc1_b = r.vec_f32(intermediate)?;
         let fc2_w = if mlp_i8 {
-            LinearMatrix::from_reader_i8(r, hidden, intermediate)?
+            QuantLinear::from_reader_q8_f16(r, hidden, intermediate)?
         } else {
-            LinearMatrix::from_reader_q4(r, hidden, intermediate)?
+            QuantLinear::from_reader_q4(r, hidden, intermediate, Q4_GROUP_SIZE, false)?
         };
         let fc2_b = r.vec_f32(hidden)?;
         Ok(Self {
@@ -636,55 +557,18 @@ fn preprocess_rgba_to_clip_chw(
     height: usize,
     target: usize,
 ) -> Vec<f32> {
-    let inv255 = 1.0f32 / 255.0;
-    if width == target && height == target {
-        let plane = target * target;
-        let mut chw = vec![0.0f32; 3 * plane];
-        let (r_plane, gb) = chw.split_at_mut(plane);
-        let (g_plane, b_plane) = gb.split_at_mut(plane);
-        for i in 0..plane {
-            let base = i * 4;
-            r_plane[i] = (f32::from(rgba[base]) * inv255 - CLIP_MEAN[0]) * CLIP_INV_STD[0];
-            g_plane[i] = (f32::from(rgba[base + 1]) * inv255 - CLIP_MEAN[1]) * CLIP_INV_STD[1];
-            b_plane[i] = (f32::from(rgba[base + 2]) * inv255 - CLIP_MEAN[2]) * CLIP_INV_STD[2];
-        }
-        return chw;
-    }
-
-    let src_plane = width * height;
-    let mut src_chw = vec![0.0f32; 3 * src_plane];
-    {
-        let (r_plane, gb) = src_chw.split_at_mut(src_plane);
-        let (g_plane, b_plane) = gb.split_at_mut(src_plane);
-        for i in 0..src_plane {
-            let base = i * 4;
-            r_plane[i] = f32::from(rgba[base]) * inv255;
-            g_plane[i] = f32::from(rgba[base + 1]) * inv255;
-            b_plane[i] = f32::from(rgba[base + 2]) * inv255;
-        }
-    }
-
-    let dst_plane = target * target;
-    let mut resized = vec![0.0f32; 3 * dst_plane];
-    bilinear_resize_2d_f32(
-        &src_chw,
-        3,
-        height,
+    let mut chw = vec![0.0f32; 3 * target * target];
+    rgba_to_chw_bilinear_norm(
+        rgba,
         width,
+        height,
         target,
         target,
-        ResizeMode::PytorchHalfPixel,
-        &mut resized,
+        &RgbaNorm::CLIP,
+        true,
+        &mut chw,
     );
-
-    for (c, plane) in resized.chunks_exact_mut(dst_plane).enumerate() {
-        let mean = CLIP_MEAN[c];
-        let inv_std = CLIP_INV_STD[c];
-        for v in plane {
-            *v = (*v - mean) * inv_std;
-        }
-    }
-    resized
+    chw
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -782,16 +666,26 @@ fn run_transformer_layers(
             );
         }
 
-        layer
-            .fc1_w
-            .linear_batch(&norm_buf, seq_len, &layer.fc1_b, &mut mid, scratch);
+        layer.fc1_w.linear_batch_with_xq(
+            &norm_buf,
+            seq_len,
+            Some(&layer.fc1_b),
+            &mut mid,
+            &mut xq_buf,
+            scratch,
+        );
         match activation {
             ClipActivation::Gelu => gelu_exact_inplace(&mut mid),
             ClipActivation::QuickGelu => quick_gelu_inplace(&mut mid),
         }
-        layer
-            .fc2_w
-            .linear_batch(&mid, seq_len, &layer.fc2_b, &mut proj, scratch);
+        layer.fc2_w.linear_batch_with_xq(
+            &mid,
+            seq_len,
+            Some(&layer.fc2_b),
+            &mut proj,
+            &mut xq_buf,
+            scratch,
+        );
         add_slice_f32(tokens, &proj);
     }
 }
