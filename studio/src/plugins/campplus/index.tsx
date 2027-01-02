@@ -1,6 +1,5 @@
 import { Fingerprint } from "lucide-react";
-import type { ZooModelPlugin } from "../types";
-import { CamPlusPlusWorkspace } from "./CamPlusPlusWorkspace";
+import { lazyWorkspace, type ZooModelPlugin } from "../types";
 
 export const campplusPlugin: ZooModelPlugin = {
   id: "campplus",
@@ -44,5 +43,5 @@ export const campplusPlugin: ZooModelPlugin = {
   ],
   trainCommand:
     "curl -fsSL https://huggingface.co/mlpupil/tensa-zoo-models/resolve/main/campplus_voxceleb_i8.camp -o studio/public/models/campplus_voxceleb_i8.camp",
-  Component: CamPlusPlusWorkspace,
+  Component: lazyWorkspace(() => import("./CamPlusPlusWorkspace"), "CamPlusPlusWorkspace"),
 };

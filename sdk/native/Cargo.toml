@@ -1,0 +1,47 @@
+[workspace]
+
+[package]
+name = "tensa-zoo-ffi"
+description = "Cross-platform C/Swift/Kotlin Native FFI SDK for pure-Rust tensa-zoo edge AI engines"
+version = "0.2.0"
+authors = ["Tyr Chen <tyr.chen@gmail.com>"]
+edition = "2024"
+rust-version = "1.88"
+license-file = "../../LICENSE"
+repository = "https://github.com/tyrchen/tensa-zoo"
+homepage = "https://tyrchen.github.io/tensa-zoo/"
+publish = false
+
+[lib]
+name = "tensa_zoo_ffi"
+crate-type = ["cdylib", "staticlib", "rlib"]
+
+[dependencies]
+bge-zh-core = { path = "../../models/bge-zh/core" }
+gtcrn-core = { path = "../../models/gtcrn/core" }
+openwakeword-core = { path = "../../models/openwakeword/core" }
+realesrgan-core = { path = "../../models/realesrgan/core" }
+silero-vad-core = { path = "../../models/silero-vad/core" }
+tinystories-core = { path = "../../models/tinystories/core" }
+yunet-core = { path = "../../models/yunet/core" }
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+codegen-units = 1
+panic = "unwind"
+
+[lints.rust]
+missing_docs = "warn"
+missing_debug_implementations = "warn"
+rust_2024_compatibility = { level = "warn", priority = -1 }
+
+[lints.clippy]
+undocumented_unsafe_blocks = "deny"
+dbg_macro = "warn"
+expect_used = "warn"
+print_stderr = "warn"
+print_stdout = "warn"
+todo = "warn"
+unimplemented = "warn"
+unwrap_used = "warn"

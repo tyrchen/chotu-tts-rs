@@ -1,6 +1,5 @@
 import { Scan } from "lucide-react";
-import type { ZooModelPlugin } from "../types";
-import { YoloxNanoWorkspace } from "./YoloxNanoWorkspace";
+import { lazyWorkspace, type ZooModelPlugin } from "../types";
 
 export const yoloxNanoPlugin: ZooModelPlugin = {
   id: "yolox-nano",
@@ -44,5 +43,5 @@ export const yoloxNanoPlugin: ZooModelPlugin = {
   ],
   trainCommand:
     "bun models/yolox-nano/web/scripts/convert-onnx.ts yolox_nano.onnx studio/public/models/yolox_nano_i8.yolox i8",
-  Component: YoloxNanoWorkspace,
+  Component: lazyWorkspace(() => import("./YoloxNanoWorkspace"), "YoloxNanoWorkspace"),
 };

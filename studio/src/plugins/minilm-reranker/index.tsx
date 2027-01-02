@@ -1,6 +1,5 @@
 import { ArrowUpDown } from "lucide-react";
-import type { ZooModelPlugin } from "../types";
-import { MiniLmRerankerWorkspace } from "./MiniLmRerankerWorkspace";
+import { lazyWorkspace, type ZooModelPlugin } from "../types";
 
 export const minilmRerankerPlugin: ZooModelPlugin = {
   id: "minilm-reranker",
@@ -44,5 +43,5 @@ export const minilmRerankerPlugin: ZooModelPlugin = {
   ],
   trainCommand:
     "curl -fsSL https://huggingface.co/mlpupil/tensa-zoo-models/resolve/main/minilm_l6_reranker_q4.rerank -o studio/public/models/minilm_l6_reranker_q4.rerank",
-  Component: MiniLmRerankerWorkspace,
+  Component: lazyWorkspace(() => import("./MiniLmRerankerWorkspace"), "MiniLmRerankerWorkspace"),
 };

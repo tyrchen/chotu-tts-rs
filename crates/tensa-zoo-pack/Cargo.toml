@@ -5,6 +5,7 @@ version.workspace = true
 authors.workspace = true
 edition.workspace = true
 license-file.workspace = true
+readme = "../../README.md"
 repository.workspace = true
 homepage.workspace = true
 rust-version.workspace = true
@@ -12,7 +13,7 @@ keywords = ["tensa", "safetensors", "quantization", "edge-ai", "wasm"]
 categories = ["command-line-utilities", "science"]
 
 [dependencies]
-tensa-zoo-rt = { path = "../tensa-zoo-rt" }
+tensa-zoo-rt = { version = "0.2.0", path = "../tensa-zoo-rt" }
 
 [dev-dependencies]
 bge-zh-core = { path = "../../models/bge-zh/core" }

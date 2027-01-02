@@ -1,6 +1,5 @@
 import { ScanText } from "lucide-react";
-import type { ZooModelPlugin } from "../types";
-import { PpOcrv5Workspace } from "./PpOcrv5Workspace";
+import { lazyWorkspace, type ZooModelPlugin } from "../types";
 
 export const ppOcrv5Plugin: ZooModelPlugin = {
   id: "pp-ocrv5",
@@ -44,5 +43,5 @@ export const ppOcrv5Plugin: ZooModelPlugin = {
   ],
   trainCommand:
     "curl -fsSL https://huggingface.co/mlpupil/tensa-zoo-models/resolve/main/pp_ocrv5_mobile_i8.pocr -o studio/public/models/pp_ocrv5_mobile_i8.pocr",
-  Component: PpOcrv5Workspace,
+  Component: lazyWorkspace(() => import("./PpOcrv5Workspace"), "PpOcrv5Workspace"),
 };

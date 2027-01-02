@@ -1,6 +1,5 @@
 import { Search } from "lucide-react";
-import type { ZooModelPlugin } from "../types";
-import { BgeZhWorkspace } from "./BgeZhWorkspace";
+import { lazyWorkspace, type ZooModelPlugin } from "../types";
 
 export const bgeZhPlugin: ZooModelPlugin = {
   id: "bge-zh",
@@ -44,5 +43,5 @@ export const bgeZhPlugin: ZooModelPlugin = {
   ],
   trainCommand:
     "bun models/bge-zh/web/scripts/convert-safetensors.ts model.safetensors vocab.txt studio/public/models/bge_small_zh_v15_q4.bge q4",
-  Component: BgeZhWorkspace,
+  Component: lazyWorkspace(() => import("./BgeZhWorkspace"), "BgeZhWorkspace"),
 };

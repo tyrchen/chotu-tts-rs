@@ -1,6 +1,5 @@
 import { Activity } from "lucide-react";
-import type { ZooModelPlugin } from "../types";
-import { RtmPoseWorkspace } from "./RtmPoseWorkspace";
+import { lazyWorkspace, type ZooModelPlugin } from "../types";
 
 export const rtmposePlugin: ZooModelPlugin = {
   id: "rtmpose",
@@ -44,5 +43,5 @@ export const rtmposePlugin: ZooModelPlugin = {
   ],
   trainCommand:
     "curl -fsSL https://huggingface.co/mlpupil/tensa-zoo-models/resolve/main/rtmpose_t_i8.rpose -o studio/public/models/rtmpose_t_i8.rpose",
-  Component: RtmPoseWorkspace,
+  Component: lazyWorkspace(() => import("./RtmPoseWorkspace"), "RtmPoseWorkspace"),
 };

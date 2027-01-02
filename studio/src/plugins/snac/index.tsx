@@ -1,6 +1,5 @@
 import { Radio } from "lucide-react";
-import type { ZooModelPlugin } from "../types";
-import { SnacWorkspace } from "./SnacWorkspace";
+import { lazyWorkspace, type ZooModelPlugin } from "../types";
 
 export const snacPlugin: ZooModelPlugin = {
   id: "snac",
@@ -44,5 +43,5 @@ export const snacPlugin: ZooModelPlugin = {
   ],
   trainCommand:
     "curl -fsSL https://huggingface.co/mlpupil/tensa-zoo-models/resolve/main/snac_24khz_i8.snac -o studio/public/models/snac_24khz_i8.snac",
-  Component: SnacWorkspace,
+  Component: lazyWorkspace(() => import("./SnacWorkspace"), "SnacWorkspace"),
 };

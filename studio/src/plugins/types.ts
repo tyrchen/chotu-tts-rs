@@ -1,5 +1,5 @@
 import type { LucideIcon } from "lucide-react";
-import type { ComponentType } from "react";
+import { lazy, type ComponentType, type LazyExoticComponent } from "react";
 import type { LocalizedText } from "../i18n";
 
 export type ModelCategory = "tts" | "asr" | "vad" | "audio" | "vision" | "nlp";
@@ -13,6 +13,20 @@ export interface PluginMetric {
 export interface PluginWorkspaceProps {
   /** Navigate to another Studio plugin or route. */
   readonly onNavigate: (route: string) => void;
+}
+
+/**
+ * Wraps a named workspace export in `React.lazy()` so Vite emits an isolated
+ * async chunk per Studio model plugin.
+ */
+export function lazyWorkspace<
+  K extends string,
+  M extends Record<K, ComponentType<PluginWorkspaceProps>>,
+>(
+  loader: () => Promise<M>,
+  exportName: K,
+): LazyExoticComponent<ComponentType<PluginWorkspaceProps>> {
+  return lazy(() => loader().then((m) => ({ default: m[exportName] })));
 }
 
 /**

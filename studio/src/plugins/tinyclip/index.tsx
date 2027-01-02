@@ -1,6 +1,5 @@
 import { ScanSearch } from "lucide-react";
-import type { ZooModelPlugin } from "../types";
-import { TinyClipWorkspace } from "./TinyClipWorkspace";
+import { lazyWorkspace, type ZooModelPlugin } from "../types";
 
 export const tinyclipPlugin: ZooModelPlugin = {
   id: "tinyclip",
@@ -44,5 +43,5 @@ export const tinyclipPlugin: ZooModelPlugin = {
   ],
   trainCommand:
     "curl -fsSL https://huggingface.co/mlpupil/tensa-zoo-models/resolve/main/tinyclip_vit8m_q4.tclip -o studio/public/models/tinyclip_vit8m_q4.tclip",
-  Component: TinyClipWorkspace,
+  Component: lazyWorkspace(() => import("./TinyClipWorkspace"), "TinyClipWorkspace"),
 };

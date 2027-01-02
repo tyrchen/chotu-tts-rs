@@ -1,6 +1,5 @@
 import { ScanFace } from "lucide-react";
-import type { ZooModelPlugin } from "../types";
-import { YuNetWorkspace } from "./YuNetWorkspace";
+import { lazyWorkspace, type ZooModelPlugin } from "../types";
 
 export const yunetPlugin: ZooModelPlugin = {
   id: "yunet",
@@ -39,5 +38,5 @@ export const yunetPlugin: ZooModelPlugin = {
   ],
   trainCommand:
     "curl -fsSL https://huggingface.co/mlpupil/tensa-zoo-models/resolve/main/yunet_2023mar_fp16.ynet -o studio/public/models/yunet_2023mar_fp16.ynet",
-  Component: YuNetWorkspace,
+  Component: lazyWorkspace(() => import("./YuNetWorkspace"), "YuNetWorkspace"),
 };

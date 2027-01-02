@@ -1,6 +1,5 @@
 import { Mic } from "lucide-react";
-import type { ZooModelPlugin } from "../types";
-import { TinyAsrWorkspace } from "./TinyAsrWorkspace";
+import { lazyWorkspace, type ZooModelPlugin } from "../types";
 
 export const tinyAsrPlugin: ZooModelPlugin = {
   id: "tinyasr",
@@ -36,5 +35,5 @@ export const tinyAsrPlugin: ZooModelPlugin = {
   ],
   trainCommand:
     "cargo run --release --manifest-path models/tinyasr/train/Cargo.toml -- --help",
-  Component: TinyAsrWorkspace,
+  Component: lazyWorkspace(() => import("./TinyAsrWorkspace"), "TinyAsrWorkspace"),
 };
