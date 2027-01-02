@@ -1,7 +1,10 @@
 import {
   createInitialModelStatus,
   DEFAULT_SETTINGS,
+  isAutoTranslateEnabled,
   normalizeGlossary,
+  resolveDomainDisplayMode,
+  withDomainPref,
   type BackgroundToPopupMessage,
   type DisplayMode,
   type ExtensionSettings,
@@ -26,6 +29,8 @@ const STRINGS: Record<
     bilingual: string;
     replace: string;
     workers: string;
+    autoTranslateSite: string;
+    siteUnavailable: string;
     glossaryTitle: string;
     glossarySourcePlaceholder: string;
     glossaryTargetPlaceholder: string;
@@ -53,6 +58,8 @@ const STRINGS: Record<
     bilingual: "Bilingual",
     replace: "Chinese Only",
     workers: "Workers",
+    autoTranslateSite: "Auto-translate this site",
+    siteUnavailable: "Unavailable on browser pages",
     glossaryTitle: "Custom Glossary",
     glossarySourcePlaceholder: "English term",
     glossaryTargetPlaceholder: "中文译法",
@@ -80,6 +87,8 @@ const STRINGS: Record<
     bilingual: "双语对照",
     replace: "仅显示中文",
     workers: "并发线程",
+    autoTranslateSite: "本站自动翻译",
+    siteUnavailable: "浏览器内置页面不可用",
     glossaryTitle: "自定义术语表",
     glossarySourcePlaceholder: "英文术语",
     glossaryTargetPlaceholder: "中文译法",
@@ -128,11 +137,14 @@ const elGlossaryTarget = $<HTMLInputElement>("glossaryTarget");
 const elGlossaryAddBtn = $<HTMLButtonElement>("glossaryAddBtn");
 const elGlossaryList = $<HTMLUListElement>("glossaryList");
 const elGlossaryEmpty = $<HTMLParagraphElement>("glossaryEmpty");
+const elSiteHostname = $<HTMLSpanElement>("siteHostname");
+const elAutoTranslateToggle = $<HTMLInputElement>("autoTranslateToggle");
 const workerBtns = Array.from(document.querySelectorAll<HTMLButtonElement>(".worker-btn"));
 
 let settings: ExtensionSettings = DEFAULT_SETTINGS;
 let modelStatus: ModelStatus = createInitialModelStatus(DEFAULT_SETTINGS.workerCount);
 let tabState: TabTranslationState | null = null;
+let activeHostname: string | null = null;
 
 function sendBg<R = unknown>(msg: PopupToBackgroundMessage): Promise<R> {
   return chrome.runtime.sendMessage<PopupToBackgroundMessage, R>(msg);
@@ -155,6 +167,7 @@ function renderI18n(): void {
   setByKey("subtitle", s.subtitle);
   setByKey("displayMode", s.displayMode);
   setByKey("workers", s.workers);
+  setByKey("autoTranslateSite", s.autoTranslateSite);
   setByKey("glossaryTitle", s.glossaryTitle);
   setByKey("offlineBadge", s.offlineBadge);
 
@@ -290,14 +303,26 @@ function render(): void {
   elErrorBanner.hidden = !errText;
   elErrorBanner.textContent = errText;
 
-  // Display mode toggle
-  elModeBilingual.classList.toggle("active", settings.displayMode === "bilingual");
-  elModeReplace.classList.toggle("active", settings.displayMode === "replace");
+  // Display mode toggle (domain-remembered with global fallback)
+  const effectiveMode = resolveDomainDisplayMode(settings, activeHostname);
+  elModeBilingual.classList.toggle("active", effectiveMode === "bilingual");
+  elModeReplace.classList.toggle("active", effectiveMode === "replace");
 
   // Worker pool selector
   for (const btn of workerBtns) {
     const val = Number(btn.dataset.workers);
     btn.classList.toggle("active", val === settings.workerCount);
+  }
+
+  // Per-domain auto-translate toggle
+  if (activeHostname) {
+    elSiteHostname.textContent = activeHostname;
+    elAutoTranslateToggle.disabled = false;
+    elAutoTranslateToggle.checked = isAutoTranslateEnabled(settings, activeHostname);
+  } else {
+    elSiteHostname.textContent = s.siteUnavailable;
+    elAutoTranslateToggle.disabled = true;
+    elAutoTranslateToggle.checked = false;
   }
 
   renderGlossary();
@@ -340,21 +365,48 @@ elRestoreBtn.addEventListener("click", () => {
 });
 
 const handleModeClick = (mode: DisplayMode): void => {
-  if (settings.displayMode === mode) return;
-  settings = { ...settings, displayMode: mode };
+  const effectiveMode = resolveDomainDisplayMode(settings, activeHostname);
+  if (effectiveMode === mode) return;
+  settings = activeHostname
+    ? withDomainPref({ ...settings, displayMode: mode }, activeHostname, { displayMode: mode })
+    : { ...settings, displayMode: mode };
   render();
-  void sendBg<{ settings?: ExtensionSettings }>({
+  void sendBg<{ settings?: ExtensionSettings; activeHostname?: string | null }>({
     target: "background",
     type: "setDisplayMode",
     displayMode: mode,
+    hostname: activeHostname,
   }).then((res) => {
     if (res?.settings) settings = res.settings;
+    if (res?.activeHostname !== undefined) activeHostname = res.activeHostname;
     render();
   });
 };
 
 elModeBilingual.addEventListener("click", () => handleModeClick("bilingual"));
 elModeReplace.addEventListener("click", () => handleModeClick("replace"));
+
+elAutoTranslateToggle.addEventListener("change", () => {
+  if (!activeHostname) return;
+  const enabled = elAutoTranslateToggle.checked;
+  settings = withDomainPref(settings, activeHostname, { autoTranslate: enabled });
+  render();
+  void sendBg<{
+    settings?: ExtensionSettings;
+    tabState?: TabTranslationState | null;
+    activeHostname?: string | null;
+  }>({
+    target: "background",
+    type: "setDomainAutoTranslate",
+    hostname: activeHostname,
+    enabled,
+  }).then((res) => {
+    if (res?.settings) settings = res.settings;
+    if (res?.tabState !== undefined) tabState = res.tabState;
+    if (res?.activeHostname !== undefined) activeHostname = res.activeHostname;
+    render();
+  });
+});
 
 for (const btn of workerBtns) {
   btn.addEventListener("click", () => {
@@ -419,6 +471,9 @@ chrome.runtime.onMessage.addListener((raw) => {
   if (msg.tabState) {
     tabState = msg.tabState;
   }
+  if (msg.activeHostname !== undefined) {
+    activeHostname = msg.activeHostname;
+  }
   render();
   return false;
 });
@@ -428,6 +483,7 @@ void sendBg<{
   settings?: ExtensionSettings;
   modelStatus?: ModelStatus;
   tabState?: TabTranslationState | null;
+  activeHostname?: string | null;
 }>({
   target: "background",
   type: "getState",
@@ -435,5 +491,6 @@ void sendBg<{
   if (res?.settings) settings = res.settings;
   if (res?.modelStatus) modelStatus = res.modelStatus;
   if (res?.tabState !== undefined) tabState = res.tabState;
+  if (res?.activeHostname !== undefined) activeHostname = res.activeHostname;
   render();
 });

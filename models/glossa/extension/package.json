@@ -1,11 +1,12 @@
 {
   "name": "glossa-chrome-extension",
-  "version": "0.1.0",
+  "version": "0.2.0",
   "private": true,
   "description": "Zero-backend Manifest V3 Chrome Extension for offline EN→ZH bilingual web-page translation powered by Glossa V5 WebAssembly SIMD128",
   "type": "module",
   "scripts": {
     "build": "bun run build.ts",
+    "package": "bun run build.ts --package",
     "typecheck": "tsc --noEmit",
     "test": "bun test"
   },

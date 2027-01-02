@@ -34,13 +34,23 @@ interface CompiledAssets {
   readonly relaxed: boolean;
 }
 
+interface SnippetOutcome {
+  readonly ok: boolean;
+  readonly translated?: string;
+  readonly tokens?: number;
+  readonly elapsedMs?: number;
+  readonly error?: string;
+}
+
 interface ActiveJob {
   readonly jobId: number;
   readonly tabId: number;
-  readonly blocks: readonly TranslationBlockPayload[];
+  readonly totalBlocks: number;
   readonly mode: DecodeMode;
   readonly startedAt: number;
-  nextIdx: number;
+  readonly isSnippet: boolean;
+  readonly onComplete?: (result: SnippetOutcome) => void;
+  pending: TranslationBlockPayload[];
   completedBlocks: number;
   totalTokens: number;
   cancelled: boolean;
@@ -54,6 +64,7 @@ let currentGlossary: readonly GlossaryEntry[] = [];
 let status: ModelStatus = createInitialModelStatus(targetWorkers);
 const jobs = new Map<number, ActiveJob>();
 let activeJobOrder: number[] = [];
+let nextSnippetJobId = -1;
 
 function emitToBackground(msg: OffscreenToBackgroundMessage): void {
   chrome.runtime.sendMessage(msg).catch(() => {
@@ -97,7 +108,7 @@ function nextPendingJob(): ActiveJob | null {
   while (activeJobOrder.length > 0) {
     const id = activeJobOrder[0]!;
     const job = jobs.get(id);
-    if (!job || job.cancelled || job.nextIdx >= job.blocks.length) {
+    if (!job || job.cancelled || job.pending.length === 0) {
       activeJobOrder.shift();
       continue;
     }
@@ -113,8 +124,8 @@ function dispatchNext(slot: WorkerSlot): void {
   const job = nextPendingJob();
   if (!job) return;
 
-  const block = job.blocks[job.nextIdx]!;
-  job.nextIdx += 1;
+  const block = job.pending.shift();
+  if (!block) return;
   slot.busy = true;
 
   const req: OffscreenToWorkerMessage = {
@@ -123,9 +134,35 @@ function dispatchNext(slot: WorkerSlot): void {
     blockId: block.id,
     text: block.text,
     mode: job.mode,
-    usePrevContext: true,
+    usePrevContext: !job.isSnippet,
   };
   slot.worker.postMessage(req);
+}
+
+function hoistPendingBlocks(tabId: number, blockIds: readonly string[]): void {
+  if (blockIds.length === 0) return;
+  const rank = new Map<string, number>();
+  for (let i = 0; i < blockIds.length; i += 1) {
+    rank.set(blockIds[i]!, i);
+  }
+  for (const job of jobs.values()) {
+    if (job.isSnippet || job.cancelled || job.tabId !== tabId || job.pending.length <= 1) {
+      continue;
+    }
+    const promoted: TranslationBlockPayload[] = [];
+    const rest: TranslationBlockPayload[] = [];
+    for (const block of job.pending) {
+      if (rank.has(block.id)) {
+        promoted.push(block);
+      } else {
+        rest.push(block);
+      }
+    }
+    if (promoted.length > 0) {
+      promoted.sort((a, b) => (rank.get(a.id) ?? 0) - (rank.get(b.id) ?? 0));
+      job.pending = [...promoted, ...rest];
+    }
+  }
 }
 
 function drainQueue(): void {
@@ -204,31 +241,42 @@ function spawnWorker(id: number): Promise<void> {
           job.completedBlocks += 1;
           job.totalTokens += msg.tokens;
 
-          emitToBackground({
-            target: "background",
-            type: "blockTranslated",
-            jobId: job.jobId,
-            tabId: job.tabId,
-            blockId: msg.blockId,
-            translated: msg.translated,
-            tokens: msg.tokens,
-            completedBlocks: job.completedBlocks,
-            totalBlocks: job.blocks.length,
-          });
-
-          if (job.completedBlocks >= job.blocks.length) {
+          if (job.isSnippet) {
             const elapsedMs = performance.now() - job.startedAt;
             jobs.delete(job.jobId);
-            emitToBackground({
-              target: "background",
-              type: "jobDone",
-              jobId: job.jobId,
-              tabId: job.tabId,
-              completedBlocks: job.completedBlocks,
-              totalBlocks: job.blocks.length,
-              totalTokens: job.totalTokens,
+            job.onComplete?.({
+              ok: true,
+              translated: msg.translated,
+              tokens: msg.tokens,
               elapsedMs,
             });
+          } else {
+            emitToBackground({
+              target: "background",
+              type: "blockTranslated",
+              jobId: job.jobId,
+              tabId: job.tabId,
+              blockId: msg.blockId,
+              translated: msg.translated,
+              tokens: msg.tokens,
+              completedBlocks: job.completedBlocks,
+              totalBlocks: job.totalBlocks,
+            });
+
+            if (job.completedBlocks >= job.totalBlocks) {
+              const elapsedMs = performance.now() - job.startedAt;
+              jobs.delete(job.jobId);
+              emitToBackground({
+                target: "background",
+                type: "jobDone",
+                jobId: job.jobId,
+                tabId: job.tabId,
+                completedBlocks: job.completedBlocks,
+                totalBlocks: job.totalBlocks,
+                totalTokens: job.totalTokens,
+                elapsedMs,
+              });
+            }
           }
         }
         drainQueue();
@@ -246,13 +294,17 @@ function spawnWorker(id: number): Promise<void> {
           if (job && !job.cancelled) {
             job.cancelled = true;
             jobs.delete(job.jobId);
-            emitToBackground({
-              target: "background",
-              type: "jobError",
-              jobId: job.jobId,
-              tabId: job.tabId,
-              message: msg.message,
-            });
+            if (job.isSnippet) {
+              job.onComplete?.({ ok: false, error: msg.message });
+            } else {
+              emitToBackground({
+                target: "background",
+                type: "jobError",
+                jobId: job.jobId,
+                tabId: job.tabId,
+                message: msg.message,
+              });
+            }
           }
         }
         drainQueue();
@@ -522,6 +574,52 @@ chrome.runtime.onMessage.addListener((raw, _sender, sendResponse) => {
     return true;
   }
 
+  if (msg.type === "prioritizeBlocks") {
+    hoistPendingBlocks(msg.tabId, msg.blockIds);
+    drainQueue();
+    sendResponse({ ok: true });
+    return false;
+  }
+
+  if (msg.type === "translateSnippet") {
+    void (async () => {
+      try {
+        await ensureEngineReady(msg.workerCount, msg.glossary);
+        const text = msg.text.replace(/\s+/g, " ").trim();
+        if (!text) {
+          sendResponse({ ok: false, error: "Empty selection text." });
+          return;
+        }
+        const jobId = nextSnippetJobId--;
+        const job: ActiveJob = {
+          jobId,
+          tabId: -1,
+          totalBlocks: 1,
+          mode: msg.mode ?? "auto",
+          startedAt: performance.now(),
+          isSnippet: true,
+          pending: [{ id: `snippet-${Math.abs(jobId)}`, text }],
+          completedBlocks: 0,
+          totalTokens: 0,
+          cancelled: false,
+          onComplete: (outcome) => {
+            sendResponse(outcome);
+          },
+        };
+        jobs.set(jobId, job);
+        // Priority-insert snippets ahead of background offscreen page blocks.
+        activeJobOrder.unshift(jobId);
+        drainQueue();
+      } catch (err) {
+        sendResponse({
+          ok: false,
+          error: err instanceof Error ? err.message : String(err),
+        });
+      }
+    })();
+    return true;
+  }
+
   if (msg.type === "translateBatch") {
     void (async () => {
       try {
@@ -543,7 +641,7 @@ chrome.runtime.onMessage.addListener((raw, _sender, sendResponse) => {
 
         // Cancel any superseded in-flight job for the same tab.
         for (const existing of jobs.values()) {
-          if (existing.tabId === msg.tabId) {
+          if (!existing.isSnippet && existing.tabId === msg.tabId) {
             existing.cancelled = true;
             jobs.delete(existing.jobId);
           }
@@ -552,10 +650,11 @@ chrome.runtime.onMessage.addListener((raw, _sender, sendResponse) => {
         const job: ActiveJob = {
           jobId: msg.jobId,
           tabId: msg.tabId,
-          blocks: msg.blocks,
+          totalBlocks: msg.blocks.length,
           mode: msg.mode ?? "auto",
           startedAt: performance.now(),
-          nextIdx: 0,
+          isSnippet: false,
+          pending: [...msg.blocks],
           completedBlocks: 0,
           totalTokens: 0,
           cancelled: false,

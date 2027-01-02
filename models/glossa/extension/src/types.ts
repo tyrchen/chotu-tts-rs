@@ -27,11 +27,19 @@ export interface GlossaryEntry {
   readonly target: string;
 }
 
+export interface DomainPref {
+  readonly displayMode?: DisplayMode;
+  readonly autoTranslate?: boolean;
+}
+
+export type DomainPrefsMap = Readonly<Record<string, DomainPref>>;
+
 export interface ExtensionSettings {
   readonly displayMode: DisplayMode;
   readonly workerCount: WorkerCount;
   readonly glossary: readonly GlossaryEntry[];
   readonly uiLang: UiLang;
+  readonly domainPrefs: DomainPrefsMap;
 }
 
 export const DEFAULT_SETTINGS: ExtensionSettings = {
@@ -39,6 +47,7 @@ export const DEFAULT_SETTINGS: ExtensionSettings = {
   workerCount: 2,
   glossary: [],
   uiLang: "en",
+  domainPrefs: {},
 };
 
 export type ModelStage =
@@ -143,10 +152,118 @@ export function normalizeGlossary(
   return Array.from(byKey.values());
 }
 
-/** Normalizes persisted extension settings with safe defaults. */
+/**
+ * Extracts and normalizes an HTTP(S) hostname from a URL or bare host string.
+ * Returns `null` for internal browser schemes (`chrome:`, `about:`, `edge:`, etc.)
+ * or invalid inputs.
+ */
+export function normalizeHostname(input: unknown): string | null {
+  if (typeof input !== "string") return null;
+  const trimmed = input.trim();
+  if (!trimmed) return null;
+
+  let host = trimmed;
+  if (trimmed.includes("://")) {
+    try {
+      const parsed = new URL(trimmed);
+      if (parsed.protocol !== "http:" && parsed.protocol !== "https:") {
+        return null;
+      }
+      host = parsed.hostname;
+    } catch {
+      return null;
+    }
+  } else if (trimmed.includes("/") || /\s/.test(trimmed)) {
+    return null;
+  }
+
+  host = host.toLowerCase().replace(/\.+$/, "");
+  if (!host || host.includes(":")) return null;
+  return host;
+}
+
+/**
+ * Normalizes per-domain remembered preferences (`domainPrefs`), silently upgrading
+ * V1 stored settings (missing `domainPrefs`) to an empty record and dropping invalid
+ * or empty entries.
+ */
+export function normalizeDomainPrefs(raw: unknown): Record<string, DomainPref> {
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) {
+    return {};
+  }
+  const out: Record<string, DomainPref> = {};
+  for (const [rawHost, rawPref] of Object.entries(raw as Record<string, unknown>)) {
+    const host = normalizeHostname(rawHost);
+    if (!host || !rawPref || typeof rawPref !== "object" || Array.isArray(rawPref)) {
+      continue;
+    }
+    const rec = rawPref as Record<string, unknown>;
+    const displayMode: DisplayMode | undefined =
+      rec.displayMode === "bilingual" || rec.displayMode === "replace"
+        ? rec.displayMode
+        : undefined;
+    const autoTranslate = rec.autoTranslate === true ? true : undefined;
+
+    if (displayMode === undefined && autoTranslate === undefined) {
+      continue;
+    }
+    const normalized: DomainPref = {
+      ...(displayMode !== undefined ? { displayMode } : {}),
+      ...(autoTranslate !== undefined ? { autoTranslate } : {}),
+    };
+    out[host] = normalized;
+  }
+  return out;
+}
+
+/** Resolves the effective display mode for a domain, falling back to global `settings.displayMode`. */
+export function resolveDomainDisplayMode(
+  settings: ExtensionSettings,
+  hostnameOrUrl?: string | null,
+): DisplayMode {
+  const host = normalizeHostname(hostnameOrUrl);
+  if (!host) return settings.displayMode;
+  return settings.domainPrefs[host]?.displayMode ?? settings.displayMode;
+}
+
+/** Returns `true` if auto-translate is enabled for the given domain or URL. */
+export function isAutoTranslateEnabled(
+  settings: ExtensionSettings,
+  hostnameOrUrl?: string | null,
+): boolean {
+  const host = normalizeHostname(hostnameOrUrl);
+  if (!host) return false;
+  return settings.domainPrefs[host]?.autoTranslate === true;
+}
+
+/** Returns a new `ExtensionSettings` with a single domain's preference updated immutably. */
+export function withDomainPref(
+  settings: ExtensionSettings,
+  hostnameOrUrl: string,
+  patch: Partial<DomainPref>,
+): ExtensionSettings {
+  const host = normalizeHostname(hostnameOrUrl);
+  if (!host) return settings;
+  const nextPrefs: Record<string, DomainPref> = { ...settings.domainPrefs };
+  const prev = nextPrefs[host] ?? {};
+  const merged: Record<string, unknown> = {
+    ...prev,
+    ...patch,
+  };
+  if (patch.autoTranslate === false) {
+    delete merged.autoTranslate;
+  }
+  nextPrefs[host] = merged as DomainPref;
+  return normalizeSettings({
+    ...settings,
+    domainPrefs: nextPrefs,
+  });
+}
+
+/** Normalizes persisted extension settings with backward-compatible silent defaults. */
 export function normalizeSettings(raw: unknown): ExtensionSettings {
   if (!raw || typeof raw !== "object") {
-    return { ...DEFAULT_SETTINGS, glossary: [] };
+    return { ...DEFAULT_SETTINGS, glossary: [], domainPrefs: {} };
   }
   const rec = raw as Record<string, unknown>;
   const displayMode: DisplayMode =
@@ -157,7 +274,8 @@ export function normalizeSettings(raw: unknown): ExtensionSettings {
       : DEFAULT_SETTINGS.workerCount;
   const uiLang: UiLang = rec.uiLang === "zh" ? "zh" : "en";
   const glossary = normalizeGlossary(rec.glossary);
-  return { displayMode, workerCount, glossary, uiLang };
+  const domainPrefs = normalizeDomainPrefs(rec.domainPrefs);
+  return { displayMode, workerCount, glossary, uiLang, domainPrefs };
 }
 
 /** Messages sent from popup -> background service worker. */
@@ -165,12 +283,38 @@ export type PopupToBackgroundMessage =
   | { readonly target: "background"; readonly type: "getState" }
   | { readonly target: "background"; readonly type: "translateTab"; readonly tabId?: number }
   | { readonly target: "background"; readonly type: "restoreTab"; readonly tabId?: number }
-  | { readonly target: "background"; readonly type: "setDisplayMode"; readonly displayMode: DisplayMode }
+  | {
+      readonly target: "background";
+      readonly type: "setDisplayMode";
+      readonly displayMode: DisplayMode;
+      readonly hostname?: string | null;
+    }
+  | {
+      readonly target: "background";
+      readonly type: "setDomainAutoTranslate";
+      readonly hostname: string;
+      readonly enabled: boolean;
+    }
   | { readonly target: "background"; readonly type: "setWorkerCount"; readonly workerCount: WorkerCount }
   | { readonly target: "background"; readonly type: "setGlossary"; readonly glossary: readonly GlossaryEntry[] }
   | { readonly target: "background"; readonly type: "setUiLang"; readonly uiLang: UiLang }
   | { readonly target: "background"; readonly type: "warmModel" }
   | { readonly target: "background"; readonly type: "clearCache" };
+
+/** Messages sent from content script -> background service worker. */
+export type ContentToBackgroundMessage =
+  | { readonly target: "background"; readonly type: "translateSelection"; readonly text: string }
+  | {
+      readonly target: "background";
+      readonly type: "lockTerm";
+      readonly source: string;
+      readonly targetTerm: string;
+    }
+  | {
+      readonly target: "background";
+      readonly type: "prioritizeBlocks";
+      readonly blockIds: readonly string[];
+    };
 
 /** Messages sent from background -> offscreen document. */
 export type BackgroundToOffscreenMessage =
@@ -192,6 +336,20 @@ export type BackgroundToOffscreenMessage =
       readonly workerCount: WorkerCount;
       readonly glossary: readonly GlossaryEntry[];
       readonly mode?: DecodeMode;
+    }
+  | {
+      readonly target: "offscreen";
+      readonly type: "translateSnippet";
+      readonly text: string;
+      readonly workerCount: WorkerCount;
+      readonly glossary: readonly GlossaryEntry[];
+      readonly mode?: DecodeMode;
+    }
+  | {
+      readonly target: "offscreen";
+      readonly type: "prioritizeBlocks";
+      readonly tabId: number;
+      readonly blockIds: readonly string[];
     }
   | { readonly target: "offscreen"; readonly type: "cancelJob"; readonly jobId: number }
   | { readonly target: "offscreen"; readonly type: "clearCache" };
@@ -235,12 +393,14 @@ export type BackgroundToPopupMessage = {
   readonly settings: ExtensionSettings;
   readonly modelStatus: ModelStatus;
   readonly tabState: TabTranslationState | null;
+  readonly activeHostname: string | null;
 };
 
 /** Messages sent from background -> content script (via `chrome.tabs.sendMessage`). */
 export type BackgroundToContentMessage =
   | { readonly target: "content"; readonly type: "ping" }
   | { readonly target: "content"; readonly type: "extractBlocks"; readonly displayMode: DisplayMode }
+  | { readonly target: "content"; readonly type: "extractMatchingBlocks"; readonly term: string }
   | {
       readonly target: "content";
       readonly type: "applyBlock";

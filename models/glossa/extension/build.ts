@@ -1,10 +1,21 @@
-import { copyFileSync, existsSync, mkdirSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
-import { dirname, join, resolve } from "node:path";
-import { deflateSync } from "node:zlib";
+import {
+  copyFileSync,
+  existsSync,
+  mkdirSync,
+  readdirSync,
+  readFileSync,
+  rmSync,
+  statSync,
+  writeFileSync,
+} from "node:fs";
+import { dirname, join, relative, resolve } from "node:path";
+import { deflateRawSync, deflateSync } from "node:zlib";
 
 const ROOT = import.meta.dir;
 const DIST = resolve(ROOT, "dist");
 const WASM_SRC = resolve(ROOT, "../web/wasm");
+
+export const ZIP_FILENAME = "glossa-chrome-extension.zip";
 
 const REQUIRED_WASM_ASSETS = [
   "glossa_core.js",
@@ -26,12 +37,150 @@ function makeCrc32Table(): Uint32Array {
 
 const CRC_TABLE = makeCrc32Table();
 
-function crc32(bytes: Uint8Array): number {
+/** Computes standard IEEE 802.3 CRC-32 checksum used by both PNG and ZIP formats. */
+export function crc32(bytes: Uint8Array): number {
   let c = 0xffffffff;
   for (let i = 0; i < bytes.length; i += 1) {
     c = CRC_TABLE[(c ^ bytes[i]!) & 0xff]! ^ (c >>> 8);
   }
   return (c ^ 0xffffffff) >>> 0;
+}
+
+export interface ZipEntryInput {
+  readonly name: string;
+  readonly data: Uint8Array;
+}
+
+/**
+ * Builds a deterministic, spec-compliant ZIP archive using Node/Bun's built-in `node:zlib`
+ * (`DEFLATE` when smaller, `STORE` otherwise) with UTF-8 filenames and zero external dependencies.
+ */
+export function createZipArchive(entries: readonly ZipEntryInput[]): Uint8Array {
+  const encoder = new TextEncoder();
+  const sorted = [...entries].sort((a, b) => a.name.localeCompare(b.name));
+
+  // Fixed DOS timestamp: 2027-01-01 00:00:00 UTC for reproducible release artifacts.
+  const dosTime = 0;
+  const dosDate = ((2027 - 1980) << 9) | (1 << 5) | 1;
+
+  const localParts: Uint8Array[] = [];
+  const centralParts: Uint8Array[] = [];
+  let localOffset = 0;
+
+  for (const entry of sorted) {
+    const normalizedName = entry.name.replace(/\\/g, "/").replace(/^\/+/, "");
+    const nameBytes = encoder.encode(normalizedName);
+    const crc = crc32(entry.data);
+    const deflated = new Uint8Array(deflateRawSync(entry.data, { level: 9 }));
+
+    const useDeflate = deflated.length < entry.data.length;
+    const method = useDeflate ? 8 : 0;
+    const payload = useDeflate ? deflated : entry.data;
+
+    // Local File Header (30 bytes + filename)
+    const localHeader = new Uint8Array(30 + nameBytes.length);
+    const lv = new DataView(localHeader.buffer);
+    lv.setUint32(0, 0x04034b50, true);
+    lv.setUint16(4, 20, true); // version needed: 2.0
+    lv.setUint16(6, 0x0800, true); // UTF-8 filename flag
+    lv.setUint16(8, method, true);
+    lv.setUint16(10, dosTime, true);
+    lv.setUint16(12, dosDate, true);
+    lv.setUint32(14, crc, true);
+    lv.setUint32(18, payload.length, true);
+    lv.setUint32(22, entry.data.length, true);
+    lv.setUint16(26, nameBytes.length, true);
+    lv.setUint16(28, 0, true); // extra field length
+    localHeader.set(nameBytes, 30);
+
+    // Central Directory Header (46 bytes + filename)
+    const centralHeader = new Uint8Array(46 + nameBytes.length);
+    const cv = new DataView(centralHeader.buffer);
+    cv.setUint32(0, 0x02014b50, true);
+    cv.setUint16(4, 0x0314, true); // UNIX + v2.0
+    cv.setUint16(6, 20, true); // version needed: 2.0
+    cv.setUint16(8, 0x0800, true); // UTF-8 filename flag
+    cv.setUint16(10, method, true);
+    cv.setUint16(12, dosTime, true);
+    cv.setUint16(14, dosDate, true);
+    cv.setUint32(16, crc, true);
+    cv.setUint32(20, payload.length, true);
+    cv.setUint32(24, entry.data.length, true);
+    cv.setUint16(28, nameBytes.length, true);
+    cv.setUint16(30, 0, true); // extra length
+    cv.setUint16(32, 0, true); // comment length
+    cv.setUint16(34, 0, true); // disk number start
+    cv.setUint16(36, 0, true); // internal file attrs
+    cv.setUint32(38, (0o100644 << 16) >>> 0, true); // external attrs (-rw-r--r--)
+    cv.setUint32(42, localOffset, true);
+    centralHeader.set(nameBytes, 46);
+
+    localParts.push(localHeader, payload);
+    centralParts.push(centralHeader);
+    localOffset += localHeader.length + payload.length;
+  }
+
+  const centralSize = centralParts.reduce((acc, part) => acc + part.length, 0);
+
+  // End of Central Directory Record (22 bytes)
+  const eocd = new Uint8Array(22);
+  const ev = new DataView(eocd.buffer);
+  ev.setUint32(0, 0x06054b50, true);
+  ev.setUint16(4, 0, true); // disk number
+  ev.setUint16(6, 0, true); // central dir start disk
+  ev.setUint16(8, sorted.length, true);
+  ev.setUint16(10, sorted.length, true);
+  ev.setUint32(12, centralSize, true);
+  ev.setUint32(16, localOffset, true);
+  ev.setUint16(20, 0, true); // comment length
+
+  const totalSize = localOffset + centralSize + eocd.length;
+  const archive = new Uint8Array(totalSize);
+  let pos = 0;
+  for (const part of localParts) {
+    archive.set(part, pos);
+    pos += part.length;
+  }
+  for (const part of centralParts) {
+    archive.set(part, pos);
+    pos += part.length;
+  }
+  archive.set(eocd, pos);
+  return archive;
+}
+
+/** Recursively collects files under `dir`, skipping any pre-existing ZIP artifact. */
+export function collectFilesRecursive(dir: string, skipNames = new Set<string>()): ZipEntryInput[] {
+  const entries: ZipEntryInput[] = [];
+  const walk = (currentDir: string): void => {
+    const items = readdirSync(currentDir, { withFileTypes: true }).sort((a, b) =>
+      a.name.localeCompare(b.name),
+    );
+    for (const item of items) {
+      if (skipNames.has(item.name)) continue;
+      const abs = join(currentDir, item.name);
+      if (item.isDirectory()) {
+        walk(abs);
+      } else if (item.isFile()) {
+        const rel = relative(dir, abs).replace(/\\/g, "/");
+        entries.push({ name: rel, data: new Uint8Array(readFileSync(abs)) });
+      }
+    }
+  };
+  walk(dir);
+  return entries;
+}
+
+/** Packages `distDir` into `<distDir>/<zipName>` and returns the output path and byte size. */
+export function packageDistZip(
+  distDir = DIST,
+  zipName = ZIP_FILENAME,
+): { readonly zipPath: string; readonly bytes: number; readonly fileCount: number } {
+  const entries = collectFilesRecursive(distDir, new Set([zipName]));
+  const archive = createZipArchive(entries);
+  const zipPath = join(distDir, zipName);
+  writeFileSync(zipPath, archive);
+  return { zipPath, bytes: archive.length, fileCount: entries.length };
 }
 
 function pngChunk(type: string, data: Uint8Array): Uint8Array {
@@ -186,7 +335,7 @@ function collectManifestPaths(manifest: Record<string, unknown>): string[] {
   return Array.from(new Set(paths));
 }
 
-async function main(): Promise<void> {
+export async function buildExtension(shouldPackage = false): Promise<void> {
   for (const asset of REQUIRED_WASM_ASSETS) {
     const p = join(WASM_SRC, asset);
     if (!existsSync(p)) {
@@ -258,6 +407,17 @@ async function main(): Promise<void> {
     const kb = (sz / 1024).toFixed(1).padStart(7);
     console.log(`  ${kb} KiB  ${rel}`);
   }
+
+  if (shouldPackage) {
+    const pkg = packageDistZip(DIST, ZIP_FILENAME);
+    const kb = (pkg.bytes / 1024).toFixed(1);
+    console.log(
+      `Packaged Chrome Web Store ZIP -> models/glossa/extension/dist/${ZIP_FILENAME} (${kb} KiB, ${pkg.fileCount} files)`,
+    );
+  }
 }
 
-await main();
+if (import.meta.main) {
+  const shouldPackage = process.argv.includes("--package");
+  await buildExtension(shouldPackage);
+}
